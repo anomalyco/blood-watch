@@ -7,10 +7,13 @@ priv const MAX_GZIP_OUT: u64 = 256 * 1024 * 1024
 priv const SEC_NS: u64 = 1_000_000_000
 
 /// Maximum OIDs passed per `git fetch` invocation (keeps argv well under OS `ARG_MAX`).
-priv const GIT_FETCH_BATCH: u64 = 500
+priv const GIT_FETCH_BATCH: u64 = 800
 
 /// Number of `gh api` tree requests dispatched per `run_capture_batch` progress window.
-priv const TREE_WINDOW: u64 = 100
+priv const TREE_WINDOW: u64 = 500
+
+/// Concurrency for the batched stargazer-page and releases REST requests.
+priv const META_TAIL_WORKERS: u64 = 8
 
 /// `jq` filter used with `gh api repos/{repo}/git/trees/{oid}?recursive=1`.
 priv const TREE_JQ: str = "{truncated: .truncated, src: [.tree[] | select(.type==\"blob\" and .mode!=\"120000\" and (.path|endswith(\".blood\"))) | [.path, (.size // 0), .sha]]}"
@@ -30,6 +33,12 @@ priv fn exit_code(ex: std.sys.Exit) -> i64 {
 priv fn now_epoch_secs() -> i64 needs { std.sys.Clock } {
     let ts = std.sys.Clock.wall()
     std.i64.div_floor(ts.ns, 1_000_000_000)
+}
+
+priv fn elapsed_since(start_ns: u64) -> str needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let diff_ns = if now_ns >= start_ns { now_ns - start_ns } else { 0 }
+    fmt_elapsed_ms(diff_ns / 1_000_000)
 }
 
 priv fn sleep_secs(secs: u64) needs { std.sys.Clock } {
@@ -105,13 +114,49 @@ priv fn load_blobs_cache(path: str) -> Map<str, Option<BlobEntry>> needs { std.s
     }
 }
 
-priv fn run_gh(args: [str], timeout_secs: u64) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+priv fn load_stars_cache(path: str) -> Map<str, CachedStarPage> needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let exists = std.sys.Fs.exists(path) catch { e => fail cli_io_err("stat", e) }
+    if !exists {
+        return Map.new()
+    }
+    let raw = std.sys.Fs.read(path) catch { e => fail cli_io_err("read", e) }
+    decode_stars_json(raw) catch {
+        e => {
+            log_msg("warn: ignoring invalid JSON in $path: ${e.format()}")
+            Map.new()
+        }
+    }
+}
+
+priv fn load_releases_cache(path: str) -> Vec<core.ReleaseEntry> needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let exists = std.sys.Fs.exists(path) catch { e => fail cli_io_err("stat", e) }
+    if !exists {
+        return []
+    }
+    let raw = std.sys.Fs.read(path) catch { e => fail cli_io_err("read", e) }
+    decode_releases_json(raw) catch {
+        e => {
+            log_msg("warn: ignoring invalid JSON in $path: ${e.format()}")
+            []
+        }
+    }
+}
+
+priv fn tree_key_repo_in(key: str, repos_lower: Set<str>) -> bool {
+    if repos_lower.is_empty() {
+        return false
+    }
+    let .Ok(pair) = (try std.text.split_once(key, "@")) else { return false }
+    repos_lower.contains(std.text.ascii_lower_str(pair.before))
+}
+
+priv fn make_gh_cmd(args: [str], timeout_secs: u64) -> std.sys.Command {
     let cmd = std.sys.command("gh")
     for a in args {
         std.sys.arg(mut cmd, a)
     }
     std.sys.timeout(mut cmd, timeout_secs * SEC_NS)
-    std.sys.Process.run_status(cmd)?
+    cmd
 }
 
 priv fn gh_api_with_headers(args: [str], timeout_secs: u64) -> (i64, HttpResponse) needs { std.sys.Process } fails { std.sys.IoError } {
@@ -238,9 +283,17 @@ priv fn search_paginated(
     (found, total, incomplete)
 }
 
+priv fn effective_code_pages(query_max: u64, max_code_pages: Option<u64>) -> u64 {
+    match max_code_pages {
+        .Some(cap) => std.num.min(cap, query_max)
+        .None => query_max
+    }
+}
+
 priv fn discover_repos(
     known: Set<str>,
     skip_discovery: bool,
+    skip_code_search: bool,
     max_code_pages: Option<u64>,
 ) -> (Vec<str>, u64) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let candidates: Set<str> = Set.new()
@@ -266,16 +319,18 @@ priv fn discover_repos(
         }
         log_msg("repo search '${sq.q}': total=${res.1}, unique=${res.0.len()}")
     }
-    for sq in code_queries() {
-        let pages = match max_code_pages {
-            .Some(cap) => if cap > 0 && cap < sq.max_pages { cap } else { sq.max_pages }
-            .None => sq.max_pages
+    if !skip_code_search {
+        for sq in code_queries() {
+            let pages = effective_code_pages(sq.max_pages, max_code_pages)
+            if pages == 0 {
+                continue
+            }
+            let res = search_paginated("search/code", sq.q, pages, "code_search", true)
+            for h in res.0.items_view() {
+                let _ = candidates.insert(h.clone())
+            }
+            log_msg("code search '${sq.q}': total=${res.1}, unique=${res.0.len()}")
         }
-        let res = search_paginated("search/code", sq.q, pages, "code_search", true)
-        for h in res.0.items_view() {
-            let _ = candidates.insert(h.clone())
-        }
-        log_msg("code search '${sq.q}': total=${res.1}, unique=${res.0.len()}")
     }
     // Deduplicate case-insensitively while preserving the first sorted canonical spelling.
     let sorted: Vec<str> = []
@@ -297,60 +352,140 @@ priv fn discover_repos(
     (dedup.values(), added)
 }
 
-priv fn fetch_repo_metadata(names: [str]) -> (Map<str, RepoMeta>, Vec<str>) needs { std.sys.Process, std.sys.Stdio } {
+priv fn make_gql_cmd(chunk: [str]) -> std.sys.Command {
+    let q = build_graphql_query(chunk)
+    let args: Vec<str> = ["api", "graphql", "-f", "query=$q"]
+    make_gh_cmd(args.view_of(), 60)
+}
+
+priv fn eval_gql_output(bo: std.sys.BytesOutput, chunk: [str]) -> GqlBatchOutcome {
+    if bo.spawn is .Some(se) {
+        return .Transient { reason: se.kind.message() }
+    }
+    if bo.timed_out {
+        return .Transient { reason: "timeout" }
+    }
+    // `gh api graphql` exits non-zero when one repo in a batch is deleted/private
+    // while still writing a valid `{"data": {...}, "errors": [...]}` payload to stdout.
+    let stdout = std.text.from_utf8_lossy(bo.stdout)
+    if stdout.trim().is_empty() {
+        let snippet = truncate_chars(std.text.from_utf8_lossy(bo.stderr).trim(), 200)
+        let reason = if snippet.is_empty() { "empty response (exit ${exit_code(bo.status)})" } else { snippet }
+        return .Transient { reason }
+    }
+    parse_graphql_batch(stdout, chunk)
+}
+
+priv fn record_gql_ok(
+    metas: [RepoMeta],
+    unavail: [str],
+    trans: [str],
+    mut out: Map<str, RepoMeta>,
+    mut unavailable: Vec<str>,
+    mut transient_failed: Vec<str>,
+) {
+    for m in metas {
+        out.insert(m.name.clone(), m.clone())
+    }
+    for u in unavail {
+        unavailable.push(u.clone())
+    }
+    for t in trans {
+        transient_failed.push(t.clone())
+    }
+}
+
+priv fn fetch_repo_metadata(
+    names: [str],
+    workers: u64,
+) -> (Map<str, RepoMeta>, Vec<str>, Vec<str>) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let out: Map<str, RepoMeta> = Map.with_capacity(names.len())
     let unavailable: Vec<str> = []
+    let transient_failed: Vec<str> = []
+    if names.is_empty() {
+        return (out, unavailable, transient_failed)
+    }
     let ordered: Vec<str> = Vec.with_capacity(names.len())
     for n in names {
         ordered.push(n.clone())
     }
     ordered.sort_by { a, b => std.text.cmp(std.text.ascii_lower_str(a), std.text.ascii_lower_str(b)) }
 
+    let ranges: Vec<(u64, u64)> = []
+    let cmds: Vec<std.sys.Command> = []
     let i: u64 = 0
     while i < ordered.len() {
-        let end = if i + 35 < ordered.len() { i + 35 } else { ordered.len() }
+        let end = std.num.min(i + GQL_BATCH_SIZE, ordered.len())
         let chunk = ordered.slice(i, end)
-        let q = build_graphql_query(chunk.view_of())
-        let args: Vec<str> = ["api", "graphql", "-f", "query=$q"]
-        let res = try run_gh(args.view_of(), 60)
-        match res {
-            .Err(e) => {
-                log_msg("graphql batch $i failed: ${e.kind.message()}")
-                for full in chunk {
-                    unavailable.push(full.clone())
+        cmds.push(make_gql_cmd(chunk.view_of()))
+        ranges.push((i, end))
+        i = end
+    }
+
+    let retry_idxs: Vec<u64> = []
+    match try std.sys.run_capture_batch(cmds, workers) {
+        .Err(e) => {
+            log_msg("graphql batch run failed (will retry): ${e.kind.message()}")
+            for bi in 0..ranges.len() {
+                retry_idxs.push(bi)
+            }
+        }
+        .Ok(outs) => {
+            for bi in 0..outs.len() {
+                let r = ranges[bi]
+                let chunk = ordered.slice(r.0, r.1)
+                match eval_gql_output(outs[bi], chunk.view_of()) {
+                    .Ok { metas, unavailable: unavail, transient: trans } => {
+                        record_gql_ok(metas.view_of(), unavail.view_of(), trans.view_of(), mut out, mut unavailable, mut transient_failed)
+                    }
+                    .Transient { reason } => {
+                        log_msg("graphql batch ${r.0} failed (will retry): $reason")
+                        retry_idxs.push(bi)
+                    }
                 }
             }
-            .Ok(p) => {
-                if p.stdout.trim().is_empty() {
-                    let snippet = truncate_chars(p.stderr, 200)
-                    log_msg("graphql batch $i failed: $snippet")
-                    for full in chunk {
-                        unavailable.push(full.clone())
+        }
+    }
+
+    if !retry_idxs.is_empty() {
+        sleep_secs(2)
+        let retry_cmds: Vec<std.sys.Command> = Vec.with_capacity(retry_idxs.len())
+        for bi in retry_idxs {
+            let r = ranges[bi]
+            let chunk = ordered.slice(r.0, r.1)
+            retry_cmds.push(make_gql_cmd(chunk.view_of()))
+        }
+        let retry_workers = std.num.min(workers, 2)
+        match try std.sys.run_capture_batch(retry_cmds, retry_workers) {
+            .Err(e) => {
+                log_msg("graphql retry run failed: ${e.kind.message()}")
+                for bi in retry_idxs {
+                    let r = ranges[bi]
+                    for idx in r.0..r.1 {
+                        transient_failed.push(ordered[idx].clone())
                     }
-                } else {
-                    let parsed = try parse_graphql_batch(p.stdout, chunk.view_of())
-                    match parsed {
-                        .Err(e) => {
-                            log_msg("graphql batch $i invalid JSON: ${e.format()}")
-                            for full in chunk {
-                                unavailable.push(full.clone())
-                            }
+                }
+            }
+            .Ok(outs) => {
+                for k in 0..outs.len() {
+                    let r = ranges[retry_idxs[k]]
+                    let chunk = ordered.slice(r.0, r.1)
+                    match eval_gql_output(outs[k], chunk.view_of()) {
+                        .Ok { metas, unavailable: unavail, transient: trans } => {
+                            record_gql_ok(metas.view_of(), unavail.view_of(), trans.view_of(), mut out, mut unavailable, mut transient_failed)
                         }
-                        .Ok(pair) => {
-                            for m in pair.0 {
-                                out.insert(m.name.clone(), m.clone())
-                            }
-                            for u in pair.1 {
-                                unavailable.push(u.clone())
+                        .Transient { reason } => {
+                            log_msg("graphql batch ${r.0} retry failed: $reason")
+                            for full in chunk {
+                                transient_failed.push(full.clone())
                             }
                         }
                     }
                 }
             }
         }
-        i = end
     }
-    (out, unavailable)
+    (out, unavailable, transient_failed)
 }
 
 priv struct TreeJob {
@@ -363,22 +498,23 @@ priv fn fetch_trees_parallel(
     jobs: [TreeJob],
     workers: u64,
     mut trees: Map<str, TreeEntry>,
-) needs { std.sys.Process, std.sys.Stdio } {
+) -> u64 needs { std.sys.Process, std.sys.Stdio } {
     let total = jobs.len()
     let start: u64 = 0
     let done: u64 = 0
+    let stored: u64 = 0
     while start < total {
-        let end = if start + TREE_WINDOW < total { start + TREE_WINDOW } else { total }
+        let end = std.num.min(start + TREE_WINDOW, total)
         let cmds: Vec<std.sys.Command> = Vec.with_capacity(end - start)
         for i in start..end {
             let job = jobs[i]
-            let cmd = std.sys.command("gh")
-            std.sys.arg(mut cmd, "api")
-            std.sys.arg(mut cmd, "repos/${job.name}/git/trees/${job.oid}?recursive=1")
-            std.sys.arg(mut cmd, "--jq")
-            std.sys.arg(mut cmd, TREE_JQ)
-            std.sys.timeout(mut cmd, 45 * SEC_NS)
-            cmds.push(cmd)
+            let args: Vec<str> = [
+                "api",
+                "repos/${job.name}/git/trees/${job.oid}?recursive=1",
+                "--jq",
+                TREE_JQ,
+            ]
+            cmds.push(make_gh_cmd(args.view_of(), 45))
         }
         let batch_res = try std.sys.run_capture_batch(cmds, workers)
         match batch_res {
@@ -399,7 +535,11 @@ priv fn fetch_trees_parallel(
                         let err_s = truncate_chars(std.text.from_utf8_lossy(bo.stderr).trim(), 120)
                         trees.insert(key, TreeEntry.err(move err_s))
                     } else {
-                        trees.insert(key, parse_tree_response(bo.stdout))
+                        let entry = parse_tree_response(bo.stdout)
+                        if entry.status != "error" {
+                            stored += 1
+                        }
+                        trees.insert(key, entry)
                     }
                 }
             }
@@ -408,6 +548,7 @@ priv fn fetch_trees_parallel(
         log_msg("  trees $done/$total")
         start = end
     }
+    stored
 }
 
 /// Filters an environment for anonymous third-party `git` calls, stripping every
@@ -601,21 +742,28 @@ priv fn fetch_blobs_parallel(
     need_blobs: [(str, Vec<(str, u64)>)],
     workers: u64,
     mut blobs: Map<str, Option<BlobEntry>>,
-) -> Set<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+) -> (Set<str>, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let failed: Set<str> = Set.new()
+    let updated_blobs: u64 = 0
     let total = need_blobs.len()
     if total == 0 {
-        return failed
+        return (failed, 0)
     }
+    let counts: Vec<(str, u64)> = Vec.with_capacity(total)
+    for item in need_blobs {
+        counts.push((item.0.clone(), item.1.len()))
+    }
+    let order = order_blob_jobs_lpt(counts.view_of())
     let git_env = build_anon_git_env()
-    let wave_size: u64 = if workers > 50 { workers } else { 50 }
+    let wave_size: u64 = if workers > 200 { workers } else { 200 }
     let start: u64 = 0
     let done: u64 = 0
     while start < total {
-        let end = if start + wave_size < total { start + wave_size } else { total }
+        let end = std.num.min(start + wave_size, total)
         let jobs: Vec<BlobJob> = []
         let dirs: Vec<str> = []
-        for i in start..end {
+        for pos in start..end {
+            let i = order[pos]
             let repo = need_blobs[i].0
             let .Some(job) = make_blob_job(repo, need_blobs[i].1.view_of()) else {
                 log_msg("  blob fetch failed for $repo: invalid repo or oid")
@@ -734,6 +882,7 @@ priv fn fetch_blobs_parallel(
                         let _ = failed.insert(jobs[j].repo.clone())
                     }
                     .Ok(got) => {
+                        updated_blobs += got.len()
                         for pair in got {
                             blobs.insert(pair.0.clone(), pair.1.clone())
                         }
@@ -749,27 +898,130 @@ priv fn fetch_blobs_parallel(
         log_msg("  blobs $done/$total repos")
         start = end
     }
-    failed
+    (failed, updated_blobs)
 }
 
-priv fn fetch_star_curve(total_stars: u64) -> Vec<core.StarPoint> needs { std.sys.Process } {
+priv fn fetch_stars_and_releases(
+    total_stars: u64,
+    stars_path: str,
+    releases_path: str,
+) -> (Vec<core.StarPoint>, Vec<core.ReleaseEntry>, u64, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { CliError } {
+    let now_s = now_epoch_secs()
+    let cache = load_stars_cache(stars_path)?
+    let cached_releases = load_releases_cache(releases_path)?
     let pages = sample_star_pages(total_stars)
-    if pages.is_empty() {
-        return []
+    // `sample_star_pages` is sorted and already clamps `last_page` to GitHub's 400-page REST cap.
+    let last_page: u64 = if pages.is_empty() { 0 } else { pages[pages.len() - 1] }
+
+    let cmds: Vec<std.sys.Command> = []
+    let fetch_pages: Vec<u64> = []
+    let resolved: Map<str, CachedStarPage> = Map.with_capacity(pages.len())
+    let current_keys: Set<str> = Set.new()
+    let cache_hits: u64 = 0
+    for pg in pages {
+        let key = "$pg"
+        let _ = current_keys.insert(key.clone())
+        if cache.lookup(key) is .Some(entry) && star_page_is_fresh(entry, pg, last_page, now_s) {
+            resolved.insert(key, entry)
+            cache_hits += 1
+        } else {
+            let args: Vec<str> = [
+                "api",
+                "-H", "Accept: application/vnd.github.star+json",
+                "repos/$CORE_REPO/stargazers?per_page=100&page=$pg",
+                "--jq", "[.[0].starred_at, .[-1].starred_at, length]",
+            ]
+            cmds.push(make_gh_cmd(args.view_of(), 30))
+            fetch_pages.push(pg)
+        }
     }
+
+    let rel_args: Vec<str> = [
+        "api",
+        "repos/$CORE_REPO/releases?per_page=20",
+        "--jq", "[.[] | select(.draft==false) | {tag:.tag_name, at:.published_at}]",
+    ]
+    let rel_idx = cmds.len()
+    cmds.push(make_gh_cmd(rel_args.view_of(), 30))
+
+    let dirty = false
+    let releases: Vec<core.ReleaseEntry> = []
+    let releases_ok = false
+    match try std.sys.run_capture_batch(cmds, META_TAIL_WORKERS) {
+        .Err(e) => {
+            log_msg("warn: stars/releases batch failed: ${e.kind.message()}")
+            for pg in fetch_pages {
+                let key = "$pg"
+                if cache.lookup(key) is .Some(prev) {
+                    resolved.insert(key, prev)
+                }
+            }
+        }
+        .Ok(outs) => {
+            for k in 0..fetch_pages.len() {
+                let pg = fetch_pages[k]
+                let key = "$pg"
+                let updated = false
+                if k < outs.len() {
+                    let bo = outs[k]
+                    if bo.spawn is .None && !bo.timed_out && exit_code(bo.status) == 0 {
+                        let stdout = std.text.from_utf8_lossy(bo.stdout)
+                        if parse_star_page(stdout) is .Some(sp) {
+                            let entry = CachedStarPage {
+                                first: sp.first,
+                                last: sp.last,
+                                count: sp.count,
+                                fetched_at: now_s,
+                            }
+                            cache.insert(key.clone(), entry.clone())
+                            resolved.insert(key.clone(), entry)
+                            dirty = true
+                            updated = true
+                        }
+                    }
+                }
+                if !updated {
+                    if cache.lookup(key) is .Some(prev) {
+                        resolved.insert(key, prev)
+                    }
+                }
+            }
+            if rel_idx < outs.len() {
+                let rbo = outs[rel_idx]
+                if rbo.spawn is .None && !rbo.timed_out && exit_code(rbo.status) == 0 {
+                    let parsed = parse_releases_response(std.text.from_utf8_lossy(rbo.stdout))
+                    if !parsed.is_empty() {
+                        releases = parsed
+                        releases_ok = true
+                    }
+                }
+            }
+        }
+    }
+
+    if releases_ok {
+        if releases != cached_releases {
+            atomic_write(releases_path, encode_releases_json(releases))?
+        }
+    } else if !cached_releases.is_empty() {
+        log_msg("warn: releases fetch failed; using ${cached_releases.len()} cached release(s)")
+        releases = cached_releases
+    }
+
+    let before_prune = cache.len()
+    cache.retain { k, v =>
+        current_keys.contains(k) || star_page_is_retained(v.fetched_at, now_s)
+    }
+    if cache.len() != before_prune {
+        dirty = true
+    }
+    if dirty {
+        atomic_write(stars_path, encode_stars_json(cache))?
+    }
+
     let points: Vec<core.StarPoint> = []
     for pg in pages {
-        let args: Vec<str> = [
-            "api",
-            "-H", "Accept: application/vnd.github.star+json",
-            "repos/$CORE_REPO/stargazers?per_page=100&page=$pg",
-            "--jq", "[.[0].starred_at, .[-1].starred_at, length]",
-        ]
-        let .Ok(p) = (try run_gh(args.view_of(), 30)) else { continue }
-        if exit_code(p.status) != 0 {
-            continue
-        }
-        let .Some(sp) = parse_star_page(p.stdout) else { continue }
+        let .Some(sp) = resolved.lookup("$pg") else { continue }
         let base = (pg - 1) * 100
         points.push(core.StarPoint { at: sp.first, stars: base + 1 })
         if sp.count > 1 {
@@ -778,20 +1030,7 @@ priv fn fetch_star_curve(total_stars: u64) -> Vec<core.StarPoint> needs { std.sy
             }
         }
     }
-    clean_star_points(mut points)
-}
-
-priv fn fetch_releases() -> Vec<core.ReleaseEntry> needs { std.sys.Process } {
-    let args: Vec<str> = [
-        "api",
-        "repos/$CORE_REPO/releases?per_page=20",
-        "--jq", "[.[] | select(.draft==false) | {tag:.tag_name, at:.published_at}]",
-    ]
-    let .Ok(p) = (try run_gh(args.view_of(), 30)) else { return [] }
-    if exit_code(p.status) != 0 {
-        return []
-    }
-    parse_releases_response(p.stdout)
+    (clean_star_points(mut points), releases, cache_hits, fetch_pages.len())
 }
 
 priv fn write_snapshot_outputs(
@@ -892,30 +1131,66 @@ priv fn run_offline(opts: CollectOpts, src_path: str) needs { std.sys.Fs, std.sy
 }
 
 priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { CliError } {
+    let t_total = std.sys.Clock.now()
     let known_path = std.path.join(opts.cache_dir, "known_repos.json")
     let trees_path = std.path.join(opts.cache_dir, "trees.json.gz")
     let blobs_path = std.path.join(opts.cache_dir, "blobs.json.gz")
+    let stars_path = std.path.join(opts.cache_dir, "stars.json")
+    let releases_path = std.path.join(opts.cache_dir, "releases.json")
 
+    let t_load = std.sys.Clock.now()
     let known = load_known_repos(known_path)?
     let trees = load_trees_cache(trees_path)?
     let blobs = load_blobs_cache(blobs_path)?
-    log_msg("cache loaded: ${known.len()} known repos, ${trees.len()} trees, ${blobs.len()} blobs")
+    log_msg("cache load: ${known.len()} known repos, ${trees.len()} trees, ${blobs.len()} blobs (${elapsed_since(t_load)})")
 
-    let disc = discover_repos(known, opts.skip_discovery, opts.max_code_pages)
+    let t_disc = std.sys.Clock.now()
+    let disc = discover_repos(known, opts.skip_discovery, opts.skip_code_search, opts.max_code_pages)
     let candidates = disc.0
-    log_msg("candidates: ${candidates.len()} (+${disc.1} new)")
+    log_msg("discovery: ${candidates.len()} candidates (+${disc.1} new) (${elapsed_since(t_disc)})")
 
-    let meta_pair = fetch_repo_metadata(candidates.view_of())
-    let meta = meta_pair.0
-    let unavailable = meta_pair.1
-    log_msg("public non-fork repos verified: ${meta.len()} (${unavailable.len()} skipped/unavailable)")
+    let t_meta = std.sys.Clock.now()
+    let meta_res = fetch_repo_metadata(candidates.view_of(), opts.gql_workers)
+    let meta = meta_res.0
+    let unavailable = meta_res.1
+    let transient_failed = meta_res.2
+    let meta_note = if transient_failed.is_empty() {
+        "${unavailable.len()} skipped/unavailable"
+    } else {
+        "${unavailable.len()} skipped/unavailable, ${transient_failed.len()} transient"
+    }
+    log_msg("metadata: ${meta.len()} public non-fork repos ($meta_note) (${elapsed_since(t_meta)})")
     if !meta.contains(CORE_REPO) {
         let msg = "could not fetch anomalyco/blood metadata; aborting without overwriting data"
         log_msg("ERROR: $msg")
         fail .Fail { msg }
     }
+    let known_lower: Set<str> = Set.new()
+    for r in known.items_view() {
+        let _ = known_lower.insert(std.text.ascii_lower_str(r))
+    }
+    let transient_known: Vec<str> = []
+    let transient_known_lower: Set<str> = Set.new()
+    for name in transient_failed {
+        let low = std.text.ascii_lower_str(name)
+        if known_lower.contains(low) && !transient_known_lower.contains(low) {
+            let _ = transient_known_lower.insert(low)
+            transient_known.push(name.clone())
+        }
+    }
+    if known.len() >= 20 && transient_known.len() * 5 > known.len() {
+        let msg = "too many transient GraphQL failures (${transient_known.len()} of ${known.len()} known repos); aborting without overwriting data"
+        log_msg("ERROR: $msg")
+        fail .Fail { msg }
+    }
+    if !transient_known.is_empty() {
+        let listed = std.text.join(transient_known, ", ")
+        log_msg("warn: omitting ${transient_known.len()} known repo(s) from this snapshot after transient GraphQL failure (kept in known_repos.json): $listed")
+    }
 
     // Fetch missing recursive trees.
+    let t_trees = std.sys.Clock.now()
+    let trees_before = trees.len()
     let need_tree: Vec<TreeJob> = []
     let mk = meta.keys_view()
     let mv = meta.values_view()
@@ -931,10 +1206,13 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
             need_tree.push(TreeJob { name: name.clone(), oid: oid.clone(), key })
         }
     }
-    log_msg("fetching ${need_tree.len()} git trees...")
-    if !need_tree.is_empty() {
+    let stored_trees: u64 = if !need_tree.is_empty() {
+        log_msg("fetching ${need_tree.len()} git trees...")
         fetch_trees_parallel(need_tree.view_of(), opts.tree_workers, mut trees)
+    } else {
+        0
     }
+    log_msg("trees: ${need_tree.len()} requested, $stored_trees stored (${elapsed_since(t_trees)})")
 
     // Find missing blobs per repo (and re-check up to 3 smallest seeded blobs when unverified).
     let need_blobs: Vec<(str, Vec<(str, u64)>)> = []
@@ -988,8 +1266,14 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
         }
     }
 
-    log_msg("fetching $total_missing uncached .blood blobs across ${need_blobs.len()} repos...")
-    let failed_repos = fetch_blobs_parallel(need_blobs.view_of(), opts.blob_workers, mut blobs)
+    let t_blobs = std.sys.Clock.now()
+    if !need_blobs.is_empty() {
+        log_msg("fetching $total_missing uncached .blood blobs across ${need_blobs.len()} repos...")
+    }
+    let blob_res = fetch_blobs_parallel(need_blobs.view_of(), opts.blob_workers, mut blobs)
+    let failed_repos = blob_res.0
+    let updated_blobs = blob_res.1
+    log_msg("blobs: $updated_blobs stored, ${failed_repos.len()} failed repos (${elapsed_since(t_blobs)})")
 
     // Keep only repos whose blobs are completely fetched.
     let active_meta: Map<str, RepoMeta> = Map.with_capacity(meta.len())
@@ -1005,18 +1289,34 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
         fail .Fail { msg }
     }
 
-    // Prune tree cache to active repo@oid entries to keep disk compact.
+    // Prune tree cache to active repo@oid entries to keep disk compact; skip unchanged writes.
+    let t_save = std.sys.Clock.now()
     let active_keys: Set<str> = Set.new()
     for i in 0..mk.len() {
         let _ = active_keys.insert("${mk[i]}@${mv[i].oid}")
     }
-    trees.retain { k, v => active_keys.contains(k) && v.status != "error" }
-    write_gzip_atomic(trees_path, encode_trees_json(trees))?
-    write_gzip_atomic(blobs_path, encode_blobs_json(blobs))?
+    trees.retain { k, v =>
+        v.status != "error" && (active_keys.contains(k) || tree_key_repo_in(k, transient_known_lower))
+    }
+    let trees_dirty = stored_trees > 0 || trees.len() != trees_before
+    let blobs_dirty = updated_blobs > 0
+    if trees_dirty {
+        write_gzip_atomic(trees_path, encode_trees_json(trees))?
+    }
+    if blobs_dirty {
+        write_gzip_atomic(blobs_path, encode_blobs_json(blobs))?
+    }
+    let trees_state = if trees_dirty { "written" } else { "unchanged" }
+    let blobs_state = if blobs_dirty { "written" } else { "unchanged" }
+    log_msg("cache save: trees=$trees_state, blobs=$blobs_state (${elapsed_since(t_save)})")
 
-    let star_curve = fetch_star_curve(core_m.stars)
-    let releases = fetch_releases()
+    let t_tail = std.sys.Clock.now()
+    let tail_res = fetch_stars_and_releases(core_m.stars, stars_path, releases_path)?
+    let star_curve = tail_res.0
+    let releases = tail_res.1
+    log_msg("stars+releases: ${star_curve.len()} points (${tail_res.2} cached, ${tail_res.3} fetched), ${releases.len()} releases (${elapsed_since(t_tail)})")
 
+    let t_snap = std.sys.Clock.now()
     let captured_at = core.epoch_secs_to_iso(now_epoch_secs())
     let snap = build_snapshot(
         captured_at,
@@ -1030,10 +1330,6 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
     )?
 
     // Persist verified Blood repos plus any previously known repo that hit a transient fetch error.
-    let known_lower: Set<str> = Set.new()
-    for r in known.items_view() {
-        let _ = known_lower.insert(std.text.ascii_lower_str(r))
-    }
     let verified_set: Set<str> = Set.new()
     let _ = verified_set.insert(CORE_REPO.clone())
     for r in snap.repos {
@@ -1046,6 +1342,9 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
             let _ = verified_set.insert(name.clone())
         }
     }
+    for name in transient_known {
+        let _ = verified_set.insert(name.clone())
+    }
     let verified_names: Vec<str> = []
     for r in verified_set.items_view() {
         verified_names.push(r.clone())
@@ -1057,6 +1356,8 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
     if !opts.dry_run {
         write_snapshot_outputs(opts.data_dir, snap, true)?
     }
+    log_msg("snapshot: ${elapsed_since(t_snap)}")
+    log_msg("done in ${elapsed_since(t_total)}")
 }
 
 /// Runs the Blood Watch GitHub collector (or offline rebuild via `--offline-from`).

@@ -226,14 +226,20 @@ pub fn reading(s: Plot, i: u64) -> Reading {
     }
 }
 
+priv fn push_comma_part(mut out: str, part: str) {
+    if part.is_empty() { return }
+    if !out.is_empty() { out.push(", ") }
+    out.push(part)
+}
+
 /// Joins the non-empty parts of `reading(s, i)` for `aria-valuetext`.
 pub fn spoken(s: Plot, i: u64) -> str {
     let r = reading(s, i)
-    let parts: Vec<str> = []
-    if !r.time.is_empty() { parts.push(r.time) }
-    if !r.value.is_empty() { parts.push(r.value) }
-    if !r.detail.is_empty() { parts.push(r.detail) }
-    std.text.join(parts, ", ")
+    let out = ""
+    push_comma_part(mut out, r.time)
+    push_comma_part(mut out, r.value)
+    push_comma_part(mut out, r.detail)
+    out
 }
 
 priv fn caption(d: Data, s: Plot) -> str {
@@ -258,7 +264,7 @@ priv fn caption(d: Data, s: Plot) -> str {
 pub fn growth_lead(d: Data, chart: Chart, metric: Metric) -> Node {
     if chart == .Repos {
         if d.repo_creation.is_empty() {
-            return h("p", [attr("id", "growth-lead")], [txt("no creation dates yet.")])
+            return h_id_txt("p", "growth-lead", "no creation dates yet.")
         }
         let best_i: u64 = 0
         for i in 1..d.repo_creation.len() {
@@ -269,7 +275,7 @@ pub fn growth_lead(d: Data, chart: Chart, metric: Metric) -> Node {
         let peak = d.repo_creation[best_i]
         let noun = if peak.created == 1 { "repo" } else { "repos" }
         let so_far = if peak.partial { " so far" } else { "" }
-        return h("p", [attr("id", "growth-lead")], [
+        return h_id("p", "growth-lead", [
             el(stamp(fmt_u64(peak.created))),
             txt(" new $noun on ${fmt_day(peak.date)} UTC"),
             txt(so_far),
@@ -279,7 +285,7 @@ pub fn growth_lead(d: Data, chart: Chart, metric: Metric) -> Node {
     if chart == .Stars {
         let link_attrs: Vec<Attr> = [attr("href", "https://github.com/${d.core}/stargazers")]
         push_external(mut link_attrs)
-        return h("p", [attr("id", "growth-lead")], [
+        return h_id("p", "growth-lead", [
             el(stamp(fmt_u64(d.totals.core_stars))),
             txt(" stars on "),
             el(h("a", move link_attrs, [txt(d.core), txt(" "), el(arrow_icon())])),
@@ -291,12 +297,12 @@ pub fn growth_lead(d: Data, chart: Chart, metric: Metric) -> Node {
     if d.points.len() >= 2 {
         let prev = d.points[d.points.len() - 2]
         let d_val = diff_i64(cur, prev.metric(metric))
-        h("p", [attr("id", "growth-lead")], [
+        h_id("p", "growth-lead", [
             el(stamp(delta_i64(d_val))),
             txt(" $unit since ${fmt_day(prev.date)} UTC."),
         ])
     } else {
-        h("p", [attr("id", "growth-lead")], [
+        h_id("p", "growth-lead", [
             el(stamp(compact_u64(cur))),
             txt(" $unit in the first snapshot."),
         ])
@@ -443,7 +449,7 @@ pub fn graph(d: Data, s: Plot) -> Node {
                 field_children.push(el(h("div", [
                     attr("class", "rule"),
                     attr("style", "bottom:${r * 25}%"),
-                ], [el(h("span", [], [txt(compact_tick(val))]))])))
+                ], [el_plain("span", compact_tick(val))])))
             }
         }
         if s.release >= 0.0 && s.release <= 1.0 && d.release is .Some(rel) {
@@ -451,7 +457,7 @@ pub fn graph(d: Data, s: Plot) -> Node {
             field_children.push(el(h("div", [
                 attr("class", rcls),
                 attr("style", "left:${pct(s.release)}"),
-            ], [el(h("span", [], [txt(rel.tag)]))])))
+            ], [el_plain("span", rel.tag)])))
         }
         field_children.push(el(marks(s)))
         for t in move ticks(s) {
@@ -468,7 +474,7 @@ pub fn graph(d: Data, s: Plot) -> Node {
             cursor_children.push(el(h("i", [], [])))
         }
         if compare {
-            cursor_children.push(el(h("i", [attr("class", "peer")], [])))
+            cursor_children.push(el_cls("i", "peer", []))
         }
         field_children.push(el(h("div", [
             attr("id", "cursor"),
@@ -479,20 +485,20 @@ pub fn graph(d: Data, s: Plot) -> Node {
     }
 
     let notes: Vec<Child> = [
-        el(h("p", [attr("class", "caption")], [txt(caption(d, s))])),
+        el_txt("p", "caption", caption(d, s)),
     ]
     if has_points && i > 0 {
-        notes.push(el(h("span", [attr("class", "try-act")], [txt("drag or use ← → to scrub.")])))
+        notes.push(el_txt("span", "try-act", "drag or use ← → to scrub."))
     }
 
     h("div", move graph_attrs, [
-        el(h("div", [attr("class", "reading")], [
-            el(h("span", [attr("id", "when")], [txt(label.time)])),
+        el_cls("div", "reading", [
+            el(h_id_txt("span", "when", label.time)),
             el(h("span", [attr("id", "value"), attr("class", if compare { "key" } else { "" })], [txt(label.value)])),
             el(h("span", [attr("id", "detail"), attr("class", if compare { "key second" } else { "" })], [txt(label.detail)])),
-        ])),
+        ]),
         el(h("div", move plot_attrs, move plot_children)),
-        el(h("div", [attr("class", "chart-notes")], move notes)),
+        el_cls("div", "chart-notes", move notes),
     ])
 }
 

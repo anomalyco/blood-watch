@@ -242,7 +242,18 @@ test "derived CLI subcommand parsing" {
     let u = cli.parse<Command>(["update", "--skip-discovery", "--skip-deploy", "--deploy-cmd=echo ok"])?
     assert u is .Update(_)
     if u is .Update(uo) {
-        assert uo.skip_deploy && uo.deploy_cmd == .Some("echo ok") && uo.collect.skip_discovery
+        assert uo.skip_deploy && uo.deploy_cmd == .Some("echo ok") && uo.collect.skip_discovery && !uo.collect.skip_code_search
+    }
+    let u_fast = cli.parse<Command>(["update", "--skip-code-search", "--gql-workers", "4"])?
+    assert u_fast is .Update(_)
+    if u_fast is .Update(uo) {
+        assert uo.collect.skip_code_search && !uo.collect.skip_discovery && uo.collect.gql_workers == 4
+    }
+    let c_fast = cli.parse<Command>(["collect", "--skip-code-search", "--max-code-pages", "0"])?
+    assert c_fast is .Collect(_)
+    if c_fast is .Collect(co) {
+        assert co.skip_code_search && co.max_code_pages == .Some(0)
+        assert co.gql_workers == 6 && co.tree_workers == 12 && co.blob_workers == 10
     }
     assert (try cli.parse<Command>(["serve", "--port", "99999"])).is_err()
     assert (try cli.parse<Command>(["nope"])).is_err()

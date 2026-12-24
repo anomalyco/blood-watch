@@ -621,3 +621,125 @@ test "App state machine and binary Tape decoding" {
     assert app.pointer_out().is_empty()
     assert app.handle_pointer(0.5).is_empty()
 }
+
+test "decode_data parity, escapes, unknown fields, and rejections" {
+    let s = make_snapshot(4)
+    s.repos[0].description = "</script> \"quoted\" \\ slash\néclair 🩸"
+    s.repos[1].vendor_lines = 500
+    s.repos[2].description = "a < b & c > d"
+    let d = client_data(s, make_history(s, 2))
+    assert d.release is .Some(_)
+
+    // Round-trip with release: .Some, escaped via json_script_escape (\u003c etc.), and whitespace.
+    let raw = std.json.encode(d)
+    assert decode_data(raw)? == d
+    assert decode_data(raw)? == std.json.decode<Data>(raw)?
+    let escaped = json_script_escape(raw)
+    assert escaped.contains("\\u003c")
+    assert decode_data(escaped)? == d
+    assert decode_data(" \n\t$raw \r\n")? == d
+
+    // Escaped key name and escaped unicode in value.
+    let esc_key = raw.replace("\"date\":", "\"\\u0064ate\":")
+    assert decode_data(esc_key)? == d
+
+    // release: .None omitted and explicit "release": null.
+    let d_none = client_data(s, make_history(s, 2))
+    d_none.release = .None
+    let raw_none = std.json.encode(d_none)
+    assert !raw_none.contains("\"release\"")
+    assert decode_data(raw_none)? == d_none
+    let raw_null = "{\"release\":null,${raw_none[1..raw_none.len()]}"
+    assert decode_data(raw_null)? == d_none
+    assert decode_data(raw_null)? == std.json.decode<Data>(raw_null)?
+
+    // Unknown fields skipped (top-level and nested, with nested objects/arrays/scalars).
+    let with_extra = "{\"extra\":{\"a\":[1,true,null,\"{x}\",{\"b\":-2.5e3}]},${raw[1..raw.len()]}"
+    let with_nested = with_extra.replace("\"coreStars\":", "\"futureField\":[{\"k\":\"v\"}],\"coreStars\":")
+    assert decode_data(with_nested)? == d
+    // Malformed unknown field value is rejected.
+    let bad_extra = "{\"extra\":{\"a\":[1,]},${raw[1..raw.len()]}"
+    assert (try decode_data(bad_extra)).is_err()
+
+    // Missing required fields rejected.
+    let no_launch = raw.replace(",\"launch\":\"${d.launch}\"", "")
+    assert no_launch != raw
+    assert (try decode_data(no_launch)).is_err()
+    let no_test = raw.replace("\"test\":", "\"renamedTest\":")
+    assert (try decode_data(no_test)).is_err()
+    let no_core_forks = raw.replace("\"coreForks\":", "\"otherForks\":")
+    assert (try decode_data(no_core_forks)).is_err()
+
+    // Duplicate fields rejected (required and optional).
+    let dup_date = "{\"date\":\"2026-12-24\",${raw[1..raw.len()]}"
+    assert (try decode_data(dup_date)).is_err()
+    let dup_rel = "{\"release\":null,\"release\":null,${raw_none[1..raw_none.len()]}"
+    assert (try decode_data(dup_rel)).is_err()
+
+    // Wrong value types rejected.
+    assert (try decode_data(raw.replace("\"launch\":\"${d.launch}\"", "\"launch\":123"))).is_err()
+    assert (try decode_data(raw.replace("\"mostly\":true", "\"mostly\":\"true\""))).is_err()
+    assert (try decode_data(raw.replace("\"coreStars\":", "\"coreStars\":-"))).is_err()
+    assert (try decode_data(raw.replace("\"coreForks\":${d.totals.core_forks}", "\"coreForks\":1.5"))).is_err()
+    assert (try decode_data("{\"release\":42,${raw_none[1..raw_none.len()]}")).is_err()
+    assert (try decode_data(raw.replace("\"contains\":[", "\"contains\":\"source\",\"_x\":["))).is_err()
+
+    // Unknown enum variants rejected.
+    assert (try decode_data(raw.replace("\"group\":\"core\"", "\"group\":\"fork\""))).is_err()
+    let bad_kind = raw.replace("\"contains\":[\"source\"", "\"contains\":[\"unknown_kind\"")
+    assert bad_kind != raw
+    assert (try decode_data(bad_kind)).is_err()
+
+    // Malformed JSON and trailing non-whitespace rejected.
+    assert (try decode_data("")).is_err()
+    assert (try decode_data("[]")).is_err()
+    assert (try decode_data("$raw {}")).is_err()
+    assert (try decode_data("$raw 1")).is_err()
+    assert (try decode_data("$raw,")).is_err()
+}
+
+test "App.handle_pointer formats cursor styles with pct" {
+    let s = make_snapshot(4)
+    s.star_history = [
+        StarPoint { at: "2026-12-21T00:00:00Z", stars: 0 },
+        StarPoint { at: "2026-12-22T00:00:00Z", stars: 100 },
+        StarPoint { at: "2026-12-24T00:00:00Z", stars: 300 },
+    ]
+    let d = client_data(s, make_history(s, 1))
+    let init = App.init(std.json.encode(d), "", "")?
+    let app = init.0
+    let _ = app.click(ClickEvent { id: "charts-stars", parent_id: "charts", value: "stars" })
+    let t = app.handle_pointer(0.33)
+    assert app.cursor_idx == 1
+    let b = t.bytes.view_of()
+    let pos: u64 = 1
+    let saw_left = false
+    let saw_y = false
+    let saw_y2 = false
+    for _ in 0..3 {
+        assert b[pos] == OP_SET_STYLE
+        pos += 1
+        let sel = skip_str(b, mut pos)
+        let prop = skip_str(b, mut pos)
+        let val = skip_str(b, mut pos)
+        assert sel == "#cursor"
+        assert val.ends_with("%")
+        // At most 4 fractional digits (matching SSR `pct`), never a 15-digit float.
+        if (try val.find(".")) is .Ok(dot) {
+            assert val.len() - 1 - (dot + 1) <= 4
+        }
+        if prop == "left" {
+            assert val == "33.3333%"
+            saw_left = true
+        } else if prop == "--y" {
+            saw_y = true
+        } else if prop == "--y2" {
+            saw_y2 = true
+        }
+    }
+    assert saw_left && saw_y && saw_y2
+
+    // Hourly copy check.
+    assert headline(d, .Lines).scope.contains("updated hourly.")
+    assert meta(s).social.contains("Updated hourly.")
+}

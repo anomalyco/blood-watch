@@ -1,0 +1,436 @@
+namespace core
+
+// Compact #bw-data decoder for the wasm32 client; swap back to std.json.decode<Data> once derived decoders shrink under --opt z.
+
+priv const KEY_UNKNOWN: u32 = 32
+priv const KEY_END: u32 = 33
+
+@cold
+priv fn bad_at(at: u64, expected: str, found: std.json.Token) -> std.json.Bad {
+    std.json.Bad { at, field: .None, expected: expected.clone(), found }
+}
+
+@inline(never)
+priv fn enter_obj(mut p: std.json.Pull) fails { std.json.Bad } {
+    p.enter_object()?
+}
+
+@inline(never)
+priv fn enter_arr(mut p: std.json.Pull) fails { std.json.Bad } {
+    p.enter_array()?
+}
+
+@inline(never)
+priv fn next_elem(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    p.next_elem_kind()?.is_some()
+}
+
+@inline(never)
+priv fn rd_u64(mut p: std.json.Pull) -> u64 fails { std.json.Bad } {
+    p.read_u64()?
+}
+
+@inline(never)
+priv fn rd_str(mut p: std.json.Pull) -> str fails { std.json.Bad } {
+    p.read_str()?
+}
+
+@inline(never)
+priv fn rd_bool(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    p.read_bool()?
+}
+
+priv fn find_key(raw: [u8], keys: str) -> u32 {
+    let len = keys.len()
+    let start: u64 = 0
+    let idx: u32 = 0
+    for i in 0..=len {
+        if i == len || keys.byte(i) == ',' {
+            if std.json.key_eq(raw, keys[start..i]) {
+                return idx
+            }
+            start = i + 1
+            idx += 1
+        }
+    }
+    KEY_UNKNOWN
+}
+
+@inline(never)
+priv fn next_field(mut p: std.json.Pull, keys: str, mut seen: u32, required: u32) -> Option<u32> fails { std.json.Bad } {
+    loop {
+        let idx: u32 = match p.next_field_key()? {
+            .Some(raw) => find_key(raw, keys)
+            .None => KEY_END
+        }
+        if idx == KEY_END {
+            if (seen & required) != required {
+                fail bad_at(p.offset(), "required field", .Missing)
+            }
+            return .None
+        }
+        if idx < KEY_UNKNOWN {
+            let one: u32 = 1
+            let bit = one << idx
+            if (seen & bit) != 0 {
+                fail bad_at(p.offset(), "unique field", .Str)
+            }
+            seen |= bit
+            return .Some(idx)
+        }
+        p.skip_value()?
+    }
+}
+
+priv fn zero_group_totals() -> GroupTotals {
+    GroupTotals { repos: 0, files: 0, lines: 0, code_lines: 0 }
+}
+
+priv fn zero_kind_totals() -> KindTotals {
+    KindTotals { files: 0, lines: 0, code_lines: 0 }
+}
+
+priv fn zero_totals() -> Totals {
+    Totals {
+        repos: 0,
+        owners: 0,
+        community_owners: 0,
+        files: 0,
+        lines: 0,
+        code_lines: 0,
+        gross_files: 0,
+        gross_lines: 0,
+        gross_code_lines: 0,
+        duplicate_files: 0,
+        duplicate_lines: 0,
+        pre_launch_repos: 0,
+        new_repos_since_launch: 0,
+        blood_first_repos: 0,
+        core_stars: 0,
+        core_forks: 0,
+    }
+}
+
+@inline(never)
+priv fn rd_group_totals(mut p: std.json.Pull) -> GroupTotals fails { std.json.Bad } {
+    enter_obj(mut p)?
+    let out = zero_group_totals()
+    let seen: u32 = 0
+    while next_field(mut p, "repos,files,lines,codeLines", mut seen, 0xf)? is .Some(idx) {
+        let v = rd_u64(mut p)?
+        match idx {
+            0 => out.repos = v
+            1 => out.files = v
+            2 => out.lines = v
+            _ => out.code_lines = v
+        }
+    }
+    out
+}
+
+priv fn rd_groups(mut p: std.json.Pull) -> Groups fails { std.json.Bad } {
+    enter_obj(mut p)?
+    let z = zero_group_totals()
+    let out = Groups { core: z, anomaly: z, community: z }
+    let seen: u32 = 0
+    while next_field(mut p, "core,anomaly,community", mut seen, 0x7)? is .Some(idx) {
+        let v = rd_group_totals(mut p)?
+        match idx {
+            0 => out.core = v
+            1 => out.anomaly = v
+            _ => out.community = v
+        }
+    }
+    out
+}
+
+@inline(never)
+priv fn rd_kind_totals(mut p: std.json.Pull) -> KindTotals fails { std.json.Bad } {
+    enter_obj(mut p)?
+    let out = zero_kind_totals()
+    let seen: u32 = 0
+    while next_field(mut p, "files,lines,codeLines", mut seen, 0x7)? is .Some(idx) {
+        let v = rd_u64(mut p)?
+        match idx {
+            0 => out.files = v
+            1 => out.lines = v
+            _ => out.code_lines = v
+        }
+    }
+    out
+}
+
+priv fn rd_kinds(mut p: std.json.Pull) -> Kinds fails { std.json.Bad } {
+    enter_obj(mut p)?
+    let z = zero_kind_totals()
+    let out = Kinds { source: z, r#test: z, generated: z, vendor: z }
+    let seen: u32 = 0
+    while next_field(mut p, "source,test,generated,vendor", mut seen, 0xf)? is .Some(idx) {
+        let v = rd_kind_totals(mut p)?
+        match idx {
+            0 => out.source = v
+            1 => out.r#test = v
+            2 => out.generated = v
+            _ => out.vendor = v
+        }
+    }
+    out
+}
+
+priv fn rd_repo_creation(mut p: std.json.Pull) -> DailyRepoCreation fails { std.json.Bad } {
+    enter_obj(mut p)?
+    let out = DailyRepoCreation { date: "", created: 0, cumulative: 0, partial: false }
+    let seen: u32 = 0
+    while next_field(mut p, "date,created,cumulative,partial", mut seen, 0xf)? is .Some(idx) {
+        match idx {
+            0 => out.date = rd_str(mut p)?
+            1 => out.created = rd_u64(mut p)?
+            2 => out.cumulative = rd_u64(mut p)?
+            _ => out.partial = rd_bool(mut p)?
+        }
+    }
+    out
+}
+
+priv fn rd_star_point(mut p: std.json.Pull) -> StarPoint fails { std.json.Bad } {
+    enter_obj(mut p)?
+    let out = StarPoint { at: "", stars: 0 }
+    let seen: u32 = 0
+    while next_field(mut p, "at,stars", mut seen, 0x3)? is .Some(idx) {
+        if idx == 0 { out.at = rd_str(mut p)? } else { out.stars = rd_u64(mut p)? }
+    }
+    out
+}
+
+priv fn rd_release(mut p: std.json.Pull) -> ReleaseEntry fails { std.json.Bad } {
+    enter_obj(mut p)?
+    let out = ReleaseEntry { tag: "", at: "" }
+    let seen: u32 = 0
+    while next_field(mut p, "tag,at", mut seen, 0x3)? is .Some(idx) {
+        let v = rd_str(mut p)?
+        if idx == 0 { out.tag = v } else { out.at = v }
+    }
+    out
+}
+
+@inline(never)
+priv fn rd_totals(mut p: std.json.Pull) -> Totals fails { std.json.Bad } {
+    enter_obj(mut p)?
+    let out = zero_totals()
+    let seen: u32 = 0
+    let keys = "repos,owners,communityOwners,files,lines,codeLines,grossFiles,grossLines,grossCodeLines,duplicateFiles,duplicateLines,preLaunchRepos,newReposSinceLaunch,bloodFirstRepos,coreStars,coreForks"
+    while next_field(mut p, keys, mut seen, 0xffff)? is .Some(idx) {
+        let v = rd_u64(mut p)?
+        match idx {
+            0 => out.repos = v
+            1 => out.owners = v
+            2 => out.community_owners = v
+            3 => out.files = v
+            4 => out.lines = v
+            5 => out.code_lines = v
+            6 => out.gross_files = v
+            7 => out.gross_lines = v
+            8 => out.gross_code_lines = v
+            9 => out.duplicate_files = v
+            10 => out.duplicate_lines = v
+            11 => out.pre_launch_repos = v
+            12 => out.new_repos_since_launch = v
+            13 => out.blood_first_repos = v
+            14 => out.core_stars = v
+            _ => out.core_forks = v
+        }
+    }
+    out
+}
+
+priv fn rd_client_point(mut p: std.json.Pull) -> ClientPoint fails { std.json.Bad } {
+    enter_obj(mut p)?
+    let out = ClientPoint {
+        date: "",
+        repos: 0,
+        lines: 0,
+        code_lines: 0,
+        community_lines: 0,
+        community_code_lines: 0,
+    }
+    let seen: u32 = 0
+    let keys = "date,repos,lines,codeLines,communityLines,communityCodeLines"
+    while next_field(mut p, keys, mut seen, 0x3f)? is .Some(idx) {
+        if idx == 0 {
+            out.date = rd_str(mut p)?
+        } else {
+            let v = rd_u64(mut p)?
+            match idx {
+                1 => out.repos = v
+                2 => out.lines = v
+                3 => out.code_lines = v
+                4 => out.community_lines = v
+                _ => out.community_code_lines = v
+            }
+        }
+    }
+    out
+}
+
+priv fn rd_max_counts(mut p: std.json.Pull) -> MaxCounts fails { std.json.Bad } {
+    enter_obj(mut p)?
+    let out = MaxCounts { lines: 0, code_lines: 0 }
+    let seen: u32 = 0
+    while next_field(mut p, "lines,codeLines", mut seen, 0x3)? is .Some(idx) {
+        let v = rd_u64(mut p)?
+        if idx == 0 { out.lines = v } else { out.code_lines = v }
+    }
+    out
+}
+
+priv fn rd_repo_group(mut p: std.json.Pull) -> RepoGroup fails { std.json.Bad } {
+    let at = p.offset()
+    let s = rd_str(mut p)?
+    match s {
+        "core" => .Core
+        "anomaly" => .Anomaly
+        "community" => .Community
+        _ => fail bad_at(at, "RepoGroup", .Str)
+    }
+}
+
+priv fn rd_file_kind(mut p: std.json.Pull) -> FileKind fails { std.json.Bad } {
+    let at = p.offset()
+    let s = rd_str(mut p)?
+    match s {
+        "source" => .Source
+        "test" => .Test
+        "generated" => .Generated
+        "vendor" => .Vendor
+        _ => fail bad_at(at, "FileKind", .Str)
+    }
+}
+
+@inline(never)
+priv fn rd_row(mut p: std.json.Pull) -> Row fails { std.json.Bad } {
+    enter_obj(mut p)?
+    let out = Row {
+        name: "",
+        group: .Core,
+        description: "",
+        commit: "",
+        files: 0,
+        lines: 0,
+        code_lines: 0,
+        stars: 0,
+        created_at: "",
+        pushed_at: "",
+        mostly: false,
+        contains: [],
+        note: "",
+    }
+    let seen: u32 = 0
+    let keys = "name,group,description,commit,files,lines,codeLines,stars,createdAt,pushedAt,mostly,contains,note"
+    while next_field(mut p, keys, mut seen, 0x1fff)? is .Some(idx) {
+        if idx == 1 {
+            out.group = rd_repo_group(mut p)?
+        } else if idx >= 4 && idx <= 7 {
+            let v = rd_u64(mut p)?
+            match idx {
+                4 => out.files = v
+                5 => out.lines = v
+                6 => out.code_lines = v
+                _ => out.stars = v
+            }
+        } else if idx == 10 {
+            out.mostly = rd_bool(mut p)?
+        } else if idx == 11 {
+            enter_arr(mut p)?
+            while next_elem(mut p)? {
+                out.contains.push(rd_file_kind(mut p)?)
+            }
+        } else {
+            let v = rd_str(mut p)?
+            match idx {
+                0 => out.name = v
+                2 => out.description = v
+                3 => out.commit = v
+                8 => out.created_at = v
+                9 => out.pushed_at = v
+                _ => out.note = v
+            }
+        }
+    }
+    out
+}
+
+/// Decodes the embedded `#bw-data` JSON payload into `Data` with the same wire contract as `std.json.decode<Data>`.
+pub fn decode_data(s: str) -> Data fails { std.json.Bad } {
+    decode_data_bytes(s)?
+}
+
+priv fn decode_data_bytes(bytes: [u8]) -> Data fails { std.json.Bad } {
+    let p = std.json.Pull.new(bytes)
+    enter_obj(mut p)?
+    let zg = zero_group_totals()
+    let zk = zero_kind_totals()
+    let out = Data {
+        groups: Groups { core: zg, anomaly: zg, community: zg },
+        kinds: Kinds { source: zk, r#test: zk, generated: zk, vendor: zk },
+        repo_creation: [],
+        star_history: [],
+        date: "",
+        totals: zero_totals(),
+        points: [],
+        repos: [],
+        max: MaxCounts { lines: 0, code_lines: 0 },
+        core: "",
+        release: .None,
+        launch: "",
+    }
+    let seen: u32 = 0
+    // `release` is index 11 and optional; bits 0..=10 (0x7ff) are required.
+    let keys = "groups,kinds,repoCreation,starHistory,date,totals,points,repos,max,core,launch,release"
+    while next_field(mut p, keys, mut seen, 0x7ff)? is .Some(idx) {
+        match idx {
+            0 => out.groups = rd_groups(mut p)?
+            1 => out.kinds = rd_kinds(mut p)?
+            2 => {
+                enter_arr(mut p)?
+                while next_elem(mut p)? {
+                    out.repo_creation.push(rd_repo_creation(mut p)?)
+                }
+            }
+            3 => {
+                enter_arr(mut p)?
+                while next_elem(mut p)? {
+                    out.star_history.push(rd_star_point(mut p)?)
+                }
+            }
+            4 => out.date = rd_str(mut p)?
+            5 => out.totals = rd_totals(mut p)?
+            6 => {
+                enter_arr(mut p)?
+                while next_elem(mut p)? {
+                    out.points.push(rd_client_point(mut p)?)
+                }
+            }
+            7 => {
+                enter_arr(mut p)?
+                while next_elem(mut p)? {
+                    out.repos.push(rd_row(mut p)?)
+                }
+            }
+            8 => out.max = rd_max_counts(mut p)?
+            9 => out.core = rd_str(mut p)?
+            10 => out.launch = rd_str(mut p)?
+            _ => {
+                if p.peek_kind()? is .Null {
+                    p.read_null()?
+                    out.release = .None
+                } else {
+                    out.release = .Some(rd_release(mut p)?)
+                }
+            }
+        }
+    }
+    if !p.at_end() {
+        fail bad_at(p.offset(), "end of input", .Other)
+    }
+    out
+}

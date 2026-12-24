@@ -414,9 +414,9 @@ priv fn scrub(mut app: App, mut t: Tape, index: i64) {
     let i = clamped.to_u64()
     app.cursor_idx = i
     let p = app.plot.points[i]
-    op_set_style(mut t, "#cursor", "left", "${fmt_num(100.0 * p.x)}%")
-    op_set_style(mut t, "#cursor", "--y", "${fmt_num(100.0 * p.y)}%")
-    op_set_style(mut t, "#cursor", "--y2", "${fmt_num(100.0 * p.y2)}%")
+    op_set_style(mut t, "#cursor", "left", pct(p.x))
+    op_set_style(mut t, "#cursor", "--y", pct(p.y))
+    op_set_style(mut t, "#cursor", "--y2", pct(p.y2))
     op_set_attr(mut t, "#plot", "aria-valuenow", "$i")
     op_set_attr(mut t, "#plot", "aria-valuetext", spoken(app.plot, i))
     let r = reading(app.plot, i)
@@ -429,7 +429,7 @@ priv fn scrub(mut app: App, mut t: Tape, index: i64) {
 ///
 /// Leaves the prerendered DOM untouched when `search` has no query parameters.
 pub fn App.init(data_json: str, search: str, hash: str) -> (App, Tape) fails { std.json.Bad } {
-    let data = std.json.decode<Data>(data_json)?
+    let data = decode_data(data_json)?
     let params = parse_query(search)
     let q = query_get(params.view_of(), "q") ?? ""
     let group: GroupFilter = match query_get(params.view_of(), "group") {

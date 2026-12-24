@@ -18,19 +18,33 @@ pub const SCHEMA_VERSION: u64 = 1
 /// Default maximum character length for cleaned repository descriptions.
 pub const DEFAULT_DESC_LIMIT: u64 = 180
 
+/// Number of repositories queried per batched GitHub GraphQL request.
+pub const GQL_BATCH_SIZE: u64 = 50
+
+/// Freshness TTL for cached interior stargazer pages (24 hours).
+pub const STAR_CACHE_TTL_SECS: i64 = 86_400
+
+/// Retention window for cached stargazer pages before pruning (7 days).
+pub const STAR_CACHE_KEEP_SECS: i64 = 7 * 86_400
+
 /// Collect public Blood repositories from GitHub into `data/`.
 @derive(cli.Command, Eq, std.Show)
 pub struct CollectOpts {
     /// Only refresh already-known repos
     pub skip_discovery: bool
+    /// Skip code-search queries (still runs repo search and known repos)
+    pub skip_code_search: bool
     /// Cap pages per code-search query
     @cli.Command(value_name: "N")
     pub max_code_pages: Option<u64>
-    /// Concurrent git tree fetches
+    /// Concurrent GraphQL metadata batches
     @cli.Command(default: "6", value_name: "N")
+    pub gql_workers: u64
+    /// Concurrent git tree fetches
+    @cli.Command(default: "12", value_name: "N")
     pub tree_workers: u64
     /// Concurrent git blob fetches
-    @cli.Command(default: "4", value_name: "N")
+    @cli.Command(default: "10", value_name: "N")
     pub blob_workers: u64
     /// Do not write data output files
     pub dry_run: bool
@@ -47,6 +61,7 @@ pub struct CollectOpts {
 
 /// Validates domain bounds on parsed `CollectOpts`.
 pub fn CollectOpts.validate(opts: CollectOpts) fails { CliError } {
+    if opts.gql_workers == 0 { fail .Usage { msg: "--gql-workers must be at least 1" } }
     if opts.tree_workers == 0 { fail .Usage { msg: "--tree-workers must be at least 1" } }
     if opts.blob_workers == 0 { fail .Usage { msg: "--blob-workers must be at least 1" } }
     if opts.data_dir.is_empty() { fail .Usage { msg: "--data-dir must not be empty" } }
@@ -175,6 +190,81 @@ pub struct StarPage {
     pub first: str
     pub last: Option<str>
     pub count: u64
+}
+
+/// Cached stargazer page summary stored in `stars.json`, keyed by 1-based page number string.
+@derive(Eq, std.Show, std.Json)
+pub struct CachedStarPage {
+    pub first: str
+    pub last: Option<str>
+    pub count: u64
+    pub fetched_at: i64
+}
+
+/// Outcome of parsing one batched GitHub GraphQL metadata response.
+@derive(Eq, std.Show)
+pub enum GqlBatchOutcome {
+    /// Valid non-null `data` object; `NOT_FOUND`/`FORBIDDEN`, private, fork, or empty repos are in
+    /// `unavailable`, while null/missing aliases without a permanent error are in `transient`.
+    Ok { metas: Vec<RepoMeta>, unavailable: Vec<str>, transient: Vec<str> }
+    /// Transient batch failure (invalid JSON, or missing/null `data` such as 502 or rate limit).
+    Transient { reason: str }
+}
+
+/// Returns true when a cached stargazer page can be reused without re-fetching.
+///
+/// The last two pages (`last_page - 1` and `last_page`), partial pages (`count != 100`),
+/// stale entries (`>= STAR_CACHE_TTL_SECS`), and non-positive or future-dated entries are always
+/// re-fetched (guarding `fetched_at > 0` also prevents `i64` subtraction overflow).
+pub fn star_page_is_fresh(entry: CachedStarPage, pg: u64, last_page: u64, now_s: i64) -> bool {
+    pg < last_page &&
+        last_page - pg > 1 &&
+        entry.count == 100 &&
+        entry.fetched_at > 0 &&
+        now_s >= entry.fetched_at &&
+        now_s - entry.fetched_at < STAR_CACHE_TTL_SECS
+}
+
+/// Returns true when a non-current cached stargazer page should be retained in `stars.json`.
+///
+/// Rejects non-positive and future-dated timestamps so corrupt values cannot overflow `i64`
+/// subtraction or remain pinned in the cache indefinitely.
+pub fn star_page_is_retained(fetched_at: i64, now_s: i64) -> bool {
+    fetched_at > 0 &&
+        now_s >= fetched_at &&
+        now_s - fetched_at <= STAR_CACHE_KEEP_SECS
+}
+
+/// Returns indices into `counts` ordered by descending missing-blob count (longest
+/// processing time first), breaking ties deterministically by ascending repo name.
+pub fn order_blob_jobs_lpt(counts: [(str, u64)]) -> Vec<u64> {
+    let idxs: Vec<u64> = Vec.with_capacity(counts.len())
+    for i in 0..counts.len() {
+        idxs.push(i)
+    }
+    idxs.sort_by { a, b =>
+        let ca = counts[a]
+        let cb = counts[b]
+        if ca.1 > cb.1 {
+            .Less
+        } else if ca.1 < cb.1 {
+            .Greater
+        } else {
+            std.text.cmp(ca.0, cb.0)
+        }
+    }
+    idxs
+}
+
+/// Formats an elapsed duration in milliseconds as `"42ms"` under 1s or `"1.4s"` otherwise.
+pub fn fmt_elapsed_ms(ms: u64) -> str {
+    if ms < 1000 {
+        "${ms}ms"
+    } else {
+        let s = ms / 1000
+        let tenths = (ms % 1000) / 100
+        "${s}.${tenths}s"
+    }
 }
 
 priv fn is_repo_part(s: str) -> bool {
@@ -1535,6 +1625,26 @@ pub fn encode_known_repos_json(names: Vec<str>) -> Vec<u8> {
     std.bytes.of_str(s)
 }
 
+/// Decodes `stars.json` (`"<page>" -> {first, last, count, fetched_at}`).
+pub fn decode_stars_json(bytes: [u8]) -> Map<str, CachedStarPage> fails { std.json.Bad } {
+    std.json.decode_bytes<Map<str, CachedStarPage>>(bytes)?
+}
+
+/// Encodes `stars` as compact JSON with a trailing newline.
+pub fn encode_stars_json(stars: Map<str, CachedStarPage>) -> Vec<u8> {
+    encode_json_line(stars)
+}
+
+/// Decodes `releases.json` (`[{tag, at}, ...]`).
+pub fn decode_releases_json(bytes: [u8]) -> Vec<core.ReleaseEntry> fails { std.json.Bad } {
+    std.json.decode_bytes<Vec<core.ReleaseEntry>>(bytes)?
+}
+
+/// Encodes `releases` as compact JSON with a trailing newline.
+pub fn encode_releases_json(releases: Vec<core.ReleaseEntry>) -> Vec<u8> {
+    encode_json_line(releases)
+}
+
 @derive(std.Json)
 priv struct RawSearchRepo {
     priv full_name: Option<str>
@@ -1596,7 +1706,7 @@ pub fn parse_search_page(body: str, is_code: bool) -> SearchPage fails { std.jso
     }
 }
 
-/// Builds a batched GitHub GraphQL query for up to 35 validated `owner/repo` names.
+/// Builds a batched GitHub GraphQL query for up to `GQL_BATCH_SIZE` (50) validated `owner/repo` names.
 pub fn build_graphql_query(chunk: [str]) -> str {
     let out = std.text.with_capacity(chunk.len() * 340 + 16)
     out.push("query { ")
@@ -1670,24 +1780,105 @@ priv struct GqlRepo {
     priv default_branch_ref: Option<GqlRef>
 }
 
+/// First segment of a GraphQL `errors[].path` array (ignoring trailing string or integer segments).
+priv struct GqlErrorPath {
+    priv root: Option<str>
+}
+
+impl std.Json for GqlErrorPath {
+    fn to_json(x: GqlErrorPath, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[")
+        if x.root is .Some(r) {
+            std.Json.to_json(r, mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "]")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> GqlErrorPath fails { std.json.Bad } {
+        std.Json.from_json_at<GqlErrorPath>(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> GqlErrorPath fails { std.json.Bad } {
+        json_expect(bytes, mut at, .OpenList, "[")?
+        let d = depth + 1
+        let probe = std.json.skip_ws(bytes, at)
+        let tok = std.json.lex(bytes, mut probe)
+        if tok == .CloseList {
+            at = probe
+            return GqlErrorPath { root: .None }
+        }
+        let root: Option<str> = if tok == .Str {
+            .Some(std.Json.from_json_at<str>(bytes, mut at, d)?)
+        } else {
+            std.json.skip_value_at(bytes, mut at, d)?
+            .None
+        }
+        json_finish_array(bytes, mut at, d)?
+        GqlErrorPath { root }
+    }
+
+    fn absent() -> GqlErrorPath fails { std.json.Bad } {
+        GqlErrorPath { root: .None }
+    }
+}
+
+@derive(std.Json)
+priv struct GqlError {
+    @std.Json(rename: "type")
+    priv err_type: Option<str>
+    priv path: Option<GqlErrorPath>
+}
+
 @derive(std.Json)
 priv struct GqlResp {
     priv data: Option<Map<str, Option<GqlRepo>>>
+    priv errors: Option<Vec<GqlError>>
+    priv message: Option<str>
 }
 
-/// Parses one batched GraphQL metadata response into `(verified_metas, unavailable_names)`.
-pub fn parse_graphql_batch(body: str, chunk: [str]) -> (Vec<RepoMeta>, Vec<str>) fails { std.json.Bad } {
-    let resp = std.json.decode<GqlResp>(body)?
+/// Parses one batched GraphQL metadata response, distinguishing a valid `data` object
+/// (even alongside partial `errors` for deleted/private repos) from a transient batch failure.
+///
+/// Null or missing aliases are classified as `unavailable` only when `errors[]` reports
+/// `NOT_FOUND` or `FORBIDDEN` for that alias (with no other error on the same alias);
+/// any other null/missing alias is routed to `transient`.
+pub fn parse_graphql_batch(body: str, chunk: [str]) -> GqlBatchOutcome {
+    let resp = std.json.decode<GqlResp>(body) catch {
+        e => return .Transient { reason: "invalid JSON: ${e.format()}" }
+    }
+    let .Some(data) = resp.data else {
+        let reason = match resp.message {
+            .Some(m) => if m.is_empty() { "missing data" } else { truncate_chars(m, 200) }
+            .None => "missing data"
+        }
+        return .Transient { reason }
+    }
+    let permanent_aliases: Set<str> = Set.new()
+    let transient_aliases: Set<str> = Set.new()
+    for err in resp.errors ?? [] {
+        if err.path is .Some(p) {
+            if p.root is .Some(alias) {
+                let kind = err.err_type ?? ""
+                if kind == "NOT_FOUND" || kind == "FORBIDDEN" {
+                    let _ = permanent_aliases.insert(alias.clone())
+                } else {
+                    let _ = transient_aliases.insert(alias.clone())
+                }
+            }
+        }
+    }
     let metas: Vec<RepoMeta> = []
     let unavailable: Vec<str> = []
-    let .Some(data) = resp.data else {
-        for full in chunk { unavailable.push(full.clone()) }
-        return (metas, unavailable)
-    }
+    let transient: Vec<str> = []
     for j in 0..chunk.len() {
         let full = chunk[j]
-        let .Some(.Some(v)) = data.lookup("r$j") else {
-            unavailable.push(full.clone())
+        let alias = "r$j"
+        let .Some(.Some(v)) = data.lookup(alias) else {
+            if permanent_aliases.contains(alias) && !transient_aliases.contains(alias) {
+                unavailable.push(full.clone())
+            } else {
+                transient.push(full.clone())
+            }
             continue
         }
         if v.is_private != .Some(false) || v.is_fork != .Some(false) || (v.is_empty ?? false) {
@@ -1732,7 +1923,7 @@ pub fn parse_graphql_batch(body: str, chunk: [str]) -> (Vec<RepoMeta>, Vec<str>)
             oid,
         })
     }
-    (metas, unavailable)
+    .Ok { metas, unavailable, transient }
 }
 
 @derive(std.Json)

@@ -36,7 +36,7 @@ pub fn meta(s: Snapshot) -> Meta {
     Meta {
         og_title: "Blood Watch: ${compact_u64(lines)} lines of Blood",
         description: "Track the growth of the Blood programming language on GitHub. Explore public repositories, daily line counts, stars and downloadable snapshots.",
-        social: "${quantity(lines, "line")} of Blood across ${quantity(repos, "public repo")} and ${quantity(owners, "account")} on GitHub. Updated daily. Identical files count once.",
+        social: "${quantity(lines, "line")} of Blood across ${quantity(repos, "public repo")} and ${quantity(owners, "account")} on GitHub. Updated hourly. Identical files count once.",
         alt: "Blood Watch: ${fmt_u64(lines)} lines of Blood in ${fmt_u64(repos)} public GitHub repositories.",
     }
 }
@@ -221,7 +221,7 @@ priv fn method_items(s: Snapshot) -> Vec<(str, str)> {
     }
     let areas_text = "${std.text.join(area_parts, " · ")} lines before deduplication."
     [
-        ("Discovery", "Each day we search GitHub for Blood files and repositories, then recheck previous matches. We count only current default branches of public, non-fork repos. Deleted, private and forked repos drop out. GitHub limits search results, so this is a lower bound."),
+        ("Discovery", "Each hour we recheck known repositories and search GitHub for new ones, with a full code search every four hours. We count only current default branches of public, non-fork repos. Deleted, private and forked repos drop out. GitHub limits search results, so this is a lower bound."),
         ("Files", "A repo needs a Blood manifest (package.blood or workspace.blood) or a namespace header with Blood syntax. We count regular .blood files up to $mib MiB. We skip symlinks, binary files and caches such as .blood/, node_modules/ and target/. This run skipped $skipped_text."),
         ("Identical files", "${fmt_u64(t.gross_lines)} lines minus ${fmt_u64(t.duplicate_lines)} duplicate lines leaves ${fmt_u64(t.lines)}. We count each Git blob SHA-1 once, crediting ${s.core.name} first, then other $org repos, then the community. Edited copies count separately. The table shows full repo counts before deduplication."),
         ("Code", "Code excludes blank lines and lines starting with // after whitespace. Inline and block comments remain. File paths determine the kind, for example *_tests.blood, gen/ and vendor/. For identical files in multiple paths, source takes priority over tests, then generated, then vendored files."),

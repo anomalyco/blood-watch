@@ -1,6 +1,6 @@
 # Blood Watch
 
-Blood Watch tracks public [Blood](https://blood-lang.org/) repositories on GitHub, deduplicating identical `.blood` files across repos and publishing daily snapshots, charts, CSV/JSON downloads, and an Open Graph card.
+Blood Watch tracks public [Blood](https://blood-lang.org/) repositories on GitHub, deduplicating identical `.blood` files across repos and publishing hourly-refreshed counts, daily history snapshots, charts, CSV/JSON downloads, and an Open Graph card.
 
 The entire collector, static site generator, Open Graph PNG/TrueType renderer, verifier, local HTTP server, and interactive client are written in Blood (`0.0.22`) using only Blood's standard library and first-party `source: .Blood` packages (`image`, `csv`, `regex`, and `http`, pinned in `package.lock`)—no npm, Python, TypeScript, or Worker JavaScript. The `core/` and `web/` packages stay dependency-free for the browser module. The only non-Blood source files are `web/boot.js` (the minimal zero-logic DOM/SVG bridge browsers require to instantiate and drive a zero-import WebAssembly module) and `assets/styles.css` (CSS).
 
@@ -39,7 +39,7 @@ blood build cmd.main --release -o .local/blood-watch
 
 ### Commands
 
-- `blood-watch collect [options]` — discover and count public Blood repos via `gh` and `git` (supports `--offline-from` for cached rebuilds).
+- `blood-watch collect [options]` — discover and count public Blood repos via `gh` and `git` (supports `--skip-code-search` for fast refreshes, `--skip-discovery`, `--gql-workers`, `--tree-workers`, `--blob-workers`, and `--offline-from` for cached rebuilds).
 - `blood-watch build [--data-dir DIR] [--dist-dir DIR] [--site-url URL] [--wasm PATH] [--skip-og] [--build-wasm]` — render `dist/` with content-hashed `assets/boot.<hash>.js` and `assets/app.<hash>.wasm`.
 - `blood-watch og [latest.json] [out.png] [--fonts-dir DIR]` — render `og.png` directly from a snapshot.
 - `blood-watch verify [--dist-dir DIR] [--site-url URL] [--denylist PATH]` — check required files, symlinks/dotfiles/extensions, PNG dimensions, WASM binary framing and zero imports, snapshot/history math, CSV formula safety, HTML/CSP/JS sinks, and forbidden patterns.

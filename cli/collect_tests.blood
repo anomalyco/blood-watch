@@ -413,6 +413,32 @@ test "cache JSON round-trip for blobs, trees, and known_repos" {
     let k_raw = encode_known_repos_json(names)
     let k_dec = decode_known_repos_json(k_raw)?
     assert k_dec == names
+
+    let stars: Map<str, CachedStarPage> = Map.new()
+    stars.insert("1", CachedStarPage {
+        first: "2026-12-12T00:00:00Z",
+        last: .Some("2026-12-12T01:00:00Z"),
+        count: 100,
+        fetched_at: 1_800_000_000,
+    })
+    stars.insert("42", CachedStarPage {
+        first: "2026-12-20T00:00:00Z",
+        last: .None,
+        count: 1,
+        fetched_at: 1_800_000_123,
+    })
+    let s_raw = encode_stars_json(stars)
+    let s_dec = decode_stars_json(s_raw)?
+    assert s_dec.len() == 2
+    assert s_dec.lookup("1") == stars.lookup("1")
+    assert s_dec.lookup("42") == stars.lookup("42")
+
+    let rels: Vec<core.ReleaseEntry> = [
+        core.ReleaseEntry { tag: "v0.0.1", at: "2026-12-12T00:00:00Z" },
+        core.ReleaseEntry { tag: "v0.0.2", at: "2026-12-15T00:00:00Z" },
+    ]
+    let r_dec = decode_releases_json(encode_releases_json(rels))?
+    assert r_dec == rels
 }
 
 test "parse_http_response and parse_cat_file_frame" {
@@ -443,24 +469,45 @@ test "parse_http_response and parse_cat_file_frame" {
 }
 
 test "parse_collect_args and star/release helpers" {
+    let defs = cli.parse<CollectOpts>([])?
+    defs.validate()?
+    assert !defs.skip_discovery && !defs.skip_code_search
+    assert defs.gql_workers == 6 && defs.tree_workers == 12 && defs.blob_workers == 10
+    assert defs.max_code_pages is .None
+
     let opts = cli.parse<CollectOpts>(
-        ["--skip-discovery", "--max-code-pages=2", "--tree-workers", "8", "--blob-workers", "3", "--dry-run", "--data-dir", "d", "--cache-dir=c"],
+        ["--skip-discovery", "--skip-code-search", "--max-code-pages=2", "--gql-workers", "5", "--tree-workers", "8", "--blob-workers", "3", "--dry-run", "--data-dir", "d", "--cache-dir=c"],
     )?
     opts.validate()?
     assert opts.skip_discovery
+    assert opts.skip_code_search
     assert opts.max_code_pages == .Some(2)
+    assert opts.gql_workers == 5
     assert opts.tree_workers == 8
     assert opts.blob_workers == 3
     assert opts.dry_run
     assert opts.data_dir == "d"
     assert opts.cache_dir == "c"
     assert opts.offline_from is .None
+
+    let zero_cp = cli.parse<CollectOpts>(["--max-code-pages", "0"])?
+    zero_cp.validate()?
+    assert zero_cp.max_code_pages == .Some(0)
+    assert effective_code_pages(10, .Some(0)) == 0
+    assert effective_code_pages(10, .Some(3)) == 3
+    assert effective_code_pages(5, .Some(10)) == 5
+    assert effective_code_pages(5, .None) == 5
+
+    let zero_gql = cli.parse<CollectOpts>(["--gql-workers", "0"])?
+    assert (try zero_gql.validate()).is_err()
     let zero_w = cli.parse<CollectOpts>(["--tree-workers", "0"])?
     assert (try zero_w.validate()).is_err()
     assert (try cli.parse<CollectOpts>(["--bogus"])).is_err()
 
     assert sample_star_pages(0).is_empty()
     assert sample_star_pages(250) == [1, 2, 3]
+    let sp10k = sample_star_pages(10_000)
+    assert sp10k[0] == 1 && sp10k[1] == 2 && sp10k[sp10k.len() - 1] == 100
     let sp = sample_star_pages(50_000)
     assert sp[0] == 1 && sp[1] == 2 && sp[sp.len() - 1] == 400
 
@@ -494,14 +541,35 @@ test "parse_search_page, parse_graphql_batch, and parse_tree_response" {
     assert csp.incomplete && csp.repos.len() == 1 && csp.repos[0] == "x/y"
 
     let oid = repeat_char("9", 40)
-    let gql = "{\"data\":{\"r0\":{\"nameWithOwner\":\"a/b\",\"isPrivate\":false,\"isFork\":false,\"isArchived\":false,\"isEmpty\":false,\"description\":\"hi\",\"stargazerCount\":7,\"forkCount\":2,\"createdAt\":\"2026-12-12T00:00:00Z\",\"pushedAt\":\"2026-12-20T00:00:00Z\",\"owner\":{\"login\":\"a\",\"__typename\":\"Organization\"},\"licenseInfo\":{\"spdxId\":\"NOASSERTION\"},\"primaryLanguage\":{\"name\":\"Rust\"},\"languages\":{\"totalSize\":123},\"defaultBranchRef\":{\"name\":\"dev\",\"target\":{\"oid\":\"$oid\"}}},\"r1\":null}}"
+    let gql = "{\"data\":{\"r0\":{\"nameWithOwner\":\"a/b\",\"isPrivate\":false,\"isFork\":false,\"isArchived\":false,\"isEmpty\":false,\"description\":\"hi\",\"stargazerCount\":7,\"forkCount\":2,\"createdAt\":\"2026-12-12T00:00:00Z\",\"pushedAt\":\"2026-12-20T00:00:00Z\",\"owner\":{\"login\":\"a\",\"__typename\":\"Organization\"},\"licenseInfo\":{\"spdxId\":\"NOASSERTION\"},\"primaryLanguage\":{\"name\":\"Rust\"},\"languages\":{\"totalSize\":123},\"defaultBranchRef\":{\"name\":\"dev\",\"target\":{\"oid\":\"$oid\"}}},\"r1\":null},\"errors\":[{\"type\":\"NOT_FOUND\",\"path\":[\"r1\"],\"message\":\"Could not resolve\"}]}"
     let chunk: Vec<str> = ["a/b", "missing/repo"]
-    let pair = parse_graphql_batch(gql, chunk.view_of())?
-    assert pair.0.len() == 1 && pair.1.len() == 1
-    assert pair.0[0].name == "a/b" && pair.0[0].owner_type == "Organization"
-    assert pair.0[0].branch == "dev" && pair.0[0].other_bytes == 123
-    assert pair.0[0].primary_language == .Some("Rust")
-    assert pair.1[0] == "missing/repo"
+    let .Ok { metas, unavailable, transient } = parse_graphql_batch(gql, chunk.view_of()) else {
+        assert false
+        return
+    }
+    assert metas.len() == 1 && unavailable.len() == 1 && transient.is_empty()
+    assert metas[0].name == "a/b" && metas[0].owner_type == "Organization"
+    assert metas[0].branch == "dev" && metas[0].other_bytes == 123
+    assert metas[0].primary_language == .Some("Rust")
+    assert unavailable[0] == "missing/repo"
+
+    // Per-alias null classification: only NOT_FOUND/FORBIDDEN are unavailable;
+    // other errors (including missing type, integer path segments, or no error entry) are transient.
+    let gql_errs = "{\"data\":{\"r0\":null,\"r1\":null,\"r2\":null,\"r3\":null,\"r4\":null,\"r5\":null},\"errors\":[{\"type\":\"FORBIDDEN\",\"path\":[\"r0\"]},{\"type\":\"INTERNAL\",\"path\":[\"r1\"]},{\"path\":[\"r2\"],\"message\":\"Something went wrong\"},{\"type\":\"TIMEOUT\",\"path\":[\"r3\",\"languages\",0]},{\"type\":\"NOT_FOUND\",\"path\":[\"r4\"]},{\"type\":\"INTERNAL\",\"path\":[\"r4\"]}]}"
+    let err_chunk: Vec<str> = ["o/forbid", "o/internal", "o/untyped", "o/nested", "o/mixed", "o/noerr"]
+    let .Ok { metas: em, unavailable: eu, transient: et } = parse_graphql_batch(gql_errs, err_chunk.view_of()) else {
+        assert false
+        return
+    }
+    assert em.is_empty()
+    assert eu == ["o/forbid"]
+    assert et == ["o/internal", "o/untyped", "o/nested", "o/mixed", "o/noerr"]
+
+    // Transient GraphQL batch failures: missing data, null data, and invalid JSON.
+    let rl = parse_graphql_batch("{\"message\":\"API rate limit exceeded\"}", chunk.view_of())
+    assert rl == .Transient { reason: "API rate limit exceeded" }
+    assert parse_graphql_batch("{\"data\":null,\"errors\":[{\"message\":\"boom\"}]}", chunk.view_of()) is .Transient { .. }
+    assert parse_graphql_batch("<html>502 Bad Gateway</html>", chunk.view_of()) is .Transient { .. }
 
     let big = MAX_BLOB_BYTES + 1
     let tr = parse_tree_response(std.bytes.of_str(
@@ -553,4 +621,70 @@ test "rate-limit delay clamping and anonymous git env stripping" {
     assert clean.contains("GIT_TERMINAL_PROMPT=0")
     assert clean.contains("GIT_CONFIG_NOSYSTEM=1")
     assert clean.contains("GIT_CONFIG_GLOBAL=/dev/null")
+}
+
+test "star_page_is_fresh, order_blob_jobs_lpt, and fmt_elapsed_ms" {
+    let now_s: i64 = 1_800_000_000
+    let full = CachedStarPage {
+        first: "2026-12-12T00:00:00Z",
+        last: .Some("2026-12-12T01:00:00Z"),
+        count: 100,
+        fetched_at: now_s - 100,
+    }
+    assert star_page_is_fresh(full, 1, 10, now_s)
+    assert star_page_is_fresh(full, 8, 10, now_s)
+    assert !star_page_is_fresh(full, 9, 10, now_s)
+    assert !star_page_is_fresh(full, 10, 10, now_s)
+    assert !star_page_is_fresh(full, 1, 2, now_s)
+    assert !star_page_is_fresh(full, 1, 1, now_s)
+    assert !star_page_is_fresh(full, 1, 0, now_s)
+
+    let partial = CachedStarPage { first: "a", last: .Some("b"), count: 99, fetched_at: now_s }
+    assert !star_page_is_fresh(partial, 1, 10, now_s)
+
+    let just_fresh = CachedStarPage { first: "a", last: .Some("b"), count: 100, fetched_at: now_s - STAR_CACHE_TTL_SECS + 1 }
+    assert star_page_is_fresh(just_fresh, 1, 10, now_s)
+    let stale = CachedStarPage { first: "a", last: .Some("b"), count: 100, fetched_at: now_s - STAR_CACHE_TTL_SECS }
+    assert !star_page_is_fresh(stale, 1, 10, now_s)
+    let future = CachedStarPage { first: "a", last: .Some("b"), count: 100, fetched_at: now_s + 1 }
+    assert !star_page_is_fresh(future, 1, 10, now_s)
+    let neg_min = CachedStarPage { first: "a", last: .Some("b"), count: 100, fetched_at: std.i64.MIN }
+    assert !star_page_is_fresh(neg_min, 1, 10, now_s)
+    let zero_ts = CachedStarPage { first: "a", last: .Some("b"), count: 100, fetched_at: 0 }
+    assert !star_page_is_fresh(zero_ts, 1, 10, now_s)
+    let pos_max = CachedStarPage { first: "a", last: .Some("b"), count: 100, fetched_at: std.i64.MAX }
+    assert !star_page_is_fresh(pos_max, 1, 10, now_s)
+
+    assert star_page_is_retained(now_s, now_s)
+    assert star_page_is_retained(now_s - STAR_CACHE_KEEP_SECS, now_s)
+    assert !star_page_is_retained(now_s - STAR_CACHE_KEEP_SECS - 1, now_s)
+    assert !star_page_is_retained(now_s + 1, now_s)
+    assert !star_page_is_retained(std.i64.MAX, now_s)
+    assert !star_page_is_retained(0, now_s)
+    assert !star_page_is_retained(std.i64.MIN, now_s)
+    assert !star_page_is_retained(std.i64.MIN, std.i64.MAX)
+
+    let tr_repos: Set<str> = Set.new()
+    assert !tree_key_repo_in("Acme/Foo@deadbeef", tr_repos)
+    let _ = tr_repos.insert("acme/foo")
+    assert tree_key_repo_in("Acme/Foo@deadbeef", tr_repos)
+    assert !tree_key_repo_in("acme/bar@deadbeef", tr_repos)
+    assert !tree_key_repo_in("acme/foo", tr_repos)
+
+    let counts: Vec<(str, u64)> = [
+        ("z/small", 2),
+        ("b/mid", 10),
+        ("m/big", 50),
+        ("a/mid", 10),
+    ]
+    assert order_blob_jobs_lpt(counts.view_of()) == [2, 3, 1, 0]
+    let empty_counts: Vec<(str, u64)> = []
+    assert order_blob_jobs_lpt(empty_counts.view_of()).is_empty()
+
+    assert fmt_elapsed_ms(0) == "0ms"
+    assert fmt_elapsed_ms(42) == "42ms"
+    assert fmt_elapsed_ms(999) == "999ms"
+    assert fmt_elapsed_ms(1000) == "1.0s"
+    assert fmt_elapsed_ms(1450) == "1.4s"
+    assert fmt_elapsed_ms(12_390) == "12.3s"
 }

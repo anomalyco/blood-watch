@@ -32,7 +32,7 @@ pub fn headline(d: Data, metric: Metric) -> Headline {
         count: fmt_u64(total_val),
         community: "${share(comm_val, total_val)} community",
         change,
-        scope: "${quantity(duplicates, "duplicate line")} removed. updated daily.",
+        scope: "${quantity(duplicates, "duplicate line")} removed. updated hourly.",
     }
 }
 
@@ -41,13 +41,17 @@ pub fn headline(d: Data, metric: Metric) -> Headline {
 /// A comma has the same 600-unit advance as a digit in OpenMono; wrapping only the
 /// separators closes them up while keeping the number selectable and digits on their cells.
 pub fn digits(count: str) -> Vec<Child> {
-    let parts = count.split(",")
-    let out: Vec<Child> = Vec.with_capacity(if parts.is_empty() { 0 } else { parts.len() * 2 - 1 })
-    for i in 0..parts.len() {
-        if i > 0 {
-            out.push(el(h("span", [attr("class", "comma")], [txt(",")])))
+    let out: Vec<Child> = []
+    let len = count.len()
+    let pos: u64 = 0
+    while pos <= len {
+        let comma = count.find_from(",", pos) ?? len
+        if pos > 0 {
+            out.push(el_txt("span", "comma", ","))
         }
-        out.push(txt(parts[i]))
+        out.push(.Text(count[pos..comma].clone()))
+        if comma == len { break }
+        pos = comma + 1
     }
     out
 }
@@ -178,7 +182,7 @@ pub fn composition(d: Data, mode: Mode, metric: Metric, f: Filters) -> Node {
             let kt = d.kinds.get(k)
             out.push(CompPart {
                 key: k.as_str(),
-                label: std.text.ascii_lower_str(kind_label(k)),
+                label: std.text.lower(kind_label(k)),
                 amount: kt.metric(metric),
                 qty: kt.files,
             })
@@ -196,11 +200,11 @@ pub fn composition(d: Data, mode: Mode, metric: Metric, f: Filters) -> Node {
 
     let children: Vec<Child> = Vec.with_capacity(parts.len() + 2)
     children.push(el(h("div", [attr("class", "columns"), attr("aria-hidden", "true")], [
-        el(h("span", [], [txt(mode_str)])),
-        el(h("span", [attr("class", "scale")], [txt("total (100%)")])),
-        el(h("span", [attr("class", "pct")], [txt("share")])),
-        el(h("span", [attr("class", "amount")], [txt(line_label(metric))])),
-        el(h("span", [attr("class", "qty")], [txt(if owner { "repos" } else { "files" })])),
+        el_plain("span", mode_str),
+        el_txt("span", "scale", "total (100%)"),
+        el_txt("span", "pct", "share"),
+        el_txt("span", "amount", line_label(metric)),
+        el_txt("span", "qty", if owner { "repos" } else { "files" }),
     ])))
 
     let qty_unit = if owner { "repo" } else { "file" }
@@ -218,16 +222,16 @@ pub fn composition(d: Data, mode: Mode, metric: Metric, f: Filters) -> Node {
             attr("aria-label", "${p.label}, $count, $amount, $pct_str. Filter repositories."),
             attr("aria-controls", "repositories"),
         ], [
-            el(h("span", [attr("class", "label")], [txt(p.label)])),
+            el_txt("span", "label", p.label),
             el(bar(p.amount, total, i > 0)),
-            el(h("span", [attr("class", "pct")], [txt(pct_str)])),
-            el(h("span", [attr("class", "amount")], [txt(fmt_u64(p.amount))])),
-            el(h("span", [attr("class", "qty")], [txt(fmt_u64(p.qty))])),
+            el_txt("span", "pct", pct_str),
+            el_txt("span", "amount", fmt_u64(p.amount)),
+            el_txt("span", "qty", fmt_u64(p.qty)),
         ])))
     }
-    children.push(el(h("p", [attr("class", "try")], [
-        el(h("span", [attr("class", "try-act")], [txt("select a row to filter repositories below.")])),
-    ])))
+    children.push(el_cls("p", "try", [
+        el_txt("span", "try-act", "select a row to filter repositories below."),
+    ]))
 
     h("div", [
         attr("id", "composition"),
@@ -262,10 +266,10 @@ pub fn more_filters(d: Data, f: Filters) -> Vec<Node> {
     let buttons: Vec<Node> = []
     if f.group == .Core || f.group == .Other {
         let who = if f.group == .Core { d.core.clone() } else { "other Anomaly repos" }
-        buttons.push(h("button", [attr("id", "clear-owner")], [txt("only $who ×")]))
+        buttons.push(h_id_txt("button", "clear-owner", "only $who ×"))
     }
     if f.kind is .Some(k) {
-        buttons.push(h("button", [attr("id", "clear-kind")], [txt("contains ${std.text.ascii_lower_str(kind_label(k))} lines ×")]))
+        buttons.push(h_id_txt("button", "clear-kind", "contains ${std.text.lower(kind_label(k))} lines ×"))
     }
     buttons
 }
@@ -327,10 +331,10 @@ pub fn row(r: Row, d: Data, metric: Metric, sort: Sort) -> Node {
 
     let repo_cell: Vec<Child> = [
         el(h("a", move link_attrs, [
-            el(h("span", [attr("class", "name")], [
-                el(h("span", [attr("class", "owner")], [txt("$owner/")])),
+            el_cls("span", "name", [
+                el_txt("span", "owner", "$owner/"),
                 txt(repo_name),
-            ])),
+            ]),
             el(arrow_icon()),
         ])),
     ]
@@ -343,14 +347,14 @@ pub fn row(r: Row, d: Data, metric: Metric, sort: Sort) -> Node {
 
     let val = r.metric(metric)
     h("tr", [], [
-        el(h("td", [attr("class", "repo")], move repo_cell)),
-        el(h("td", [attr("class", "files")], [txt(fmt_u64(r.files))])),
-        el(h("td", [attr("class", "stars")], [txt(fmt_u64(r.stars))])),
+        el_cls("td", "repo", move repo_cell),
+        el_txt("td", "files", fmt_u64(r.files)),
+        el_txt("td", "stars", fmt_u64(r.stars)),
         el(h("td", [attr("class", "date"), attr("title", date_iso)], [txt(short_date)])),
-        el(h("td", [attr("class", "lines")], [
+        el_cls("td", "lines", [
             txt(fmt_u64(val)),
             el(bar(val, d.max.metric(metric), r.group != .Community)),
-        ])),
+        ]),
     ])
 }
 
@@ -364,7 +368,7 @@ pub fn pagination(shown: u64, n: u64) -> Vec<Node> {
     if n == 0 {
         return [
             h("p", [], [txt("no matching repositories.")]),
-            h("button", [attr("id", "reset")], [txt("clear filters")]),
+            h_id_txt("button", "reset", "clear filters"),
         ]
     }
     let out: Vec<Node> = [
@@ -372,7 +376,7 @@ pub fn pagination(shown: u64, n: u64) -> Vec<Node> {
     ]
     if shown < n {
         let label = if n - shown > PAGE_SIZE { "show $PAGE_SIZE more" } else { "show all ${fmt_u64(n)}" }
-        out.push(h("button", [attr("id", "more")], [txt(label)]))
+        out.push(h_id_txt("button", "more", label))
     }
     out
 }

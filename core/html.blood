@@ -43,6 +43,7 @@ pub fn Attrs.push(mut a: Attrs, name: str, value: str) {
 }
 
 /// Constructs an attribute pair.
+@inline(never)
 pub fn attr(name: str, value: str) -> Attr {
     Attr { name: name.clone(), value: value.clone() }
 }
@@ -93,6 +94,7 @@ pub enum Child {
 }
 
 /// Constructs an element node.
+@inline(never)
 pub fn h(tag: str, move attrs: Vec<Attr>, move children: Vec<Child>) -> Node {
     Node { tag: tag.clone(), attrs, children }
 }
@@ -103,8 +105,34 @@ pub fn el(move n: Node) -> Child {
 }
 
 /// Wraps plain text as a child.
+@inline(never)
 pub fn txt(s: str) -> Child {
     .Text(s.clone())
+}
+
+@inline(never)
+priv fn el_cls(tag: str, cls: str, move children: Vec<Child>) -> Child {
+    .Elem(h(tag, [attr("class", cls)], move children))
+}
+
+@inline(never)
+priv fn el_txt(tag: str, cls: str, text: str) -> Child {
+    .Elem(h(tag, [attr("class", cls)], [txt(text)]))
+}
+
+@inline(never)
+priv fn el_plain(tag: str, text: str) -> Child {
+    .Elem(h(tag, [], [txt(text)]))
+}
+
+@inline(never)
+priv fn h_id(tag: str, id: str, move children: Vec<Child>) -> Node {
+    h(tag, [attr("id", id)], move children)
+}
+
+@inline(never)
+priv fn h_id_txt(tag: str, id: str, text: str) -> Node {
+    h(tag, [attr("id", id)], [txt(text)])
 }
 
 /// Validates a URL for `href`/`src` attributes, returning `"about:invalid"` for unsafe values.
