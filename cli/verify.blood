@@ -1,0 +1,989 @@
+namespace cli
+
+priv const MAX_DIST_FILE_BYTES: u64 = 25 * 1024 * 1024
+priv const MAX_ASSET_1MIB: u64 = 1024 * 1024
+priv const DEFAULT_DENYLIST_PATH: str = ".local/denylist.txt"
+
+/// Options controlling `verify_dist`.
+pub struct VerifyOpts {
+    pub dist_dir: str
+    pub site_url: str
+    pub denylist_path: Option<str>
+    pub show_help: bool
+}
+
+/// Summary returned by `verify_dist`.
+@derive(Copy)
+pub struct VerifyReport {
+    pub files: u64
+    pub total_bytes: u64
+    pub repos: u64
+    pub lines: u64
+    pub history_days: u64
+    pub og_bytes: u64
+    pub wasm_bytes: u64
+}
+
+/// Usage text for `blood-watch verify`.
+pub fn verify_usage() -> str {
+    "usage: blood-watch verify [options]\n\nOptions:\n  --dist-dir DIR    Built output directory (env: DIST_DIR, default: dist)\n  --site-url URL    Canonical site URL, optional subpath (env: SITE_URL)\n  --denylist PATH   Optional private substring denylist (env: BLOOD_WATCH_DENYLIST;\n                    auto-loads .local/denylist.txt when present)\n  -h, --help        Show this help\n"
+}
+
+/// Parses `blood-watch verify` arguments on top of environment defaults.
+pub fn parse_verify_args(args: [str], defaults: VerifyOpts) -> VerifyOpts fails { CliError } {
+    let opts = VerifyOpts {
+        dist_dir: defaults.dist_dir.clone(),
+        site_url: defaults.site_url.clone(),
+        denylist_path: defaults.denylist_path.clone(),
+        show_help: false,
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let pair = cli_split_flag(args[i])
+        let flag = pair.0
+        let inline = pair.1
+        if flag == "-h" || flag == "--help" {
+            opts.show_help = true
+            return opts
+        } else if flag == "--dist-dir" {
+            opts.dist_dir = cli_take_value(args, mut i, flag, inline)?
+        } else if flag == "--site-url" {
+            opts.site_url = cli_take_value(args, mut i, flag, inline)?
+        } else if flag == "--denylist" {
+            opts.denylist_path = .Some(cli_take_value(args, mut i, flag, inline)?)
+        } else {
+            fail .Usage { msg: "unknown verify argument: ${args[i]}" }
+        }
+        i += 1
+    }
+    opts
+}
+
+priv fn required_dist_files() -> Vec<str> {
+    [
+        "index.html",
+        "404.html",
+        "og.png",
+        "favicon.ico",
+        "favicon.svg",
+        "apple-touch-icon.png",
+        "icon-192.png",
+        "icon-512.png",
+        "site.webmanifest",
+        "robots.txt",
+        "sitemap.xml",
+        "llms.txt",
+        "llms-full.txt",
+        "data/latest.json",
+        "data/history.json",
+        "data/repos.csv",
+        "print.svg",
+        "footer-signature.svg",
+        "_headers",
+    ]
+}
+
+priv fn file_ext_lower(rel: str) -> str {
+    let len = rel.len()
+    let i = len
+    while i > 0 {
+        i -= 1
+        let b = rel.byte(i)
+        if b == '/' {
+            return ""
+        }
+        if b == '.' {
+            return core.ascii_lower(rel[i..len].clone())
+        }
+    }
+    ""
+}
+
+priv fn is_text_ext(ext: str) -> bool {
+    ext == ".html" || ext == ".js" || ext == ".css" || ext == ".json" ||
+        ext == ".csv" || ext == ".txt" || ext == ".xml" || ext == ".svg" ||
+        ext == ".webmanifest" || ext == ".md"
+}
+
+priv fn is_allowed_ext(ext: str) -> bool {
+    is_text_ext(ext) || ext == ".png" || ext == ".ico" || ext == ".woff2" || ext == ".wasm"
+}
+
+priv fn is_root_meta_file(rel: str) -> bool {
+    rel == "_headers" || rel == "_redirects"
+}
+
+priv fn is_boot_bundle(rel: str) -> bool {
+    if !rel.starts_with("assets/boot.") || !rel.ends_with(".js") {
+        return false
+    }
+    let mid_start: u64 = 12
+    let mid_end = rel.len() - 3
+    if mid_end <= mid_start {
+        return false
+    }
+    for i in mid_start..mid_end {
+        if rel.byte(i) == '/' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_wasm_bundle(rel: str) -> bool {
+    if !rel.starts_with("assets/app.") || !rel.ends_with(".wasm") {
+        return false
+    }
+    let mid_start: u64 = 11
+    let mid_end = rel.len() - 5
+    if mid_end <= mid_start {
+        return false
+    }
+    for i in mid_start..mid_end {
+        if rel.byte(i) == '/' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn is_path_ident_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '.' || b == '_' || b == '-'
+}
+
+priv fn is_path_prefix_delim(b: u8) -> bool {
+    is_ascii_ws(b) || b == '"' || b == '\'' || b == '(' || b == ':' ||
+        b == '=' || b == ',' || b == '[' || b == '{' || b == '>' || b == '`'
+}
+
+priv fn has_local_home_path(text: str, prefix: str) -> bool {
+    let len = text.len()
+    let plen = prefix.len()
+    let pos: u64 = 0
+    while pos < len {
+        let hit = text.find_from(prefix, pos) ?? len
+        if hit == len {
+            return false
+        }
+        let before_ok = hit == 0 || is_path_prefix_delim(text.byte(hit - 1))
+        let after = hit + plen
+        if before_ok && after < len && is_path_ident_byte(text.byte(after)) {
+            return true
+        }
+        pos = hit + 1
+    }
+    false
+}
+
+priv fn has_token_run(text: str, prefix: str, min_run: u64, allow_underscore: bool, word_bounded: bool) -> bool {
+    let len = text.len()
+    let plen = prefix.len()
+    let pos: u64 = 0
+    while pos < len {
+        let hit = text.find_from(prefix, pos) ?? len
+        if hit == len {
+            return false
+        }
+        let start_ok = !word_bounded || hit == 0 || !is_word_byte(text.byte(hit - 1))
+        if start_ok {
+            let j = hit + plen
+            while j < len {
+                let b = text.byte(j)
+                if is_ascii_alnum(b) || (allow_underscore && b == '_') {
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            let run = j - (hit + plen)
+            let end_ok = !word_bounded || j == len || !is_word_byte(text.byte(j))
+            if run >= min_run && end_ok {
+                return true
+            }
+        }
+        pos = hit + 1
+    }
+    false
+}
+
+priv fn has_localhost_port(text: str) -> bool {
+    let needle = "http://localhost:"
+    let len = text.len()
+    let pos: u64 = 0
+    while pos < len {
+        let hit = text.find_from(needle, pos) ?? len
+        if hit == len {
+            return false
+        }
+        let after = hit + needle.len()
+        if after < len && is_ascii_digit(text.byte(after)) {
+            return true
+        }
+        pos = hit + 1
+    }
+    false
+}
+
+priv fn has_word_suffix(lower: str, needle: str) -> bool {
+    let len = lower.len()
+    let pos: u64 = 0
+    while pos < len {
+        let hit = lower.find_from(needle, pos) ?? len
+        if hit == len {
+            return false
+        }
+        let after = hit + needle.len()
+        if after == len || !is_word_byte(lower.byte(after)) {
+            return true
+        }
+        pos = hit + 1
+    }
+    false
+}
+
+/// Scans `text` for generic forbidden local paths, URLs, credentials, and internal IDs.
+///
+/// Returns the short category label of the first match, or `.None` when clean.
+pub fn find_forbidden_pattern(text: str) -> Option<str> {
+    if has_local_home_path(text, "/Users/") || has_local_home_path(text, "/home/") {
+        return .Some("local home path")
+    }
+    if text.contains("file:///") || text.contains("http://127.0.0.1") || has_localhost_port(text) {
+        return .Some("local/file url")
+    }
+    let lower = core.ascii_lower(text)
+    if has_word_suffix(lower, ".ts.net") {
+        return .Some("tailnet host")
+    }
+    if has_token_run(text, "ghp_", 20, false, false) ||
+        has_token_run(text, "github_pat_", 20, true, false) ||
+        text.contains("CLOUDFLARE_API_TOKEN") {
+        return .Some("credential marker")
+    }
+    if has_token_run(text, "ses_", 12, false, true) {
+        return .Some("session id")
+    }
+    if has_token_run(text, "aut_", 12, false, true) {
+        return .Some("automation id")
+    }
+    if text.contains(".local/") {
+        return .Some("local directory path")
+    }
+    .None
+}
+
+/// Parses a denylist file into `(1-based line number, lowercased substring)` entries.
+pub fn parse_denylist(text: str) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() && !trimmed.starts_with("#") {
+            out.push((line_no, core.ascii_lower(trimmed)))
+        }
+    }
+    out
+}
+
+/// Returns the 1-based line number of the first matching denylist rule, or `.None`.
+pub fn find_denylist_hit(text_lower: str, rules: [(u64, str)]) -> Option<u64> {
+    for rule in rules {
+        if text_lower.contains(rule.1) {
+            return .Some(rule.0)
+        }
+    }
+    .None
+}
+
+priv fn read_leb128_u32(data: [u8], mut pos: u64, limit: u64) -> u32 fails { CliError } {
+    let result: u64 = 0
+    let shift: u64 = 0
+    for step in 0..5 {
+        if pos >= limit {
+            fail .Fail { msg: "truncated WASM LEB128 integer" }
+        }
+        let b = data[pos]
+        pos += 1
+        if step == 4 && b > 0x0f {
+            fail .Fail { msg: "overflowing WASM LEB128 u32" }
+        }
+        result = result | ((b & 0x7f).to_u64() << shift)
+        if (b & 0x80) == 0 {
+            return result.to_u32()
+        }
+        shift += 7
+    }
+    fail .Fail { msg: "overflowing WASM LEB128 u32" }
+}
+
+/// Validates a WASM binary's magic header, size (< 1 MiB), section framing, and zero imports.
+pub fn check_wasm_bytes(data: [u8], rel: str) fails { CliError } {
+    let len = data.len()
+    if len >= MAX_ASSET_1MIB {
+        fail .Fail { msg: "WASM file too large in dist/$rel: $len bytes (limit 1 MiB)" }
+    }
+    if len < 8 {
+        fail .Fail { msg: "truncated WASM header in dist/$rel" }
+    }
+    let magic: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+    for i in 0..8 {
+        if data[i] != magic[i] {
+            fail .Fail { msg: "invalid WASM magic/version in dist/$rel" }
+        }
+    }
+    let pos: u64 = 8
+    while pos < len {
+        let sec_id = data[pos]
+        pos += 1
+        let payload_len = read_leb128_u32(data, mut pos, len)?.to_u64()
+        if payload_len > len - pos {
+            fail .Fail { msg: "truncated WASM section $sec_id in dist/$rel" }
+        }
+        let sec_end = pos + payload_len
+        if sec_id == 2 {
+            let cur = pos
+            let count = read_leb128_u32(data, mut cur, sec_end)?
+            if count != 0 {
+                fail .Fail { msg: "WASM module dist/$rel must have 0 imports (found $count)" }
+            }
+        }
+        pos = sec_end
+    }
+}
+
+priv fn check_og_png(data: [u8]) fails { CliError } {
+    if data.len() >= MAX_ASSET_1MIB {
+        fail .Fail { msg: "og.png too large: ${data.len()} bytes" }
+    }
+    if data.len() < 24 {
+        fail .Fail { msg: "og.png is truncated" }
+    }
+    let sig: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    for i in 0..8 {
+        if data[i] != sig[i] {
+            fail .Fail { msg: "og.png must be a valid PNG" }
+        }
+    }
+    let w = std.bytes.load_u32_be(data, 16)
+    let h = std.bytes.load_u32_be(data, 20)
+    if w != 1200 || h != 630 {
+        fail .Fail { msg: "og.png must be 1200x630 (got ${w}x${h})" }
+    }
+}
+
+priv fn is_formula_byte(b: u8) -> bool {
+    b == '=' || b == '+' || b == '-' || b == '@' || b == '\t' || b == '\r'
+}
+
+/// Validates CSV row count (`expected_repos + 1`) and rejects formula-injection prefixes on cells.
+pub fn check_csv(csv: str, expected_repos: u64) fails { CliError } {
+    let len = csv.len()
+    let pos: u64 = 0
+    let rows: u64 = 0
+    while pos < len {
+        // Also guard raw line starts on data rows.
+        if rows > 0 && is_formula_byte(csv.byte(pos)) {
+            fail .Fail { msg: "CSV formula prefix on row $rows" }
+        }
+        loop {
+            let first_byte: Option<u8> = .None
+            if pos < len && csv.byte(pos) == '"' {
+                pos += 1
+                let closed = false
+                while pos < len {
+                    let b = csv.byte(pos)
+                    if b == '"' {
+                        if pos + 1 < len && csv.byte(pos + 1) == '"' {
+                            if first_byte.is_none() {
+                                first_byte = .Some('"')
+                            }
+                            pos += 2
+                        } else {
+                            pos += 1
+                            closed = true
+                            break
+                        }
+                    } else {
+                        if first_byte.is_none() {
+                            first_byte = .Some(b)
+                        }
+                        pos += 1
+                    }
+                }
+                if !closed {
+                    fail .Fail { msg: "unterminated quoted CSV cell on row $rows" }
+                }
+            } else {
+                while pos < len {
+                    let b = csv.byte(pos)
+                    if b == ',' || b == '\n' {
+                        break
+                    }
+                    if b == '\r' && pos + 1 < len && csv.byte(pos + 1) == '\n' {
+                        break
+                    }
+                    if first_byte.is_none() {
+                        first_byte = .Some(b)
+                    }
+                    pos += 1
+                }
+            }
+            if rows > 0 {
+                if first_byte is .Some(fb) {
+                    if is_formula_byte(fb) {
+                        fail .Fail { msg: "CSV formula prefix in cell on row $rows" }
+                    }
+                }
+            }
+            if pos < len && csv.byte(pos) == ',' {
+                pos += 1
+                continue
+            }
+            if pos < len && csv.byte(pos) == '\r' && pos + 1 < len && csv.byte(pos + 1) == '\n' {
+                pos += 2
+            } else if pos < len && csv.byte(pos) == '\n' {
+                pos += 1
+            } else if pos < len {
+                fail .Fail { msg: "unexpected byte in CSV on row $rows" }
+            }
+            break
+        }
+        rows += 1
+    }
+    let want = expected_repos + 1
+    if rows != want {
+        fail .Fail { msg: "CSV row count mismatch: got $rows, expected $want" }
+    }
+}
+
+priv fn is_tag_name_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '-'
+}
+
+priv fn is_attr_name_byte(b: u8) -> bool {
+    !is_ascii_ws(b) && b != '=' && b != '>' && b != '/' && b != '"' && b != '\''
+}
+
+priv fn is_inline_handler_name(name_lower: str) -> bool {
+    if name_lower.len() < 3 || !name_lower.starts_with("on") {
+        return false
+    }
+    for i in 2..name_lower.len() {
+        let b = name_lower.byte(i)
+        if b < 'a' || b > 'z' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_html_attrs(html: str, mut pos: u64) -> (Vec<(str, str)>, u64) {
+    let len = html.len()
+    let attrs: Vec<(str, str)> = []
+    while pos < len {
+        while pos < len && is_ascii_ws(html.byte(pos)) {
+            pos += 1
+        }
+        if pos >= len {
+            break
+        }
+        let b = html.byte(pos)
+        if b == '>' {
+            return (attrs, pos + 1)
+        }
+        if b == '/' {
+            pos += 1
+            continue
+        }
+        let name_start = pos
+        while pos < len && is_attr_name_byte(html.byte(pos)) {
+            pos += 1
+        }
+        if pos == name_start {
+            pos += 1
+            continue
+        }
+        let name = core.ascii_lower(html[name_start..pos].clone())
+        while pos < len && is_ascii_ws(html.byte(pos)) {
+            pos += 1
+        }
+        let val = ""
+        if pos < len && html.byte(pos) == '=' {
+            pos += 1
+            while pos < len && is_ascii_ws(html.byte(pos)) {
+                pos += 1
+            }
+            if pos < len && (html.byte(pos) == '"' || html.byte(pos) == '\'') {
+                let quote = html.byte(pos)
+                pos += 1
+                let vstart = pos
+                while pos < len && html.byte(pos) != quote {
+                    pos += 1
+                }
+                val = html[vstart..pos].clone()
+                if pos < len {
+                    pos += 1
+                }
+            } else {
+                let vstart = pos
+                while pos < len && !is_ascii_ws(html.byte(pos)) && html.byte(pos) != '>' {
+                    pos += 1
+                }
+                val = html[vstart..pos].clone()
+            }
+        }
+        attrs.push((name, val))
+    }
+    (attrs, len)
+}
+
+priv fn find_attr(attrs: [(str, str)], key: str) -> Option<str> {
+    for a in attrs {
+        if a.0 == key {
+            return .Some(a.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_local_asset_url(url: str, prefix: str) -> bool {
+    url.starts_with(prefix) && !url.starts_with("//")
+}
+
+priv fn find_close_script(html_lower: str, from: u64) -> u64 {
+    let hit = html_lower.find_from("</script", from) ?? html_lower.len()
+    if hit == html_lower.len() {
+        return html_lower.len()
+    }
+    let gt = html_lower.find_from(">", hit + 8) ?? html_lower.len()
+    if gt == html_lower.len() { html_lower.len() } else { gt + 1 }
+}
+
+priv fn check_text_not_nan(chunk: str) fails { CliError } {
+    let t = chunk.trim()
+    if t == "undefined" || t == "NaN" {
+        fail .Fail { msg: "HTML contains rendered $t" }
+    }
+}
+
+/// Validates `index.html` scripts, asset links, inline handlers, headline count, and `NaN`/`undefined`.
+pub fn check_html(html: str, base: str, expected_lines: u64, rel_files: Set<str>, require_bundle: bool) fails { CliError } {
+    let headline = core.fmt_u64(expected_lines)
+    if !html.contains(headline) {
+        fail .Fail { msg: "index.html missing headline line count: $headline" }
+    }
+    let prefix = if base.is_empty() { "/" } else { "$base/" }
+    let html_lower = core.ascii_lower(html)
+    let len = html.len()
+    let pos: u64 = 0
+    let text_start: u64 = 0
+    let saw_boot = false
+    let saw_wasm = false
+
+    while pos < len {
+        let lt = html.find_from("<", pos) ?? len
+        if lt > text_start {
+            check_text_not_nan(html[text_start..lt].clone())?
+        }
+        if lt == len {
+            break
+        }
+        if std.text.matches_at(html, lt, "<!--") {
+            let end_c = html.find_from("-->", lt + 4) ?? len
+            pos = if end_c == len { len } else { end_c + 3 }
+            text_start = pos
+            continue
+        }
+        if lt + 1 < len && is_ascii_alpha(html.byte(lt + 1)) {
+            let name_start = lt + 1
+            let p = name_start
+            while p < len && is_tag_name_byte(html.byte(p)) {
+                p += 1
+            }
+            let tag = core.ascii_lower(html[name_start..p].clone())
+            let parsed = parse_html_attrs(html, mut p)
+            let attrs = parsed.0
+            let after_tag = parsed.1
+
+            for a in attrs {
+                if is_inline_handler_name(a.0) {
+                    fail .Fail { msg: "inline event handler forbidden on <$tag>: ${a.0}" }
+                }
+                if a.1 == "undefined" || a.1 == "NaN" {
+                    fail .Fail { msg: "HTML attribute contains rendered ${a.1} on <$tag>" }
+                }
+            }
+
+            if tag == "script" {
+                let ty = core.ascii_lower(find_attr(attrs, "type") ?? "")
+                let is_data = ty == "application/json" || ty == "application/ld+json"
+                let src_opt = find_attr(attrs, "src")
+                if is_data {
+                    if src_opt.is_some() {
+                        fail .Fail { msg: "data <script> must not have src" }
+                    }
+                    pos = find_close_script(html_lower, after_tag)
+                    text_start = pos
+                    continue
+                }
+                let .Some(src) = src_opt else {
+                    fail .Fail { msg: "inline executable <script> forbidden" }
+                }
+                if !is_local_asset_url(src, prefix) {
+                    fail .Fail { msg: "disallowed script src: $src" }
+                }
+                let src_rel = src[prefix.len()..src.len()].clone()
+                if !rel_files.contains(src_rel) {
+                    fail .Fail { msg: "script src missing from dist: $src_rel" }
+                }
+                if is_boot_bundle(src_rel) {
+                    saw_boot = true
+                }
+                if find_attr(attrs, "data-wasm") is .Some(dw) {
+                    if !is_local_asset_url(dw, prefix) {
+                        fail .Fail { msg: "disallowed data-wasm URL: $dw" }
+                    }
+                    let dw_rel = dw[prefix.len()..dw.len()].clone()
+                    if !rel_files.contains(dw_rel) {
+                        fail .Fail { msg: "data-wasm target missing from dist: $dw_rel" }
+                    }
+                    if is_wasm_bundle(dw_rel) {
+                        saw_wasm = true
+                    }
+                }
+                pos = find_close_script(html_lower, after_tag)
+                text_start = pos
+                continue
+            } else if tag == "link" {
+                let rel_attr = core.ascii_lower(find_attr(attrs, "rel") ?? "")
+                if rel_attr == "stylesheet" || rel_attr == "preload" || rel_attr == "modulepreload" {
+                    let href = find_attr(attrs, "href") ?? ""
+                    if !is_local_asset_url(href, prefix) {
+                        fail .Fail { msg: "external link asset forbidden: $href" }
+                    }
+                }
+            } else if tag == "style" {
+                let end_s = html_lower.find_from("</style>", after_tag) ?? len
+                pos = if end_s == len { len } else { end_s + 8 }
+                text_start = pos
+                continue
+            }
+            pos = after_tag
+            text_start = pos
+        } else {
+            let gt = html.find_from(">", lt + 1) ?? len
+            pos = if gt == len { len } else { gt + 1 }
+            text_start = pos
+        }
+    }
+
+    if require_bundle {
+        if !saw_boot {
+            fail .Fail { msg: "index.html does not reference an assets/boot.*.js bundle" }
+        }
+        if !saw_wasm {
+            fail .Fail { msg: "index.html does not reference an assets/app.*.wasm bundle via data-wasm" }
+        }
+    }
+}
+
+priv fn has_word_token(text: str, needle: str) -> bool {
+    let len = text.len()
+    let nlen = needle.len()
+    let pos: u64 = 0
+    while pos < len {
+        let hit = text.find_from(needle, pos) ?? len
+        if hit == len {
+            return false
+        }
+        let before_ok = hit == 0 || !is_word_byte(text.byte(hit - 1))
+        let after = hit + nlen
+        let after_ok = after == len || !is_word_byte(text.byte(after))
+        if before_ok && after_ok {
+            return true
+        }
+        pos = hit + 1
+    }
+    false
+}
+
+/// Rejects unsafe DOM HTML injection sinks in client JavaScript files.
+pub fn check_js(js: str, rel: str) fails { CliError } {
+    let sinks: Vec<str> = ["innerHTML", "outerHTML", "document.write", "insertAdjacentHTML"]
+    for sink in sinks {
+        if has_word_token(js, sink) {
+            fail .Fail { msg: "unsafe HTML sink ($sink) in dist/$rel" }
+        }
+    }
+}
+
+priv fn check_snapshot_invariants(snap: core.Snapshot, hist: core.HistoryFile) fails { CliError } {
+    if snap.schema_version != SCHEMA_VERSION {
+        fail .Fail { msg: "unexpected schemaVersion: ${snap.schema_version}" }
+    }
+    if snap.repos.len() != snap.totals.repos {
+        fail .Fail { msg: "repos length (${snap.repos.len()}) != totals.repos (${snap.totals.repos})" }
+    }
+    let grp_lines = snap.groups.core.lines + snap.groups.anomaly.lines + snap.groups.community.lines
+    if grp_lines != snap.totals.lines {
+        fail .Fail { msg: "group lines ($grp_lines) must sum to total lines (${snap.totals.lines})" }
+    }
+    let grp_code = snap.groups.core.code_lines + snap.groups.anomaly.code_lines + snap.groups.community.code_lines
+    if grp_code != snap.totals.code_lines {
+        fail .Fail { msg: "group codeLines ($grp_code) must sum to total codeLines (${snap.totals.code_lines})" }
+    }
+    let grp_repos = snap.groups.core.repos + snap.groups.anomaly.repos + snap.groups.community.repos
+    if grp_repos != snap.totals.repos {
+        fail .Fail { msg: "group repos ($grp_repos) must sum to total repos (${snap.totals.repos})" }
+    }
+    let kind_lines = snap.kinds.source.lines + snap.kinds.r#test.lines + snap.kinds.generated.lines + snap.kinds.vendor.lines
+    if kind_lines != snap.totals.lines {
+        fail .Fail { msg: "kind lines ($kind_lines) must sum to total lines (${snap.totals.lines})" }
+    }
+    if snap.totals.gross_lines < snap.totals.duplicate_lines ||
+        snap.totals.gross_lines - snap.totals.duplicate_lines != snap.totals.lines {
+        fail .Fail { msg: "grossLines - duplicateLines != lines" }
+    }
+    if snap.totals.gross_files < snap.totals.duplicate_files ||
+        snap.totals.gross_files - snap.totals.duplicate_files != snap.totals.files {
+        fail .Fail { msg: "grossFiles - duplicateFiles != files" }
+    }
+    if snap.totals.pre_launch_repos + snap.totals.new_repos_since_launch != snap.totals.repos {
+        fail .Fail { msg: "preLaunchRepos + newReposSinceLaunch != repos" }
+    }
+
+    let seen: Set<str> = Set.new()
+    let gross_lines: u64 = 0
+    for r in snap.repos {
+        if !is_valid_repo(r.name) {
+            fail .Fail { msg: "invalid repo name: ${r.name}" }
+        }
+        if !is_valid_oid(r.commit) {
+            fail .Fail { msg: "invalid commit OID for ${r.name}: ${r.commit}" }
+        }
+        let key = core.ascii_lower(r.name)
+        if !seen.insert(key) {
+            fail .Fail { msg: "duplicate repo: ${r.name}" }
+        }
+        if r.lines < r.code_lines {
+            fail .Fail { msg: "lines < codeLines for ${r.name}" }
+        }
+        if r.shared_lines > r.lines {
+            fail .Fail { msg: "sharedLines > lines for ${r.name}" }
+        }
+        if r.test_lines + r.vendor_lines + r.generated_lines > r.lines {
+            fail .Fail { msg: "test + vendor + generated lines > lines for ${r.name}" }
+        }
+        gross_lines += r.lines
+    }
+    if gross_lines != snap.totals.gross_lines {
+        fail .Fail { msg: "sum of repo lines ($gross_lines) != totals.grossLines (${snap.totals.gross_lines})" }
+    }
+    if hist.points.is_empty() {
+        fail .Fail { msg: "history must have at least 1 point" }
+    }
+    let last = hist.points[hist.points.len() - 1]
+    if last.date != snap.date {
+        fail .Fail { msg: "history last date (${last.date}) != snapshot date (${snap.date})" }
+    }
+    if last.lines != snap.totals.lines {
+        fail .Fail { msg: "history last lines (${last.lines}) != snapshot lines (${snap.totals.lines})" }
+    }
+}
+
+priv fn walk_dist(root: str, prefix: str, mut out: Vec<str>) needs { std.sys.Fs } fails { CliError } {
+    let dir = if prefix.is_empty() { root.clone() } else { std.path.join(root, prefix) }
+    let entries = std.sys.Fs.list(dir) catch {
+        e => fail cli_io_err("list", e)
+    }
+    for entry in entries {
+        let rel = if prefix.is_empty() { entry.name.clone() } else { "$prefix/${entry.name}" }
+        if entry.name.starts_with(".") {
+            fail .Fail { msg: "dotfile in dist: $rel" }
+        }
+        let full = std.path.join(root, rel)
+        let st = std.sys.Fs.lstat(full) catch {
+            e => fail cli_io_err("lstat", e)
+        }
+        match st.kind {
+            .Symlink => fail .Fail { msg: "symlink forbidden in dist: $rel" }
+            .Dir => walk_dist(root, rel, mut out)?
+            .File => out.push(rel)
+            .Other => fail .Fail { msg: "special file forbidden in dist: $rel" }
+        }
+    }
+}
+
+/// Verifies a built `dist/` directory for completeness, hygiene, WASM imports, and data invariants.
+pub fn verify_dist(opts: VerifyOpts) -> VerifyReport needs { std.sys.Fs } fails { CliError } {
+    let site = core.parse_site_url(opts.site_url) catch {
+        std.Malformed { .. } => fail .Fail { msg: "invalid SITE_URL: ${opts.site_url}" }
+    }
+
+    let rules: Vec<(u64, str)> = match opts.denylist_path {
+        .Some(path) => {
+            let text = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { .. } => fail .Fail { msg: "failed to read denylist: $path" }
+                std.Malformed { .. } => fail .Fail { msg: "invalid UTF-8 in denylist: $path" }
+            }
+            parse_denylist(text)
+        }
+        .None => []
+    }
+
+    let files: Vec<str> = []
+    walk_dist(opts.dist_dir, "", mut files)?
+    files.sort()
+
+    let rel_set: Set<str> = Set.new()
+    let has_boot = false
+    let has_wasm = false
+    for rel in files {
+        let _ = rel_set.insert(rel.clone())
+        if is_boot_bundle(rel) {
+            has_boot = true
+        }
+        if is_wasm_bundle(rel) {
+            has_wasm = true
+        }
+    }
+    for req in required_dist_files() {
+        if !rel_set.contains(req) {
+            fail .Fail { msg: "missing required file: dist/$req" }
+        }
+    }
+    if !has_boot {
+        fail .Fail { msg: "missing required bundle: dist/assets/boot.*.js" }
+    }
+    if !has_wasm {
+        fail .Fail { msg: "missing required bundle: dist/assets/app.*.wasm" }
+    }
+
+    let total_bytes: u64 = 0
+    let wasm_bytes: u64 = 0
+    for rel in files {
+        let ext = file_ext_lower(rel)
+        let is_meta = is_root_meta_file(rel)
+        if !is_meta && !is_allowed_ext(ext) {
+            fail .Fail { msg: "unexpected extension in dist: $rel" }
+        }
+        let full = std.path.join(opts.dist_dir, rel)
+        let buf = std.sys.Fs.read(full) catch {
+            e => fail cli_io_err("read", e)
+        }
+        if buf.is_empty() {
+            fail .Fail { msg: "empty file in dist: $rel" }
+        }
+        if buf.len() >= MAX_DIST_FILE_BYTES {
+            fail .Fail { msg: "file exceeds 25 MiB: dist/$rel" }
+        }
+        total_bytes += buf.len()
+        if ext == ".wasm" {
+            check_wasm_bytes(buf, rel)?
+            wasm_bytes += buf.len()
+        } else if is_meta || is_text_ext(ext) {
+            let text = std.text.from_utf8_slice(buf) catch {
+                std.Malformed { .. } => fail .Fail { msg: "invalid UTF-8 in dist/$rel" }
+            }
+            if find_forbidden_pattern(text) is .Some(label) {
+                fail .Fail { msg: "forbidden $label in dist/$rel" }
+            }
+            if !rules.is_empty() {
+                let lower = core.ascii_lower(text)
+                if find_denylist_hit(lower, rules) is .Some(line_no) {
+                    fail .Fail { msg: "denylist rule #$line_no in dist/$rel" }
+                }
+            }
+            if ext == ".js" {
+                check_js(text, rel)?
+            }
+        }
+    }
+
+    let og_buf = std.sys.Fs.read(std.path.join(opts.dist_dir, "og.png")) catch {
+        e => fail cli_io_err("read", e)
+    }
+    check_og_png(og_buf)?
+
+    let latest_text = std.sys.Fs.read_text(std.path.join(opts.dist_dir, "data/latest.json")) catch {
+        std.sys.IoError { .. } => fail .Fail { msg: "failed to read dist/data/latest.json" }
+        std.Malformed { .. } => fail .Fail { msg: "invalid UTF-8 in dist/data/latest.json" }
+    }
+    let history_text = std.sys.Fs.read_text(std.path.join(opts.dist_dir, "data/history.json")) catch {
+        std.sys.IoError { .. } => fail .Fail { msg: "failed to read dist/data/history.json" }
+        std.Malformed { .. } => fail .Fail { msg: "invalid UTF-8 in dist/data/history.json" }
+    }
+    let snap = std.json.decode<core.Snapshot>(latest_text) catch {
+        e => fail .Fail { msg: "invalid JSON in dist/data/latest.json: ${e.format()}" }
+    }
+    let hist = std.json.decode<core.HistoryFile>(history_text) catch {
+        e => fail .Fail { msg: "invalid JSON in dist/data/history.json: ${e.format()}" }
+    }
+    check_snapshot_invariants(snap, hist)?
+
+    let csv_text = std.sys.Fs.read_text(std.path.join(opts.dist_dir, "data/repos.csv")) catch {
+        std.sys.IoError { .. } => fail .Fail { msg: "failed to read dist/data/repos.csv" }
+        std.Malformed { .. } => fail .Fail { msg: "invalid UTF-8 in dist/data/repos.csv" }
+    }
+    check_csv(csv_text, snap.totals.repos)?
+
+    let html_text = std.sys.Fs.read_text(std.path.join(opts.dist_dir, "index.html")) catch {
+        std.sys.IoError { .. } => fail .Fail { msg: "failed to read dist/index.html" }
+        std.Malformed { .. } => fail .Fail { msg: "invalid UTF-8 in dist/index.html" }
+    }
+    check_html(html_text, site.base, snap.totals.lines, rel_set, true)?
+
+    VerifyReport {
+        files: files.len(),
+        total_bytes,
+        repos: snap.totals.repos,
+        lines: snap.totals.lines,
+        history_days: hist.points.len(),
+        og_bytes: og_buf.len(),
+        wasm_bytes,
+    }
+}
+
+priv fn round_kb(bytes: u64) -> u64 {
+    (bytes + 512) / 1024
+}
+
+/// Runs the `blood-watch verify` subcommand.
+pub fn run_verify(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CliError } {
+    let env_deny = std.sys.Env.var_non_empty("BLOOD_WATCH_DENYLIST")
+    let defaults = VerifyOpts {
+        dist_dir: std.sys.Env.var_non_empty("DIST_DIR") ?? "dist",
+        site_url: std.sys.Env.var_non_empty("SITE_URL") ?? DEFAULT_SITE_URL,
+        denylist_path: env_deny,
+        show_help: false,
+    }
+    let opts = parse_verify_args(args, defaults)?
+    if opts.show_help {
+        let usage = std.bytes.of_str(verify_usage())
+        std.sys.Stdio.write_out(usage) catch { e => fail cli_io_err("stdout", e) }
+        return
+    }
+    if opts.denylist_path.is_none() {
+        let has_default = std.sys.Fs.exists(DEFAULT_DENYLIST_PATH) catch {
+            e => fail cli_io_err("stat", e)
+        }
+        if has_default {
+            opts.denylist_path = .Some(DEFAULT_DENYLIST_PATH)
+        }
+    }
+    let r = verify_dist(opts)?
+    cli_println("verify ok: ${r.files} files, ${round_kb(r.total_bytes)} KB, ${r.repos} repos, ${core.fmt_u64(r.lines)} lines, ${r.history_days} history day(s), og.png ${round_kb(r.og_bytes)} KB, wasm ${round_kb(r.wasm_bytes)} KB (0 imports)")?
+}

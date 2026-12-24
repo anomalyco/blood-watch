@@ -1,0 +1,99 @@
+namespace web
+
+/// Self-resolved slice-to-`(len << 32) | ptr` shim; linked against `bw_u8` with zero WASM imports.
+priv shareable extern service View {
+    fn bytes(data: [u8]) -> u64 = "bw_u8"
+}
+
+priv struct Slot {
+    app: Option<core.App>
+    inbox: Vec<u8>
+    outbox: Vec<u8>
+}
+
+/// Packs a `(ptr, len)` byte slice into `(len << 32) | ptr` for the JS host.
+@export("bw_u8")
+pub fn u8_span(ptr: std.ffi.Ptr<u8>, len: std.ffi.CSize) -> u64 {
+    (len.to_u64() << 32) | (ptr.raw() & 0xffff_ffff)
+}
+
+/// Allocates a new client state slot and returns its opaque handle.
+@export("bw_open")
+pub fn open() -> u64 {
+    std.hot.box_new(Slot { app: .None, inbox: [], outbox: [] })
+}
+
+/// Resizes the slot's reusable inbox buffer to `len` bytes and returns `(len << 32) | ptr`.
+@export("bw_in")
+pub fn inbox(h: u64, len: u32) -> u64 needs { View } {
+    let .Some(s) = std.hot.try_box_take<Slot>(h) else { return 0 }
+    let n = len.to_u64()
+    s.inbox.resize_u8(n, 0)
+    let span = if n == 0 { 0 } else { View.bytes(s.inbox.view_of()) }
+    std.hot.box_put(h, move s)
+    span
+}
+
+/// Initializes the app from `inbox` (`search\0hash\0data_json`). Returns `0` on decode failure.
+@export("bw_init")
+pub fn init(h: u64) -> u64 needs { View } {
+    let .Some(s) = std.hot.try_box_take<Slot>(h) else { return 0 }
+    let span: u64 = try {
+        let text = std.text.from_utf8_slice(s.inbox.view_of())?
+        let pair = core.App.init_payload(text)?
+        s.app = .Some(pair.0)
+        s.outbox = pair.1.bytes
+        s.inbox.clear()
+        View.bytes(s.outbox.view_of())
+    } catch {
+        std.Malformed { .. } => 0
+        std.json.Bad { .. } => 0
+    }
+    std.hot.box_put(h, move s)
+    span
+}
+
+/// Dispatches event `kind` using the UTF-8 payload currently in `inbox`.
+@export("bw_event")
+pub fn event(h: u64, kind: u32) -> u64 needs { View } {
+    let .Some(s) = std.hot.try_box_take<Slot>(h) else { return 0 }
+    let taken = std.mem.replace(mut s.app, .None)
+    let span: u64 = match move taken {
+        .Some(a) => {
+            let app = a
+            let text = std.text.from_utf8_lossy(s.inbox.view_of())
+            let tape = app.handle_event(kind, text)
+            s.app = .Some(app)
+            s.outbox = tape.bytes
+            View.bytes(s.outbox.view_of())
+        }
+        .None => 0
+    }
+    std.hot.box_put(h, move s)
+    span
+}
+
+/// Dispatches a normalized pointer `x` coordinate over `#plot` without string formatting.
+@export("bw_pointer")
+pub fn pointer(h: u64, x: f64) -> u64 needs { View } {
+    let .Some(s) = std.hot.try_box_take<Slot>(h) else { return 0 }
+    let taken = std.mem.replace(mut s.app, .None)
+    let span: u64 = match move taken {
+        .Some(a) => {
+            let app = a
+            let tape = app.handle_pointer(x)
+            s.app = .Some(app)
+            s.outbox = tape.bytes
+            View.bytes(s.outbox.view_of())
+        }
+        .None => 0
+    }
+    std.hot.box_put(h, move s)
+    span
+}
+
+/// Releases the client state slot.
+@export("bw_close")
+pub fn close(h: u64) {
+    let _ = std.hot.try_box_drop<Slot>(h)
+}

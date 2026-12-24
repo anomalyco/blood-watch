@@ -1,0 +1,995 @@
+namespace og
+
+@derive(Copy)
+priv struct TableSpan {
+    priv off: u64
+    priv len: u64
+}
+
+priv struct TtfFont {
+    priv units_per_em: u16
+    priv index_to_loc_format: i16
+    priv num_glyphs: u16
+    priv num_h_metrics: u16
+    priv cmap_off: u64
+    priv cmap_len: u64
+    priv cmap_format: u16
+    priv hmtx: TableSpan
+    priv loca: TableSpan
+    priv glyf: TableSpan
+}
+
+@derive(Copy)
+priv struct Pt {
+    priv x: f64
+    priv y: f64
+}
+
+@derive(Copy)
+priv struct Affine {
+    priv a: f64
+    priv b: f64
+    priv c: f64
+    priv d: f64
+    priv tx: f64
+    priv ty: f64
+}
+
+@derive(Copy)
+priv struct PathSeg {
+    priv x0: f64
+    priv y0: f64
+    priv cx: f64
+    priv cy: f64
+    priv x1: f64
+    priv y1: f64
+    priv is_quad: bool
+}
+
+@derive(Copy)
+priv struct LineSeg {
+    priv x0: f64
+    priv y0: f64
+    priv x1: f64
+    priv y1: f64
+}
+
+@derive(Copy)
+priv struct Bounds {
+    priv min_x: f64
+    priv min_y: f64
+    priv max_x: f64
+    priv max_y: f64
+    priv empty: bool
+}
+
+@derive(Copy)
+priv struct Rgb {
+    priv r: u8
+    priv g: u8
+    priv b: u8
+}
+
+priv struct Canvas {
+    priv w: u64
+    priv h: u64
+    priv data: Vec<u8>
+}
+
+priv fn ttf_check(data: [u8], off: u64, len: u64) fails { Error } {
+    if off > data.len() || len > data.len() - off {
+        fail .InvalidFont("unexpected end of font data")
+    }
+}
+
+priv fn ttf_u16(data: [u8], off: u64) -> u16 fails { Error } {
+    ttf_check(data, off, 2)?
+    std.bytes.load_u16_be(data, off)
+}
+
+priv fn ttf_i16(data: [u8], off: u64) -> i16 fails { Error } {
+    ttf_check(data, off, 2)?
+    std.bytes.load_i16_be(data, off)
+}
+
+priv fn ttf_u32(data: [u8], off: u64) -> u32 fails { Error } {
+    ttf_check(data, off, 4)?
+    std.bytes.load_u32_be(data, off)
+}
+
+priv fn ttf_parse(data: [u8]) -> TtfFont fails { Error } {
+    ttf_check(data, 0, 12)?
+    let sfnt = ttf_u32(data, 0)?
+    if sfnt != 0x0001_0000 && sfnt != 0x7472_7565 {
+        fail .InvalidFont("unsupported sfnt version (expected TrueType)")
+    }
+    let num_tables = ttf_u16(data, 4)?.to_u64()
+    ttf_check(data, 12, num_tables * 16)?
+
+    let head: Option<TableSpan> = .None
+    let hhea: Option<TableSpan> = .None
+    let maxp: Option<TableSpan> = .None
+    let hmtx: Option<TableSpan> = .None
+    let cmap: Option<TableSpan> = .None
+    let loca: Option<TableSpan> = .None
+    let glyf: Option<TableSpan> = .None
+
+    for i in 0..num_tables {
+        let rec = 12 + i * 16
+        let tag = ttf_u32(data, rec)?
+        let off = ttf_u32(data, rec + 8)?.to_u64()
+        let len = ttf_u32(data, rec + 12)?.to_u64()
+        if tag == 0x6865_6164 {
+            ttf_check(data, off, len)?
+            head = .Some(TableSpan { off, len })
+        } else if tag == 0x6868_6561 {
+            ttf_check(data, off, len)?
+            hhea = .Some(TableSpan { off, len })
+        } else if tag == 0x6d61_7870 {
+            ttf_check(data, off, len)?
+            maxp = .Some(TableSpan { off, len })
+        } else if tag == 0x686d_7478 {
+            ttf_check(data, off, len)?
+            hmtx = .Some(TableSpan { off, len })
+        } else if tag == 0x636d_6170 {
+            ttf_check(data, off, len)?
+            cmap = .Some(TableSpan { off, len })
+        } else if tag == 0x6c6f_6361 {
+            ttf_check(data, off, len)?
+            loca = .Some(TableSpan { off, len })
+        } else if tag == 0x676c_7966 {
+            ttf_check(data, off, len)?
+            glyf = .Some(TableSpan { off, len })
+        }
+    }
+
+    let .Some(head_t) = head else { fail .InvalidFont("missing head table") }
+    let .Some(hhea_t) = hhea else { fail .InvalidFont("missing hhea table") }
+    let .Some(maxp_t) = maxp else { fail .InvalidFont("missing maxp table") }
+    let .Some(hmtx_t) = hmtx else { fail .InvalidFont("missing hmtx table") }
+    let .Some(cmap_t) = cmap else { fail .InvalidFont("missing cmap table") }
+    let .Some(loca_t) = loca else { fail .InvalidFont("missing loca table") }
+    let .Some(glyf_t) = glyf else { fail .InvalidFont("missing glyf table") }
+
+    if head_t.len < 54 {
+        fail .InvalidFont("head table too short")
+    }
+    if ttf_u32(data, head_t.off + 12)? != 0x5f0f_3cf5 {
+        fail .InvalidFont("invalid head magic number")
+    }
+    let units_per_em = ttf_u16(data, head_t.off + 18)?
+    if units_per_em < 16 || units_per_em > 16384 {
+        fail .InvalidFont("invalid unitsPerEm")
+    }
+    let index_to_loc_format = ttf_i16(data, head_t.off + 50)?
+    if index_to_loc_format != 0 && index_to_loc_format != 1 {
+        fail .InvalidFont("invalid indexToLocFormat")
+    }
+
+    if hhea_t.len < 36 {
+        fail .InvalidFont("hhea table too short")
+    }
+    let num_h_metrics = ttf_u16(data, hhea_t.off + 34)?
+    if num_h_metrics == 0 {
+        fail .InvalidFont("numOfLongHorMetrics is zero")
+    }
+
+    if maxp_t.len < 6 {
+        fail .InvalidFont("maxp table too short")
+    }
+    let num_glyphs = ttf_u16(data, maxp_t.off + 4)?
+    if num_glyphs == 0 || num_h_metrics > num_glyphs {
+        fail .InvalidFont("invalid glyph or horizontal metric count")
+    }
+
+    let hmtx_need = num_h_metrics.to_u64() * 4 + (num_glyphs - num_h_metrics).to_u64() * 2
+    if hmtx_t.len < hmtx_need {
+        fail .InvalidFont("hmtx table too short")
+    }
+
+    let loca_entry: u64 = if index_to_loc_format == 0 { 2 } else { 4 }
+    let loca_need = (num_glyphs.to_u64() + 1) * loca_entry
+    if loca_t.len < loca_need {
+        fail .InvalidFont("loca table too short")
+    }
+
+    let (cmap_off, cmap_len, cmap_format) = ttf_pick_cmap(data, cmap_t)?
+
+    TtfFont {
+        units_per_em,
+        index_to_loc_format,
+        num_glyphs,
+        num_h_metrics,
+        cmap_off,
+        cmap_len,
+        cmap_format,
+        hmtx: hmtx_t,
+        loca: loca_t,
+        glyf: glyf_t,
+    }
+}
+
+priv fn ttf_pick_cmap(data: [u8], cmap: TableSpan) -> (u64, u64, u16) fails { Error } {
+    if cmap.len < 4 {
+        fail .InvalidFont("cmap table too short")
+    }
+    let num_sub = ttf_u16(data, cmap.off + 2)?.to_u64()
+    if 4 + num_sub * 8 > cmap.len {
+        fail .InvalidFont("cmap encoding records truncated")
+    }
+
+    let best_prio: u8 = 0
+    let best_off: u64 = 0
+    let best_len: u64 = 0
+    let best_fmt: u16 = 0
+
+    for i in 0..num_sub {
+        let rec = cmap.off + 4 + i * 8
+        let platform = ttf_u16(data, rec)?
+        let encoding = ttf_u16(data, rec + 2)?
+        let rel = ttf_u32(data, rec + 4)?.to_u64()
+        if rel > cmap.len || cmap.len - rel < 4 {
+            continue
+        }
+        let abs_off = cmap.off + rel
+        let avail = cmap.len - rel
+        let fmt = ttf_u16(data, abs_off)?
+
+        let prio: u8 = if fmt == 12 && platform == 3 && encoding == 10 {
+            4
+        } else if fmt == 12 && platform == 0 {
+            3
+        } else if fmt == 4 && platform == 3 && encoding == 1 {
+            2
+        } else if fmt == 4 && platform == 0 {
+            1
+        } else {
+            0
+        }
+        if prio <= best_prio {
+            continue
+        }
+
+        if fmt == 12 {
+            if avail < 16 { continue }
+            let sub_len = ttf_u32(data, abs_off + 4)?.to_u64()
+            let num_groups = ttf_u32(data, abs_off + 12)?.to_u64()
+            if sub_len < 16 || sub_len > avail || num_groups > (sub_len - 16) / 12 {
+                continue
+            }
+            best_prio = prio
+            best_off = abs_off
+            best_len = sub_len
+            best_fmt = 12
+        } else if fmt == 4 {
+            if avail < 16 { continue }
+            let sub_len = ttf_u16(data, abs_off + 2)?.to_u64()
+            let seg_x2 = ttf_u16(data, abs_off + 6)?.to_u64()
+            if seg_x2 < 2 || seg_x2 % 2 != 0 { continue }
+            if sub_len > avail || sub_len < 16 + 4 * seg_x2 { continue }
+            best_prio = prio
+            best_off = abs_off
+            best_len = sub_len
+            best_fmt = 4
+        }
+    }
+
+    if best_prio == 0 {
+        fail .InvalidFont("no supported unicode cmap subtable (format 4 or 12)")
+    }
+    (best_off, best_len, best_fmt)
+}
+
+priv fn ttf_glyph_id(font: TtfFont, data: [u8], cp: u32) -> u16 fails { Error } {
+    let sub = font.cmap_off
+    if font.cmap_format == 12 {
+        let num_groups = ttf_u32(data, sub + 12)?.to_u64()
+        let lo: u64 = 0
+        let hi = num_groups
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let g = sub + 16 + mid * 12
+            let start_c = ttf_u32(data, g)?
+            let end_c = ttf_u32(data, g + 4)?
+            if cp < start_c {
+                hi = mid
+            } else if cp > end_c {
+                lo = mid + 1
+            } else {
+                let start_gid = ttf_u32(data, g + 8)?.to_u64()
+                let gid = start_gid + (cp - start_c).to_u64()
+                if gid >= font.num_glyphs.to_u64() {
+                    return 0
+                }
+                return gid.to_u16()
+            }
+        }
+        return 0
+    }
+
+    if cp > 0xffff {
+        return 0
+    }
+    let c = cp.to_u16()
+    let seg_x2 = ttf_u16(data, sub + 6)?.to_u64()
+    let seg_count = seg_x2 / 2
+    let end_base = sub + 14
+    let start_base = end_base + seg_x2 + 2
+    let delta_base = start_base + seg_x2
+    let ro_base = delta_base + seg_x2
+
+    let lo: u64 = 0
+    let hi = seg_count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let end_c = ttf_u16(data, end_base + mid * 2)?
+        if end_c < c {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= seg_count {
+        return 0
+    }
+    let start_c = ttf_u16(data, start_base + lo * 2)?
+    if c < start_c {
+        return 0
+    }
+    let delta = ttf_u16(data, delta_base + lo * 2)?.to_u32()
+    let ro_pos = ro_base + lo * 2
+    let ro = ttf_u16(data, ro_pos)?.to_u64()
+    let gid: u32 = if ro == 0 {
+        (c.to_u32() + delta) & 0xffff
+    } else {
+        let step = (c - start_c).to_u64() * 2
+        let sub_end = sub + font.cmap_len
+        if ro > sub_end - ro_pos || step > sub_end - ro_pos - ro || sub_end - (ro_pos + ro + step) < 2 {
+            fail .InvalidFont("cmap format 4 idRangeOffset out of bounds")
+        }
+        let raw = ttf_u16(data, ro_pos + ro + step)?
+        if raw == 0 {
+            0
+        } else {
+            (raw.to_u32() + delta) & 0xffff
+        }
+    }
+    if gid >= font.num_glyphs.to_u32() {
+        return 0
+    }
+    gid.to_u16()
+}
+
+priv fn ttf_advance(font: TtfFont, data: [u8], gid: u16) -> u16 fails { Error } {
+    if gid >= font.num_glyphs {
+        fail .InvalidFont("glyph id out of range")
+    }
+    let idx = if gid < font.num_h_metrics { gid } else { font.num_h_metrics - 1 }
+    ttf_u16(data, font.hmtx.off + idx.to_u64() * 4)?
+}
+
+priv fn ttf_glyph_span(font: TtfFont, data: [u8], gid: u16) -> (u64, u64) fails { Error } {
+    if gid >= font.num_glyphs {
+        fail .InvalidFont("glyph id out of range")
+    }
+    let i = gid.to_u64()
+    let (start, end) = if font.index_to_loc_format == 0 {
+        let s = ttf_u16(data, font.loca.off + i * 2)?.to_u64() * 2
+        let e = ttf_u16(data, font.loca.off + (i + 1) * 2)?.to_u64() * 2
+        (s, e)
+    } else {
+        let s = ttf_u32(data, font.loca.off + i * 4)?.to_u64()
+        let e = ttf_u32(data, font.loca.off + (i + 1) * 4)?.to_u64()
+        (s, e)
+    }
+    if end < start || end > font.glyf.len {
+        fail .InvalidFont("loca offset out of glyf bounds")
+    }
+    (font.glyf.off + start, font.glyf.off + end)
+}
+
+priv fn affine_apply(m: Affine, x: f64, y: f64) -> Pt {
+    Pt {
+        x: m.a * x + m.c * y + m.tx,
+        y: m.b * x + m.d * y + m.ty,
+    }
+}
+
+priv fn affine_mul(p: Affine, q: Affine) -> Affine {
+    Affine {
+        a: p.a * q.a + p.c * q.b,
+        b: p.b * q.a + p.d * q.b,
+        c: p.a * q.c + p.c * q.d,
+        d: p.b * q.c + p.d * q.d,
+        tx: p.a * q.tx + p.c * q.ty + p.tx,
+        ty: p.b * q.tx + p.d * q.ty + p.ty,
+    }
+}
+
+priv fn ttf_append_glyph(
+    font: TtfFont,
+    data: [u8],
+    gid: u16,
+    xf: Affine,
+    mut out: Vec<PathSeg>,
+) -> u64 fails { Error } {
+    ttf_append_glyph_depth(font, data, gid, xf, 0, mut out)?
+}
+
+priv fn ttf_append_glyph_depth(
+    font: TtfFont,
+    data: [u8],
+    gid: u16,
+    xf: Affine,
+    depth: u32,
+    mut out: Vec<PathSeg>,
+) -> u64 fails { Error } {
+    if depth > 8 {
+        fail .InvalidFont("composite glyph recursion depth exceeded")
+    }
+    let (g_start, g_end) = ttf_glyph_span(font, data, gid)?
+    if g_start == g_end {
+        return 0
+    }
+    if g_end - g_start < 10 {
+        fail .InvalidFont("glyph header truncated")
+    }
+    let num_contours = ttf_i16(data, g_start)?
+    if num_contours == 0 {
+        return 0
+    }
+    if num_contours > 0 {
+        return ttf_decode_simple(data, g_start + 10, g_end, num_contours.to_u64(), xf, mut out)?
+    }
+    ttf_decode_composite(font, data, g_start + 10, g_end, xf, depth, mut out)?
+}
+
+priv fn ttf_check_end(pos: u64, need: u64, end: u64) fails { Error } {
+    if pos > end || need > end - pos {
+        fail .InvalidFont("glyph data truncated")
+    }
+}
+
+priv fn ttf_decode_simple(
+    data: [u8],
+    start: u64,
+    end: u64,
+    num_contours: u64,
+    xf: Affine,
+    mut out: Vec<PathSeg>,
+) -> u64 fails { Error } {
+    let pos = start
+    ttf_check_end(pos, num_contours * 2 + 2, end)?
+    let end_pts = Vec.with_capacity<u64>(num_contours)
+    let prev_end: i64 = -1
+    for i in 0..num_contours {
+        let ep = ttf_u16(data, pos + i * 2)?.to_u64()
+        if ep.to_i64() <= prev_end {
+            fail .InvalidFont("non-increasing contour endPtsOfContours")
+        }
+        prev_end = ep.to_i64()
+        end_pts.push(ep)
+    }
+    pos += num_contours * 2
+    let ins_len = ttf_u16(data, pos)?.to_u64()
+    pos += 2
+    ttf_check_end(pos, ins_len, end)?
+    pos += ins_len
+
+    let num_pts = end_pts[num_contours - 1] + 1
+    let flags = Vec.with_capacity_u8(num_pts)
+    while flags.len() < num_pts {
+        ttf_check_end(pos, 1, end)?
+        let f = data[pos]
+        pos += 1
+        flags.push_byte(f)
+        if (f & 0x08) != 0 {
+            ttf_check_end(pos, 1, end)?
+            let rep = data[pos].to_u64()
+            pos += 1
+            if rep > num_pts - flags.len() {
+                fail .InvalidFont("glyph flag repeat exceeds point count")
+            }
+            for _ in 0..rep {
+                flags.push_byte(f)
+            }
+        }
+    }
+
+    let xs = Vec.with_capacity<i32>(num_pts)
+    let cur_x: i32 = 0
+    for i in 0..num_pts {
+        let f = flags[i]
+        if (f & 0x02) != 0 {
+            ttf_check_end(pos, 1, end)?
+            let d = data[pos].to_i32()
+            pos += 1
+            if (f & 0x10) != 0 {
+                cur_x += d
+            } else {
+                cur_x -= d
+            }
+        } else if (f & 0x10) == 0 {
+            ttf_check_end(pos, 2, end)?
+            let d = std.bytes.load_i16_be(data, pos).to_i32()
+            pos += 2
+            cur_x += d
+        }
+        xs.push(cur_x)
+    }
+
+    let ys = Vec.with_capacity<i32>(num_pts)
+    let cur_y: i32 = 0
+    for i in 0..num_pts {
+        let f = flags[i]
+        if (f & 0x04) != 0 {
+            ttf_check_end(pos, 1, end)?
+            let d = data[pos].to_i32()
+            pos += 1
+            if (f & 0x20) != 0 {
+                cur_y += d
+            } else {
+                cur_y -= d
+            }
+        } else if (f & 0x20) == 0 {
+            ttf_check_end(pos, 2, end)?
+            let d = std.bytes.load_i16_be(data, pos).to_i32()
+            pos += 2
+            cur_y += d
+        }
+        ys.push(cur_y)
+    }
+
+    let c_start: u64 = 0
+    for ci in 0..num_contours {
+        let c_end = end_pts[ci]
+        let count = c_end - c_start + 1
+        if count >= 2 {
+            ttf_emit_contour(xs.view_of(), ys.view_of(), flags.view_of(), c_start, count, xf, mut out)
+        }
+        c_start = c_end + 1
+    }
+    num_contours
+}
+
+priv fn pt_mid(a: Pt, b: Pt) -> Pt {
+    Pt { x: 0.5 * (a.x + b.x), y: 0.5 * (a.y + b.y) }
+}
+
+priv fn push_line(mut out: Vec<PathSeg>, a: Pt, b: Pt) {
+    out.push(PathSeg { x0: a.x, y0: a.y, cx: 0.0, cy: 0.0, x1: b.x, y1: b.y, is_quad: false })
+}
+
+priv fn push_quad(mut out: Vec<PathSeg>, a: Pt, c: Pt, b: Pt) {
+    out.push(PathSeg { x0: a.x, y0: a.y, cx: c.x, cy: c.y, x1: b.x, y1: b.y, is_quad: true })
+}
+
+priv fn ttf_emit_contour(
+    xs: [i32],
+    ys: [i32],
+    flags: [u8],
+    base: u64,
+    count: u64,
+    xf: Affine,
+    mut out: Vec<PathSeg>,
+) {
+    let on0 = (flags[base] & 0x01) != 0
+    let on_last = (flags[base + count - 1] & 0x01) != 0
+    let p0 = affine_apply(xf, xs[base].to_f64(), ys[base].to_f64())
+    let p_last = affine_apply(xf, xs[base + count - 1].to_f64(), ys[base + count - 1].to_f64())
+
+    let (first, idx_start, idx_end) = if on0 {
+        (p0, 1u64, count)
+    } else if on_last {
+        (p_last, 0u64, count - 1)
+    } else {
+        (pt_mid(p_last, p0), 0u64, count)
+    }
+
+    let cur = first
+    let ctrl = first
+    let has_ctrl = false
+
+    for k in idx_start..idx_end {
+        let i = base + k
+        let p = affine_apply(xf, xs[i].to_f64(), ys[i].to_f64())
+        if (flags[i] & 0x01) != 0 {
+            if has_ctrl {
+                push_quad(mut out, cur, ctrl, p)
+                has_ctrl = false
+            } else {
+                push_line(mut out, cur, p)
+            }
+            cur = p
+        } else if has_ctrl {
+            let m = pt_mid(ctrl, p)
+            push_quad(mut out, cur, ctrl, m)
+            cur = m
+            ctrl = p
+        } else {
+            ctrl = p
+            has_ctrl = true
+        }
+    }
+
+    if has_ctrl {
+        push_quad(mut out, cur, ctrl, first)
+    } else {
+        push_line(mut out, cur, first)
+    }
+}
+
+priv fn ttf_i8_from_u8(b: u8) -> f64 {
+    if b >= 128 { (b.to_i32() - 256).to_f64() } else { b.to_f64() }
+}
+
+priv fn ttf_decode_composite(
+    font: TtfFont,
+    data: [u8],
+    start: u64,
+    end: u64,
+    parent: Affine,
+    depth: u32,
+    mut out: Vec<PathSeg>,
+) -> u64 fails { Error } {
+    let pos = start
+    let total_contours: u64 = 0
+    loop {
+        ttf_check_end(pos, 4, end)?
+        let flags = std.bytes.load_u16_be(data, pos)
+        let comp_gid = std.bytes.load_u16_be(data, pos + 2)
+        pos += 4
+
+        let words = (flags & 0x0001) != 0
+        let xy_vals = (flags & 0x0002) != 0
+        let tx = 0.0
+        let ty = 0.0
+        if words {
+            ttf_check_end(pos, 4, end)?
+            if xy_vals {
+                tx = std.bytes.load_i16_be(data, pos).to_f64()
+                ty = std.bytes.load_i16_be(data, pos + 2).to_f64()
+            }
+            pos += 4
+        } else {
+            ttf_check_end(pos, 2, end)?
+            if xy_vals {
+                tx = ttf_i8_from_u8(data[pos])
+                ty = ttf_i8_from_u8(data[pos + 1])
+            }
+            pos += 2
+        }
+
+        let a = 1.0
+        let b = 0.0
+        let c = 0.0
+        let d = 1.0
+        if (flags & 0x0008) != 0 {
+            ttf_check_end(pos, 2, end)?
+            let s = std.bytes.load_i16_be(data, pos).to_f64() / 16384.0
+            pos += 2
+            a = s
+            d = s
+        } else if (flags & 0x0040) != 0 {
+            ttf_check_end(pos, 4, end)?
+            a = std.bytes.load_i16_be(data, pos).to_f64() / 16384.0
+            d = std.bytes.load_i16_be(data, pos + 2).to_f64() / 16384.0
+            pos += 4
+        } else if (flags & 0x0080) != 0 {
+            ttf_check_end(pos, 8, end)?
+            a = std.bytes.load_i16_be(data, pos).to_f64() / 16384.0
+            b = std.bytes.load_i16_be(data, pos + 2).to_f64() / 16384.0
+            c = std.bytes.load_i16_be(data, pos + 4).to_f64() / 16384.0
+            d = std.bytes.load_i16_be(data, pos + 6).to_f64() / 16384.0
+            pos += 8
+        }
+
+        let child = Affine { a, b, c, d, tx, ty }
+        let combined = affine_mul(parent, child)
+        total_contours += ttf_append_glyph_depth(font, data, comp_gid, combined, depth + 1, mut out)?
+
+        if (flags & 0x0020) == 0 {
+            break
+        }
+    }
+    total_contours
+}
+
+priv fn bounds_empty() -> Bounds {
+    Bounds { min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0, empty: true }
+}
+
+priv fn bounds_include(mut b: Bounds, x: f64, y: f64) {
+    if b.empty {
+        b.min_x = x
+        b.min_y = y
+        b.max_x = x
+        b.max_y = y
+        b.empty = false
+    } else {
+        if x < b.min_x { b.min_x = x }
+        if y < b.min_y { b.min_y = y }
+        if x > b.max_x { b.max_x = x }
+        if y > b.max_y { b.max_y = y }
+    }
+}
+
+priv fn quad_extremum(p0: f64, p1: f64, p2: f64) -> Option<f64> {
+    let denom = p0 - 2.0 * p1 + p2
+    if std.f64.abs(denom) < 1e-12 {
+        return .None
+    }
+    let t = (p0 - p1) / denom
+    if t <= 0.0 || t >= 1.0 {
+        return .None
+    }
+    let mt = 1.0 - t
+    .Some(mt * mt * p0 + 2.0 * mt * t * p1 + t * t * p2)
+}
+
+priv fn path_bounds(segs: [PathSeg]) -> Bounds {
+    let b = bounds_empty()
+    for s in segs {
+        bounds_include(mut b, s.x0, s.y0)
+        bounds_include(mut b, s.x1, s.y1)
+        if s.is_quad {
+            if quad_extremum(s.x0, s.cx, s.x1) is .Some(ex) {
+                if ex < b.min_x { b.min_x = ex }
+                if ex > b.max_x { b.max_x = ex }
+            }
+            if quad_extremum(s.y0, s.cy, s.y1) is .Some(ey) {
+                if ey < b.min_y { b.min_y = ey }
+                if ey > b.max_y { b.max_y = ey }
+            }
+        }
+    }
+    b
+}
+
+priv fn flatten_quad(
+    x0: f64,
+    y0: f64,
+    cx: f64,
+    cy: f64,
+    x1: f64,
+    y1: f64,
+    tol_sq4: f64,
+    depth: u32,
+    mut out: Vec<LineSeg>,
+) {
+    let dx = 0.5 * (x0 + x1) - cx
+    let dy = 0.5 * (y0 + y1) - cy
+    if depth >= 14 || dx * dx + dy * dy <= tol_sq4 {
+        out.push(LineSeg { x0, y0, x1, y1 })
+        return
+    }
+    let x01 = 0.5 * (x0 + cx)
+    let y01 = 0.5 * (y0 + cy)
+    let x12 = 0.5 * (cx + x1)
+    let y12 = 0.5 * (cy + y1)
+    let xm = 0.5 * (x01 + x12)
+    let ym = 0.5 * (y01 + y12)
+    flatten_quad(x0, y0, x01, y01, xm, ym, tol_sq4, depth + 1, mut out)
+    flatten_quad(xm, ym, x12, y12, x1, y1, tol_sq4, depth + 1, mut out)
+}
+
+priv fn flatten_path_transformed(
+    segs: [PathSeg],
+    sx: f64,
+    sy: f64,
+    tx: f64,
+    ty: f64,
+    flatness: f64,
+    mut out: Vec<LineSeg>,
+) {
+    let tol_sq4 = 4.0 * flatness * flatness
+    for s in segs {
+        let x0 = s.x0 * sx + tx
+        let y0 = s.y0 * sy + ty
+        let x1 = s.x1 * sx + tx
+        let y1 = s.y1 * sy + ty
+        if s.is_quad {
+            let cx = s.cx * sx + tx
+            let cy = s.cy * sy + ty
+            flatten_quad(x0, y0, cx, cy, x1, y1, tol_sq4, 0, mut out)
+        } else {
+            out.push(LineSeg { x0, y0, x1, y1 })
+        }
+    }
+}
+
+priv fn raster_row_seg(
+    mut accum: Vec<f64>,
+    row_off: u64,
+    bw: u64,
+    x0: f64,
+    x1: f64,
+    dy: f64,
+) {
+    let lx = std.f64.min(x0, x1)
+    let rx = std.f64.max(x0, x1)
+    let w = bw.to_f64()
+    if lx >= w {
+        return
+    }
+    if rx <= 0.0 {
+        accum[row_off] += dy
+        return
+    }
+    let dx = rx - lx
+    if dx < 1e-12 {
+        if lx <= 0.0 {
+            accum[row_off] += dy
+            return
+        }
+        let ix_f = std.f64.floor(lx)
+        let ix = ix_f.to_u64()
+        if ix < bw {
+            let fx = lx - ix_f
+            accum[row_off + ix] += dy * (1.0 - fx)
+            if ix + 1 < bw {
+                accum[row_off + ix + 1] += dy * fx
+            }
+        }
+        return
+    }
+    let inv_dx = dy / dx
+    let cur_x = lx
+    if cur_x < 0.0 {
+        accum[row_off] += (0.0 - cur_x) * inv_dx
+        cur_x = 0.0
+    }
+    let end_x = std.f64.min(rx, w)
+    while cur_x < end_x {
+        let ix_f = std.f64.floor(cur_x)
+        let ix = ix_f.to_u64()
+        if ix >= bw {
+            break
+        }
+        let next_x = std.f64.min(ix_f + 1.0, end_x)
+        let sub_dy = (next_x - cur_x) * inv_dx
+        let xm = 0.5 * (cur_x + next_x) - ix_f
+        accum[row_off + ix] += sub_dy * (1.0 - xm)
+        if ix + 1 < bw {
+            accum[row_off + ix + 1] += sub_dy * xm
+        }
+        cur_x = next_x
+    }
+}
+
+priv fn raster_fill_lines(mut canvas: Canvas, lines: [LineSeg], color: Rgb) {
+    if lines.is_empty() {
+        return
+    }
+    let min_x = lines[0].x0
+    let max_x = lines[0].x0
+    let min_y = lines[0].y0
+    let max_y = lines[0].y0
+    for s in lines {
+        if s.x0 < min_x { min_x = s.x0 }
+        if s.x1 < min_x { min_x = s.x1 }
+        if s.x0 > max_x { max_x = s.x0 }
+        if s.x1 > max_x { max_x = s.x1 }
+        if s.y0 < min_y { min_y = s.y0 }
+        if s.y1 < min_y { min_y = s.y1 }
+        if s.y0 > max_y { max_y = s.y0 }
+        if s.y1 > max_y { max_y = s.y1 }
+    }
+
+    let cw = canvas.w.to_i64()
+    let ch = canvas.h.to_i64()
+    let x0_i = std.f64.floor(min_x).to_i64()
+    let y0_i = std.f64.floor(min_y).to_i64()
+    let x1_i = std.f64.ceil(max_x).to_i64()
+    let y1_i = std.f64.ceil(max_y).to_i64()
+
+    let ox_i = if x0_i < 0 { 0 } else { x0_i }
+    let oy_i = if y0_i < 0 { 0 } else { y0_i }
+    let ex_i = if x1_i > cw { cw } else { x1_i }
+    let ey_i = if y1_i > ch { ch } else { y1_i }
+    if ex_i <= ox_i || ey_i <= oy_i {
+        return
+    }
+
+    let ox = ox_i.to_u64()
+    let oy = oy_i.to_u64()
+    let bw = (ex_i - ox_i).to_u64()
+    let bh = (ey_i - oy_i).to_u64()
+    let ox_f = ox.to_f64()
+    let oy_f = oy.to_f64()
+    let bh_f = bh.to_f64()
+
+    let accum = Vec.filled<f64>(bw * bh, 0.0)
+    for s in lines {
+        let sy0 = s.y0 - oy_f
+        let sy1 = s.y1 - oy_f
+        if sy0 == sy1 {
+            continue
+        }
+        let sx0 = s.x0 - ox_f
+        let sx1 = s.x1 - ox_f
+        let (ax, ay, bx, by, sign) = if sy0 < sy1 {
+            (sx0, sy0, sx1, sy1, 1.0f64)
+        } else {
+            (sx1, sy1, sx0, sy0, -1.0f64)
+        }
+        if by <= 0.0 || ay >= bh_f {
+            continue
+        }
+        let slope = (bx - ax) / (by - ay)
+        let cur_y = if ay < 0.0 { 0.0 } else { ay }
+        let end_y = if by > bh_f { bh_f } else { by }
+        let cur_x = ax + (cur_y - ay) * slope
+        while cur_y < end_y {
+            let iy_f = std.f64.floor(cur_y)
+            let iy = iy_f.to_u64()
+            if iy >= bh {
+                break
+            }
+            let next_y = std.f64.min(iy_f + 1.0, end_y)
+            let next_x = ax + (next_y - ay) * slope
+            let dy = (next_y - cur_y) * sign
+            raster_row_seg(mut accum, iy * bw, bw, cur_x, next_x, dy)
+            cur_y = next_y
+            cur_x = next_x
+        }
+    }
+
+    let cr = color.r.to_f64()
+    let cg = color.g.to_f64()
+    let cb = color.b.to_f64()
+    for iy in 0..bh {
+        let row_off = iy * bw
+        let dst_row = (oy + iy) * canvas.w * 3 + ox * 3
+        let acc = 0.0
+        for ix in 0..bw {
+            acc += accum[row_off + ix]
+            let cov = std.f64.clamp(std.f64.abs(acc), 0.0, 1.0)
+            if cov <= 0.0 {
+                continue
+            }
+            let p = dst_row + ix * 3
+            if cov >= 1.0 {
+                canvas.data[p] = color.r
+                canvas.data[p + 1] = color.g
+                canvas.data[p + 2] = color.b
+            } else {
+                let inv = 1.0 - cov
+                let dr = canvas.data[p].to_f64()
+                let dg = canvas.data[p + 1].to_f64()
+                let db = canvas.data[p + 2].to_f64()
+                canvas.data[p] = std.f64.round(dr * inv + cr * cov).to_u8()
+                canvas.data[p + 1] = std.f64.round(dg * inv + cg * cov).to_u8()
+                canvas.data[p + 2] = std.f64.round(db * inv + cb * cov).to_u8()
+            }
+        }
+    }
+}
+
+priv fn raster_fill_polygon(mut canvas: Canvas, pts: [Pt], color: Rgb) {
+    let n = pts.len()
+    if n < 3 {
+        return
+    }
+    let lines = Vec.with_capacity<LineSeg>(n)
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        lines.push(LineSeg { x0: a.x, y0: a.y, x1: b.x, y1: b.y })
+    }
+    raster_fill_lines(mut canvas, lines.view_of(), color)
+}
+
+priv fn raster_fill_path(
+    mut canvas: Canvas,
+    segs: [PathSeg],
+    sx: f64,
+    sy: f64,
+    tx: f64,
+    ty: f64,
+    color: Rgb,
+) {
+    let lines: Vec<LineSeg> = Vec.with_capacity(segs.len() * 4)
+    flatten_path_transformed(segs, sx, sy, tx, ty, 0.06, mut lines)
+    raster_fill_lines(mut canvas, lines.view_of(), color)
+}

@@ -1,0 +1,556 @@
+namespace cli
+
+priv fn mk_meta(name: str, oid: str, created: str, stars: u64, other: u64) -> RepoMeta {
+    let slash = name.find("/") ?? 0
+    let owner = name[0..slash].clone()
+    RepoMeta {
+        name: name.clone(),
+        owner,
+        owner_type: "User",
+        description: .Some("<b>desc</b>"),
+        stars,
+        forks: 1,
+        created_at: created.clone(),
+        pushed_at: "2026-12-24T01:00:00Z",
+        archived: false,
+        license: .Some("MIT"),
+        primary_language: .None,
+        other_bytes: other,
+        branch: "main",
+        oid: oid.clone(),
+    }
+}
+
+priv fn repeat_char(ch: str, n: u64) -> str {
+    let out = std.text.with_capacity(ch.len() * n)
+    for _ in 0..n {
+        out.push(ch)
+    }
+    out
+}
+
+priv fn must_count(s: str) -> BlobEntry {
+    let .Some(b) = count_blob(std.bytes.of_str(s)) else {
+        assert false
+        return BlobEntry { canon: "", lines: 0, code_lines: 0, sig: 0 }
+    }
+    b
+}
+
+priv fn mk_hist_point(date: str, lines: u64) -> core.HistoryPoint {
+    core.HistoryPoint {
+        date: date.clone(),
+        captured_at: "${date}T00:00:00Z",
+        repos: 1,
+        owners: 1,
+        files: 1,
+        lines,
+        code_lines: lines,
+        gross_lines: lines,
+        duplicate_lines: 0,
+        core_lines: lines,
+        anomaly_lines: 0,
+        community_lines: 0,
+        core_code_lines: lines,
+        anomaly_code_lines: 0,
+        community_code_lines: 0,
+        source_lines: lines,
+        test_lines: 0,
+        generated_lines: 0,
+        vendor_lines: 0,
+        core_stars: 0,
+        core_forks: 0,
+    }
+}
+
+test "classify_path parity and edge cases" {
+    assert classify_path("") is .None
+    assert classify_path("/") is .None
+    assert classify_path(".blood") is .None
+    assert classify_path("src/main.BLOOD") is .None
+    assert classify_path("src/main.rs") is .None
+    assert classify_path(".blood/pkgs/std/io.blood") is .None
+    assert classify_path("sub/.blood/store/a.blood") is .None
+    assert classify_path(".git/hooks/a.blood") is .None
+    assert classify_path("node_modules/x/a.blood") is .None
+    assert classify_path("target/debug/a.blood") is .None
+    assert classify_path(".cache/a.blood") is .None
+    assert classify_path(".wrangler/a.blood") is .None
+    assert classify_path("vendor/bgpu/lib.blood") == .Some(.Vendor)
+    assert classify_path("third_party/z/a.blood") == .Some(.Vendor)
+    assert classify_path("THIRD-PARTY/tests/a.blood") == .Some(.Vendor)
+    assert classify_path("deps/x/a.blood") == .Some(.Vendor)
+    assert classify_path("src/foo_tests.blood") == .Some(.Test)
+    assert classify_path("src/foo_test.blood") == .Some(.Test)
+    assert classify_path("src/test.blood") == .Some(.Test)
+    assert classify_path("src/tests.blood") == .Some(.Test)
+    assert classify_path("tests/smoke.blood") == .Some(.Test)
+    assert classify_path("__tests__/gen/a.blood") == .Some(.Test)
+    assert classify_path("gen/reflect.blood") == .Some(.Generated)
+    assert classify_path("generated/x.blood") == .Some(.Generated)
+    assert classify_path("src/types.gen.blood") == .Some(.Generated)
+    assert classify_path("src/types_generated.blood") == .Some(.Generated)
+    assert classify_path("compiler/codegen/emit.blood") == .Some(.Source)
+    assert classify_path("src/main.blood") == .Some(.Source)
+    assert classify_path("package.blood") == .Some(.Source)
+    assert classify_path("vendor/.blood/ignored.blood") is .None
+}
+
+test "count_blob parity, sha1, binary, invalid utf8, crlf, and signals" {
+    // NUL byte => binary => None
+    let bin: Vec<u8> = ['n', 'a', 'm', 'e', 0, '\n']
+    assert count_blob(bin) is .None
+
+    // Empty blob => known git empty blob SHA-1 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+    let empty: Vec<u8> = []
+    let .Some(ce) = count_blob(empty) else {
+        assert false
+        return
+    }
+    assert ce.canon == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    assert ce.lines == 0
+    assert ce.code_lines == 0
+    assert ce.sig == 0
+
+    // Standard test_collect.py cases
+    let c = must_count("namespace demo\n\n// comment\npub fn main() {}\n")
+    assert c.lines == 4 && c.code_lines == 2 && c.sig == 2
+
+    let c2 = must_count("Package { name: \"x\" }")
+    assert c2.lines == 1 && c2.code_lines == 1 && c2.sig == 2
+
+    let c2w = must_count("  Workspace\n{\n  members: []\n}\n")
+    assert c2w.lines == 4 && c2w.code_lines == 4 && c2w.sig == 2
+
+    let c3 = must_count("namespace other\n  // note\n")
+    assert c3.lines == 2 && c3.code_lines == 1 && c3.sig == 1
+
+    // CRLF and trailing newline vs no trailing newline
+    let crlf = must_count("namespace a\r\n\r\n  // hi\r\npriv fn f() {}\r\n")
+    assert crlf.lines == 4 && crlf.code_lines == 2 && crlf.sig == 2
+    let no_nl = must_count("namespace a\r\n  // hi\r\nx")
+    assert no_nl.lines == 3 && no_nl.code_lines == 2 && no_nl.sig == 1
+
+    // Inline Blood syntax triggers (needs, fails, @derive) and word boundary
+    assert must_count("namespace a\nlet x = needs { A }\n").sig == 2
+    assert must_count("namespace a\nlet x = fails{ E }\n").sig == 2
+    assert must_count("namespace a\n@derive(Eq)\n").sig == 2
+    assert must_count("namespace a\nlet x = my_needs {}\n").sig == 1
+    assert must_count("pub fn no_header() {}\n").sig == 0
+
+    // Invalid UTF-8 without NUL is still counted (matches Python bytes-based count_blob)
+    let bad_utf8: Vec<u8> = ['/', '/', ' ', 0xFF, 0xFE, '\n', 'x', 0x80, '\n']
+    let .Some(cb) = count_blob(bad_utf8) else {
+        assert false
+        return
+    }
+    assert cb.lines == 2 && cb.code_lines == 1 && cb.sig == 0
+}
+
+test "clean_description unicode, controls, and truncation" {
+    let raw_ctrl: Vec<u8> = [' ', ' ', 'h', 'i', '\n', '\t', 'w', 'o', 'r', 'l', 'd', 0, '!', ' ']
+    let s_ctrl = std.text.from_utf8(raw_ctrl)?
+    assert clean_description(.Some(s_ctrl), 180) == "hi world !"
+    assert clean_description(.None, 180) == ""
+    assert clean_description(.Some("   \t\n  "), 180) == ""
+
+    let long_a = repeat_char("a", 300)
+    let trunc = clean_description(.Some(long_a), 40)
+    assert std.text.char_count(trunc) == 40
+    assert trunc.ends_with("…")
+
+    // Multi-byte UTF-8 scalars must not split and trailing space before ellipsis is stripped.
+    let uni = "héllo   wörld   🔥🎉🚀"
+    assert clean_description(.Some(uni), 180) == "héllo wörld 🔥🎉🚀"
+    assert clean_description(.Some("abc def"), 5) == "abc…"
+    assert clean_description(.Some("🔥🎉🚀✨"), 3) == "🔥🎉…"
+    // Non-breaking space (U+00A0) and ideographic space (U+3000) collapse to ASCII space.
+    assert clean_description(.Some("a\u{00A0}\u{3000}b"), 180) == "a b"
+}
+
+test "validation and is_verified_blood_repo" {
+    assert is_valid_repo("anomalyco/blood")
+    assert is_valid_repo("a_1.b-2/C.d_3")
+    assert !is_valid_repo("no-slash")
+    assert !is_valid_repo("/repo")
+    assert !is_valid_repo("owner/")
+    assert !is_valid_repo("a/b/c")
+    assert !is_valid_repo("a/b\"c")
+    assert !is_valid_repo("a/b c")
+
+    let o40 = repeat_char("a", 40)
+    let o64 = repeat_char("0", 64)
+    assert is_valid_oid(o40)
+    assert is_valid_oid(o64)
+    assert !is_valid_oid(repeat_char("A", 40))
+    assert !is_valid_oid(repeat_char("a", 39))
+    assert !is_valid_oid(repeat_char("a", 41))
+
+    let blobs: Map<str, Option<BlobEntry>> = Map.new()
+    blobs.insert("s0", .Some(BlobEntry { canon: "s0", lines: 1, code_lines: 1, sig: 0 }))
+    blobs.insert("s1", .Some(BlobEntry { canon: "s1", lines: 1, code_lines: 1, sig: 1 }))
+    blobs.insert("s2", .Some(BlobEntry { canon: "s2", lines: 1, code_lines: 1, sig: 2 }))
+    blobs.insert("seed", .Some(BlobEntry { canon: "seed", lines: 1, code_lines: 1, sig: -1 }))
+    blobs.insert("bin", .None)
+
+    assert is_verified_blood_repo([TreeFile { path: "a.blood", size: 1, oid: "s2" }], blobs)
+    assert !is_verified_blood_repo([TreeFile { path: "a.blood", size: 1, oid: "s1" }], blobs)
+    assert is_verified_blood_repo([TreeFile { path: "sub/package.blood", size: 1, oid: "s1" }], blobs)
+    assert is_verified_blood_repo([TreeFile { path: "workspace.blood", size: 1, oid: "seed" }], blobs)
+    assert !is_verified_blood_repo([TreeFile { path: "package.blood", size: 1, oid: "s0" }], blobs)
+    assert !is_verified_blood_repo([TreeFile { path: "package.blood", size: 1, oid: "bin" }], blobs)
+}
+
+test "build_snapshot dedup, groups, kinds, areas, repoCreation, and bloodShare" {
+    let b_core = must_count("namespace std\npub fn a() {}\n")
+    let b_lib = must_count("namespace bgpu\npub fn init() {}\n")
+    let b_app = must_count("namespace app\npub fn run() {}\n// end\n")
+    let b_test = must_count("namespace app\ntest \"ok\" {}\n")
+
+    let blobs: Map<str, Option<BlobEntry>> = Map.new()
+    blobs.insert(b_core.canon.clone(), .Some(b_core.clone()))
+    blobs.insert(b_lib.canon.clone(), .Some(b_lib.clone()))
+    blobs.insert(b_app.canon.clone(), .Some(b_app.clone()))
+    blobs.insert(b_test.canon.clone(), .Some(b_test.clone()))
+
+    let o1 = repeat_char("1", 40)
+    let o2 = repeat_char("2", 40)
+    let o3 = repeat_char("3", 40)
+    let meta: Map<str, RepoMeta> = Map.new()
+    meta.insert("anomalyco/blood", mk_meta("anomalyco/blood", o1, "2026-12-12T01:00:00Z", 100, 0))
+    meta.insert("older/app", mk_meta("older/app", o2, "2025-04-01T00:00:00Z", 2, 50))
+    meta.insert("author/bgpu", mk_meta("author/bgpu", o3, "2026-12-22T00:00:00Z", 10, 0))
+
+    let trees: Map<str, TreeEntry> = Map.new()
+    trees.insert("anomalyco/blood@$o1", TreeEntry {
+        status: "ok",
+        files: [TreeFile { path: "std/a.blood", size: 28, oid: b_core.canon.clone() }],
+        ignored: 0,
+        oversized: .Some(0),
+        error: .None,
+    })
+    trees.insert("older/app@$o2", TreeEntry {
+        status: "ok",
+        files: [
+            TreeFile { path: "vendor/bgpu/lib.blood", size: 31, oid: b_lib.canon.clone() },
+            TreeFile { path: "src/app.blood", size: 35, oid: b_app.canon.clone() },
+            TreeFile { path: "src/app_tests.blood", size: 27, oid: b_test.canon.clone() },
+            TreeFile { path: "vendor/std/a.blood", size: 28, oid: b_core.canon.clone() },
+        ],
+        ignored: 4,
+        oversized: .Some(0),
+        error: .None,
+    })
+    trees.insert("author/bgpu@$o3", TreeEntry {
+        status: "ok",
+        files: [TreeFile { path: "src/lib.blood", size: 31, oid: b_lib.canon.clone() }],
+        ignored: 0,
+        oversized: .Some(0),
+        error: .None,
+    })
+
+    let snap = build_snapshot(
+        "2026-12-24T04:00:00Z",
+        meta,
+        trees,
+        blobs,
+        [core.StarPoint { at: "2026-12-12T01:00:00Z", stars: 1 }],
+        [],
+        1,
+        0,
+    )?
+
+    assert snap.totals.lines == 9
+    assert snap.totals.gross_lines == 13
+    assert snap.totals.duplicate_lines == 4
+    assert snap.groups.core.lines == 2
+    assert snap.groups.community.lines == 7
+    assert snap.kinds.vendor.lines == 0
+    assert snap.kinds.r#test.lines == 2
+    assert snap.kinds.source.lines == 7
+    assert snap.totals.pre_launch_repos == 1
+    assert snap.totals.new_repos_since_launch == 2
+    assert snap.coverage.ignored_cache_files == 4
+    assert snap.coverage.excluded_truncated_repos == 1
+    assert snap.repo_creation.len() == 13
+    assert !snap.repo_creation[0].partial
+    assert snap.repo_creation[snap.repo_creation.len() - 1].partial
+    assert snap.star_history[snap.star_history.len() - 1].stars == 100
+    assert snap.core.areas.len() == 1
+    assert snap.core.areas[0].name == "std"
+    assert snap.core.areas[0].lines == 2
+
+    // older/app: 121 blood bytes / (121 + 50) = 0.7076... -> 0.708
+    assert snap.repos[0].name == "older/app"
+    assert snap.repos[0].blood_share == 0.708
+    assert snap.repos[0].shared_lines == 4
+    assert snap.repos[0].shared_with_anomaly == 2
+    assert round_blood_share(0, 0) == 1.0
+    // Exact binary64 midpoints: 1/16 = 0.0625 -> 0.062, 3/16 = 0.1875 -> 0.188 (ties to even).
+    assert round_blood_share(1, 15) == 0.062
+    assert round_blood_share(3, 13) == 0.188
+    // 1/2000 in binary64 is slightly above 0.0005, matching Python round(1/2000, 3) == 0.001.
+    assert round_blood_share(1, 1999) == 0.001
+}
+
+test "build_snapshot shared_with prefers anomaly upstream and core->anomaly->community order" {
+    let b_core = must_count("namespace ui\npub fn a() {}\npub fn b() {}\npub fn c() {}\n")
+    let b_old = must_count("namespace ui\npub fn old1() {}\npub fn old2() {}\n")
+    let b_own = must_count("namespace app\npub fn main() {}\n")
+    let b_anom = must_count("namespace tool\npub fn go() {}\n")
+
+    let blobs: Map<str, Option<BlobEntry>> = Map.new()
+    blobs.insert(b_core.canon.clone(), .Some(b_core.clone()))
+    blobs.insert(b_old.canon.clone(), .Some(b_old.clone()))
+    blobs.insert(b_own.canon.clone(), .Some(b_own.clone()))
+    blobs.insert(b_anom.canon.clone(), .Some(b_anom.clone()))
+
+    let o1 = repeat_char("a", 40)
+    let o2 = repeat_char("b", 40)
+    let o3 = repeat_char("c", 40)
+    let o4 = repeat_char("d", 40)
+    let meta: Map<str, RepoMeta> = Map.new()
+    meta.insert("anomalyco/blood", mk_meta("anomalyco/blood", o1, "2026-12-22T00:00:00Z", 1, 0))
+    meta.insert("anomalyco/tool", mk_meta("anomalyco/tool", o4, "2026-12-23T00:00:00Z", 1, 0))
+    meta.insert("u/one", mk_meta("u/one", o2, "2026-12-22T00:00:00Z", 1, 0))
+    meta.insert("u/two", mk_meta("u/two", o3, "2026-12-20T00:00:00Z", 1, 0))
+
+    let trees: Map<str, TreeEntry> = Map.new()
+    trees.insert("anomalyco/blood@$o1", TreeEntry {
+        status: "ok",
+        files: [TreeFile { path: "pkg/ui.blood", size: 40, oid: b_core.canon.clone() }],
+        ignored: 0, oversized: .Some(0), error: .None,
+    })
+    trees.insert("anomalyco/tool@$o4", TreeEntry {
+        status: "ok",
+        files: [TreeFile { path: "tool.blood", size: 20, oid: b_anom.canon.clone() }],
+        ignored: 0, oversized: .Some(0), error: .None,
+    })
+    trees.insert("u/one@$o2", TreeEntry {
+        status: "ok",
+        files: [
+            TreeFile { path: "pkg/ui.blood", size: 40, oid: b_core.canon.clone() },
+            TreeFile { path: "pkg/old.blood", size: 30, oid: b_old.canon.clone() },
+            TreeFile { path: "main.blood", size: 20, oid: b_own.canon.clone() },
+        ],
+        ignored: 0, oversized: .Some(0), error: .None,
+    })
+    trees.insert("u/two@$o3", TreeEntry {
+        status: "ok",
+        files: [
+            TreeFile { path: "pkg/ui.blood", size: 40, oid: b_core.canon.clone() },
+            TreeFile { path: "pkg/old.blood", size: 30, oid: b_old.canon.clone() },
+            TreeFile { path: "tool.blood", size: 20, oid: b_anom.canon.clone() },
+        ],
+        ignored: 0, oversized: .Some(0), error: .None,
+    })
+
+    let snap = build_snapshot("2026-12-24T04:00:00Z", meta, trees, blobs, [], [], 0, 0)?
+    // Even though u/two is older than anomalyco/tool, b_anom is attributed to anomaly.
+    assert snap.groups.core.lines == 4
+    assert snap.groups.anomaly.lines == 2
+    assert snap.groups.community.lines == 5
+    let found_one = false
+    for r in snap.repos {
+        if r.name == "u/one" {
+            assert r.shared_with == .Some("anomalyco/blood")
+            found_one = true
+        }
+    }
+    assert found_one
+}
+
+test "upsert_history inserts, replaces, and sorts" {
+    let existing: Vec<core.HistoryPoint> = [mk_hist_point("2026-12-23", 10), mk_hist_point("2026-12-24", 12)]
+    let pts = upsert_history(existing.view_of(), mk_hist_point("2026-12-24", 15))
+    assert pts.len() == 2
+    assert pts[0].date == "2026-12-23" && pts[0].lines == 10
+    assert pts[1].date == "2026-12-24" && pts[1].lines == 15
+
+    let pts2 = upsert_history(pts.view_of(), mk_hist_point("2026-12-22", 5))
+    assert pts2.len() == 3
+    assert pts2[0].date == "2026-12-22" && pts2[0].lines == 5
+}
+
+test "cache JSON round-trip for blobs, trees, and known_repos" {
+    let blobs: Map<str, Option<BlobEntry>> = Map.new()
+    blobs.insert("aaa", .Some(BlobEntry { canon: "aaa", lines: 10, code_lines: 8, sig: 2 }))
+    blobs.insert("bbb", .Some(BlobEntry { canon: "ccc", lines: 3, code_lines: 1, sig: -1 }))
+    blobs.insert("nul", .None)
+    let b_raw = encode_blobs_json(blobs)
+    let b_dec = decode_blobs_json(b_raw)?
+    assert b_dec.len() == 3
+    assert b_dec.lookup("aaa") == .Some(.Some(BlobEntry { canon: "aaa", lines: 10, code_lines: 8, sig: 2 }))
+    assert b_dec.lookup("bbb") == .Some(.Some(BlobEntry { canon: "ccc", lines: 3, code_lines: 1, sig: -1 }))
+    assert b_dec.lookup("nul") == .Some(.None)
+
+    // Legacy 3-element blob entry defaults sig to 1.
+    let legacy = decode_blobs_json(std.bytes.of_str("{\"x\":[\"x\",5,4]}"))?
+    assert legacy.lookup("x") == .Some(.Some(BlobEntry { canon: "x", lines: 5, code_lines: 4, sig: 1 }))
+
+    let trees: Map<str, TreeEntry> = Map.new()
+    trees.insert("a/b@1", TreeEntry {
+        status: "ok",
+        files: [TreeFile { path: "src/\"q\".blood", size: 42, oid: repeat_char("f", 40) }],
+        ignored: 2,
+        oversized: .Some(1),
+        error: .None,
+    })
+    trees.insert("c/d@2", TreeEntry {
+        status: "truncated",
+        files: [],
+        ignored: 0,
+        oversized: .None,
+        error: .None,
+    })
+    let t_raw = encode_trees_json(trees)
+    let t_dec = decode_trees_json(t_raw)?
+    assert t_dec.len() == 2
+    assert t_dec.lookup("a/b@1") == trees.lookup("a/b@1")
+    assert t_dec.lookup("c/d@2") == trees.lookup("c/d@2")
+
+    let names: Vec<str> = ["anomalyco/blood", "z/repo"]
+    let k_raw = encode_known_repos_json(names.view_of())
+    let k_dec = decode_known_repos_json(k_raw)?
+    assert k_dec == names
+}
+
+test "parse_http_response and parse_cat_file_frame" {
+    let r1 = parse_http_response("HTTP/2.0 200 OK\r\nX-RateLimit-Remaining: 9\r\nX-RateLimit-Reset: 1700000000\r\n\r\n{\"ok\":true}")
+    assert r1.headers.lookup("x-ratelimit-remaining") == .Some("9")
+    assert r1.headers.lookup("x-ratelimit-reset") == .Some("1700000000")
+    assert r1.body == "{\"ok\":true}"
+
+    // Interim 100 Continue block followed by final 200 OK block.
+    let r2 = parse_http_response("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\nRetry-After: 5\n\nhello")
+    assert r2.headers.lookup("retry-after") == .Some("5")
+    assert r2.body == "hello"
+
+    // Plain body without HTTP/ prefix.
+    let r3 = parse_http_response("{\"x\":1}")
+    assert r3.headers.is_empty()
+    assert r3.body == "{\"x\":1}"
+
+    // cat-file framing
+    let oid = repeat_char("a", 40)
+    assert parse_cat_file_frame(std.bytes.of_str("$oid blob 5"), oid, 5) is .NeedMore
+    assert parse_cat_file_frame(std.bytes.of_str("$oid blob 5\nhel"), oid, 5) is .NeedMore
+    assert parse_cat_file_frame(std.bytes.of_str("$oid blob 5\nhello"), oid, 5) is .NeedMore
+    let frame = parse_cat_file_frame(std.bytes.of_str("$oid blob 5\nhello\nnext"), oid, 5)
+    assert frame == .Ok { data_start: 48, data_end: 53, consumed: 54 }
+    assert parse_cat_file_frame(std.bytes.of_str("$oid blob 5\nhelloX"), oid, 5) is .Err { .. }
+    assert parse_cat_file_frame(std.bytes.of_str("$oid missing\n"), oid, 5) is .Err { .. }
+}
+
+test "parse_collect_args and star/release helpers" {
+    let opts = parse_collect_args(
+        ["--skip-discovery", "--max-code-pages=2", "--tree-workers", "8", "--blob-workers", "3", "--dry-run", "--data-dir", "d", "--cache-dir=c"],
+        "data",
+        ".local/cache",
+    )?
+    assert opts.skip_discovery
+    assert opts.max_code_pages == .Some(2)
+    assert opts.tree_workers == 8
+    assert opts.blob_workers == 3
+    assert opts.dry_run
+    assert opts.data_dir == "d"
+    assert opts.cache_dir == "c"
+    assert opts.offline_from is .None
+    assert (try parse_collect_args(["--tree-workers", "0"], "d", "c")).is_err()
+    assert (try parse_collect_args(["--bogus"], "d", "c")).is_err()
+
+    assert sample_star_pages(0).is_empty()
+    assert sample_star_pages(250) == [1, 2, 3]
+    let sp = sample_star_pages(50_000)
+    assert sp[0] == 1 && sp[1] == 2 && sp[sp.len() - 1] == 400
+
+    let pts: Vec<core.StarPoint> = [
+        core.StarPoint { at: "2026-12-13T00:00:00Z", stars: 10 },
+        core.StarPoint { at: "2026-12-12T00:00:00Z", stars: 20 },
+        core.StarPoint { at: "2026-12-13T00:00:00Z", stars: 10 },
+        core.StarPoint { at: "2026-12-14T00:00:00Z", stars: 30 },
+    ]
+    let cleaned = clean_star_points(mut pts)
+    assert cleaned.len() == 2
+    assert cleaned[0].stars == 10 && cleaned[1].stars == 30
+
+    let rels = parse_releases_response("[{\"tag\":\"v0.0.2\",\"at\":\"2026-12-15T00:00:00Z\"},{\"tag\":\"v0.0.1\",\"at\":\"2026-12-12T00:00:00Z\"},{\"tag\":\"bad\",\"at\":null}]")
+    assert rels.len() == 2
+    assert rels[0].tag == "v0.0.1" && rels[1].tag == "v0.0.2"
+}
+
+test "parse_search_page, parse_graphql_batch, and parse_tree_response" {
+    let sp = parse_search_page(
+        "{\"total_count\":3,\"incomplete_results\":false,\"items\":[{\"full_name\":\"a/b\",\"private\":false,\"fork\":false},{\"full_name\":\"c/d\",\"private\":true,\"fork\":false},{\"full_name\":\"e/f\",\"private\":false,\"fork\":true}]}",
+        false,
+    )?
+    assert sp.total_count == 3 && !sp.incomplete && sp.item_count == 3
+    assert sp.repos.len() == 1 && sp.repos[0] == "a/b"
+
+    let csp = parse_search_page(
+        "{\"total_count\":1,\"incomplete_results\":true,\"items\":[{\"repository\":{\"full_name\":\"x/y\",\"private\":false,\"fork\":false}}]}",
+        true,
+    )?
+    assert csp.incomplete && csp.repos.len() == 1 && csp.repos[0] == "x/y"
+
+    let oid = repeat_char("9", 40)
+    let gql = "{\"data\":{\"r0\":{\"nameWithOwner\":\"a/b\",\"isPrivate\":false,\"isFork\":false,\"isArchived\":false,\"isEmpty\":false,\"description\":\"hi\",\"stargazerCount\":7,\"forkCount\":2,\"createdAt\":\"2026-12-12T00:00:00Z\",\"pushedAt\":\"2026-12-20T00:00:00Z\",\"owner\":{\"login\":\"a\",\"__typename\":\"Organization\"},\"licenseInfo\":{\"spdxId\":\"NOASSERTION\"},\"primaryLanguage\":{\"name\":\"Rust\"},\"languages\":{\"totalSize\":123},\"defaultBranchRef\":{\"name\":\"dev\",\"target\":{\"oid\":\"$oid\"}}},\"r1\":null}}"
+    let chunk: Vec<str> = ["a/b", "missing/repo"]
+    let pair = parse_graphql_batch(gql, chunk.view_of())?
+    assert pair.0.len() == 1 && pair.1.len() == 1
+    assert pair.0[0].name == "a/b" && pair.0[0].owner_type == "Organization"
+    assert pair.0[0].branch == "dev" && pair.0[0].other_bytes == 123
+    assert pair.0[0].primary_language == .Some("Rust")
+    assert pair.1[0] == "missing/repo"
+
+    let big = MAX_BLOB_BYTES + 1
+    let tr = parse_tree_response(std.bytes.of_str(
+        "{\"truncated\":false,\"src\":[[\"src/a.blood\",10,\"$oid\"],[\".blood/x.blood\",10,\"$oid\"],[\"big.blood\",$big,\"$oid\"],[\"bad.blood\",1,\"nothex\"]]}"
+    ))
+    assert tr.status == "ok" && tr.files.len() == 1 && tr.ignored == 1 && tr.oversized == .Some(1)
+
+    let tr_t = parse_tree_response(std.bytes.of_str("{\"truncated\":true,\"src\":[]}"))
+    assert tr_t.status == "truncated" && tr_t.oversized is .None
+}
+
+test "rate-limit delay clamping and anonymous git env stripping" {
+    assert retry_after_delay_secs(0) == 2
+    assert retry_after_delay_secs(67) == 69
+    assert retry_after_delay_secs(68) == 70
+    assert retry_after_delay_secs(std.u64.MAX) == 70
+
+    let now: i64 = 1_800_000_000
+    assert rate_limit_delay_secs(now - 10, now) == 1
+    assert rate_limit_delay_secs(now - 1, now) == 1
+    assert rate_limit_delay_secs(now, now) == 2
+    assert rate_limit_delay_secs(now + 10, now) == 12
+    assert rate_limit_delay_secs(now + 68, now) == 70
+    assert rate_limit_delay_secs(std.i64.MAX, now) == 70
+    assert rate_limit_delay_secs(std.i64.MIN, now) == 1
+    assert rate_limit_delay_secs(std.i64.MAX, std.i64.MIN) == 70
+    assert rate_limit_delay_secs(10, -5) == 17
+
+    let vars: Vec<(str, str)> = [
+        ("PATH", "/usr/bin"),
+        ("GIT_DIR", "/tmp/other/.git"),
+        ("GIT_WORK_TREE", "/tmp/other"),
+        ("GIT_OBJECT_DIRECTORY", "/tmp/obj"),
+        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "/tmp/alt"),
+        ("GIT_INDEX_FILE", "/tmp/idx"),
+        ("GIT_NAMESPACE", "ns"),
+        ("GIT_COMMON_DIR", "/tmp/common"),
+        ("GIT_EXEC_PATH", "/tmp/exec"),
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_ASKPASS", "/bin/false"),
+        ("SSH_ASKPASS", "/bin/false"),
+        ("SSH_ASKPASS_REQUIRE", "force"),
+        ("TMPDIR", "/tmp"),
+    ]
+    let clean = filter_anon_git_env(vars.view_of())
+    assert clean.len() == 5
+    assert clean.contains("PATH=/usr/bin")
+    assert clean.contains("TMPDIR=/tmp")
+    assert clean.contains("GIT_TERMINAL_PROMPT=0")
+    assert clean.contains("GIT_CONFIG_NOSYSTEM=1")
+    assert clean.contains("GIT_CONFIG_GLOBAL=/dev/null")
+}

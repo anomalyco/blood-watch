@@ -1,0 +1,6 @@
+.blood/
+.local/
+dist/
+bin/
+*.wasm
+.DS_Store

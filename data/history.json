@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "points": [
+    {
+      "date": "2026-12-24",
+      "capturedAt": "2026-12-24T06:15:22Z",
+      "repos": 924,
+      "owners": 593,
+      "files": 84819,
+      "lines": 26663013,
+      "codeLines": 23202936,
+      "grossLines": 29496961,
+      "duplicateLines": 2833948,
+      "coreLines": 3973032,
+      "anomalyLines": 526637,
+      "communityLines": 22163344,
+      "coreCodeLines": 3445688,
+      "anomalyCodeLines": 451452,
+      "communityCodeLines": 19305796,
+      "sourceLines": 19285801,
+      "testLines": 5677873,
+      "generatedLines": 1334202,
+      "vendorLines": 365137,
+      "coreStars": 7918,
+      "coreForks": 250
+    }
+  ],
+  "updatedAt": "2026-12-24T06:15:22Z"
+}

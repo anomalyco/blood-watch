@@ -1,0 +1,5 @@
+Package {
+    name: "web"
+    deps: [Dep { name: "core", source: .Path { path: "../core" } }]
+    ffi: .Some { value: Ffi { symbols: ["bw_*"] } }
+}

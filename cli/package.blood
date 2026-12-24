@@ -1,0 +1,9 @@
+Package {
+    name: "cli"
+    entry: "cli.main"
+    deps: [
+        Dep { name: "core", source: .Path { path: "../core" } }
+        Dep { name: "og", source: .Path { path: "../og" } }
+    ]
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock]
+}

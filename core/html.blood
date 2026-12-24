@@ -1,0 +1,438 @@
+namespace core
+
+// Minimal fail-closed HTML/SVG node tree, string renderer, and binary DOM tape.
+// Can be swapped to `pkg/html` once released.
+
+/// Trusted pre-escaped HTML fragment (swappable to `pkg/html` once released).
+@derive(Eq)
+pub struct Html {
+    priv raw: str
+}
+
+/// Wraps a caller-verified, already-escaped HTML fragment.
+pub fn raw_trusted(s: str) -> Html {
+    Html { raw: s.clone() }
+}
+
+/// Returns the underlying HTML string of a trusted fragment.
+pub fn Html.as_str(h: Html) -> str {
+    h.raw.clone()
+}
+
+/// One element attribute name/value pair.
+@derive(Eq)
+pub struct Attr {
+    pub name: str
+    pub value: str
+}
+
+/// Attribute list builder aligned with `pkg/html`.
+@derive(Eq)
+pub struct Attrs {
+    pub items: Vec<Attr>
+}
+
+/// Creates an empty attribute list builder.
+pub fn Attrs.new() -> Attrs {
+    Attrs { items: [] }
+}
+
+/// Appends an attribute to the builder.
+pub fn Attrs.push(mut a: Attrs, name: str, value: str) {
+    a.items.push(attr(name, value))
+}
+
+/// Constructs an attribute pair.
+pub fn attr(name: str, value: str) -> Attr {
+    Attr { name: name.clone(), value: value.clone() }
+}
+
+/// Output buffer for assembling escaped HTML markup.
+pub struct Buf {
+    pub text: str
+}
+
+/// Creates an empty HTML buffer.
+pub fn Buf.new() -> Buf {
+    Buf { text: "" }
+}
+
+/// Creates an HTML buffer with preallocated byte capacity.
+pub fn Buf.with_capacity(cap: u64) -> Buf {
+    Buf { text: std.text.with_capacity(cap) }
+}
+
+/// Appends a trusted pre-escaped HTML fragment.
+pub fn Buf.push_raw(mut b: Buf, frag: Html) {
+    b.text.push(frag.raw)
+}
+
+/// Appends plain text, escaping HTML-significant characters.
+pub fn Buf.push_escaped(mut b: Buf, s: str) {
+    escape_into(mut b.text, s)
+}
+
+/// Consumes the buffer and returns the rendered HTML string.
+pub fn Buf.finish(move b: Buf) -> str {
+    b.text
+}
+
+/// One HTML or SVG element node.
+@derive(Eq)
+pub struct Node {
+    pub tag: str
+    pub attrs: Vec<Attr>
+    pub children: Vec<Child>
+}
+
+/// One child inside an element node.
+@derive(Eq)
+pub enum Child {
+    Elem(Node)
+    Text(str)
+}
+
+/// Constructs an element node.
+pub fn h(tag: str, move attrs: Vec<Attr>, move children: Vec<Child>) -> Node {
+    Node { tag: tag.clone(), attrs, children }
+}
+
+/// Wraps an element node as a child.
+pub fn el(move n: Node) -> Child {
+    .Elem(n)
+}
+
+/// Wraps plain text as a child.
+pub fn txt(s: str) -> Child {
+    .Text(s.clone())
+}
+
+/// Validates a URL for `href`/`src` attributes, returning `"about:invalid"` for unsafe values.
+///
+/// Allows `https://`, `http://`, `mailto:`, single-slash root-relative paths (`/...`, not `//...`),
+/// and fragment references (`#...`), rejecting ASCII control characters.
+pub fn safe_url(raw: str) -> str {
+    let len = raw.len()
+    if len == 0 {
+        return "about:invalid"
+    }
+    for i in 0..len {
+        let b = raw.byte(i)
+        if b < 32 || b == 127 {
+            return "about:invalid"
+        }
+    }
+    if raw.starts_with("https://") || raw.starts_with("http://") || raw.starts_with("mailto:") {
+        return raw.clone()
+    }
+    if raw.byte(0) == '#' {
+        return raw.clone()
+    }
+    if raw.byte(0) == '/' && (len == 1 || (raw.byte(1) != '/' && raw.byte(1) != '\\')) && !raw.contains("\\") {
+        return raw.clone()
+    }
+    "about:invalid"
+}
+
+priv fn is_url_attr(name: str) -> bool {
+    name == "href" || name == "src" || name == "action" || name == "formaction" || name == "xlink:href"
+}
+
+priv fn attr_value(a: Attr) -> str {
+    if is_url_attr(a.name) { safe_url(a.value) } else { a.value.clone() }
+}
+
+/// Appends `s` to `out`, escaping `&`, `<`, `>`, `"`, and `'`.
+pub fn escape_into(mut out: str, s: str) {
+    let len = s.len()
+    let run: u64 = 0
+    for i in 0..len {
+        let b = s.byte(i)
+        let ent = match b {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' => "&quot;"
+            '\'' => "&#39;"
+            _ => ""
+        }
+        if !ent.is_empty() {
+            if i > run {
+                out.push(s[run..i])
+            }
+            out.push(ent)
+            run = i + 1
+        }
+    }
+    if run < len {
+        out.push(s[run..len])
+    }
+}
+
+/// Returns `s` with `&`, `<`, `>`, `"`, and `'` escaped as HTML entities.
+pub fn escape(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    escape_into(mut out, s)
+    out
+}
+
+/// Escapes `<`, `>`, `&`, U+2028, and U+2029 in serialized JSON for safe embedding inside `<script>`.
+pub fn json_script_escape(raw_json: str) -> str {
+    let len = raw_json.len()
+    let out = std.text.with_capacity(len)
+    let run: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        let b = raw_json.byte(i)
+        if b == '<' {
+            if i > run { out.push(raw_json[run..i]) }
+            out.push("\\u003c")
+            i += 1
+            run = i
+        } else if b == '>' {
+            if i > run { out.push(raw_json[run..i]) }
+            out.push("\\u003e")
+            i += 1
+            run = i
+        } else if b == '&' {
+            if i > run { out.push(raw_json[run..i]) }
+            out.push("\\u0026")
+            i += 1
+            run = i
+        } else if b == 226 && i + 2 < len && raw_json.byte(i + 1) == 128 &&
+            (raw_json.byte(i + 2) == 168 || raw_json.byte(i + 2) == 169) {
+            if i > run { out.push(raw_json[run..i]) }
+            if raw_json.byte(i + 2) == 168 {
+                out.push("\\u2028")
+            } else {
+                out.push("\\u2029")
+            }
+            i += 3
+            run = i
+        } else {
+            i += 1
+        }
+    }
+    if run < len {
+        out.push(raw_json[run..len])
+    }
+    out
+}
+
+/// Returns true for HTML void elements that must not emit a closing tag.
+pub fn is_void_tag(tag: str) -> bool {
+    tag == "input" || tag == "meta" || tag == "link" || tag == "br" ||
+        tag == "hr" || tag == "img" || tag == "source"
+}
+
+/// Writes a single child node as escaped HTML into `b`.
+pub fn write_child_markup(mut b: Buf, child: Child) {
+    match child {
+        .Text(s) => escape_into(mut b.text, s)
+        .Elem(n) => write_markup(mut b, n)
+    }
+}
+
+/// Writes an element node tree as escaped HTML into `b`.
+pub fn write_markup(mut b: Buf, node: Node) {
+    std.text.push_byte(mut b.text, '<')
+    b.text.push(node.tag)
+    for a in node.attrs {
+        std.text.push_byte(mut b.text, ' ')
+        b.text.push(a.name)
+        b.text.push("=\"")
+        if is_url_attr(a.name) {
+            escape_into(mut b.text, safe_url(a.value))
+        } else {
+            escape_into(mut b.text, a.value)
+        }
+        std.text.push_byte(mut b.text, '"')
+    }
+    std.text.push_byte(mut b.text, '>')
+    if is_void_tag(node.tag) {
+        return
+    }
+    for c in node.children {
+        write_child_markup(mut b, c)
+    }
+    b.text.push("</")
+    b.text.push(node.tag)
+    std.text.push_byte(mut b.text, '>')
+}
+
+/// Renders an element node tree to an escaped HTML string.
+pub fn markup(node: Node) -> str {
+    let b = Buf.new()
+    write_markup(mut b, node)
+    Buf.finish(move b)
+}
+
+/// Renders a single child to an escaped HTML string.
+pub fn markup_child(child: Child) -> str {
+    let b = Buf.new()
+    write_child_markup(mut b, child)
+    Buf.finish(move b)
+}
+
+/// Binary DOM tape format version (v1).
+///
+/// Layout: byte 0 is `flags` (bit 0 = `preventDefault`), followed by zero or more
+/// DOM mutation commands using `u8` opcodes, `u16`/`u32` little-endian counts, and
+/// `u32`-LE length-prefixed UTF-8 strings.
+pub const TAPE_VERSION: u8 = 1
+pub const FLAG_PREVENT_DEFAULT: u8 = 1
+pub const NODE_TEXT: u8 = 0
+pub const NODE_ELEM: u8 = 1
+
+/// Compact binary DOM/SVG mutation tape consumed by `web/boot.js` (no `innerHTML`).
+pub struct Tape {
+    pub bytes: Vec<u8>
+}
+
+/// Creates an empty tape with a zeroed `flags` header byte.
+pub fn Tape.new() -> Tape {
+    let bytes: Vec<u8> = [0]
+    Tape { bytes }
+}
+
+/// Marks the response so the host calls `event.preventDefault()`.
+pub fn Tape.set_prevent_default(mut t: Tape) {
+    t.bytes[0] = t.bytes[0] | FLAG_PREVENT_DEFAULT
+}
+
+/// Returns true when the tape contains no commands beyond the header byte.
+pub fn Tape.is_empty(t: Tape) -> bool {
+    t.bytes.len() <= 1
+}
+
+/// Appends one raw byte.
+pub fn Tape.push_u8(mut t: Tape, v: u8) {
+    t.bytes.push_byte(v)
+}
+
+/// Appends a little-endian `u16`.
+pub fn Tape.push_u16(mut t: Tape, v: u16) {
+    t.bytes.push_u16_le(v)
+}
+
+/// Appends a little-endian `u32`.
+pub fn Tape.push_u32(mut t: Tape, v: u32) {
+    t.bytes.push_u32_le(v)
+}
+
+/// Appends a `u32`-LE length-prefixed UTF-8 string.
+pub fn Tape.push_str(mut t: Tape, s: str) {
+    t.bytes.push_u32_le(s.len().to_u32())
+    t.bytes.push_str(s)
+}
+
+/// Encodes a child into the binary DOM tape.
+pub fn write_child(mut t: Tape, child: Child) {
+    match child {
+        .Text(s) => {
+            t.push_u8(NODE_TEXT)
+            t.push_str(s)
+        }
+        .Elem(n) => write_node(mut t, n)
+    }
+}
+
+/// Encodes an element node tree into the binary DOM tape.
+pub fn write_node(mut t: Tape, node: Node) {
+    t.push_u8(NODE_ELEM)
+    t.push_str(node.tag)
+    t.push_u16(node.attrs.len().to_u16())
+    for a in node.attrs {
+        t.push_str(a.name)
+        t.push_str(attr_value(a))
+    }
+    t.push_u32(node.children.len().to_u32())
+    for c in node.children {
+        write_child(mut t, c)
+    }
+}
+
+/// External-link arrow SVG icon.
+pub fn arrow_icon() -> Node {
+    h("svg", [
+        attr("class", "bs-out"),
+        attr("width", "12"),
+        attr("height", "12"),
+        attr("viewBox", "0 0 12 12"),
+        attr("fill", "none"),
+        attr("stroke", "currentColor"),
+        attr("stroke-width", "1.5"),
+        attr("stroke-linecap", "square"),
+        attr("stroke-linejoin", "miter"),
+        attr("aria-hidden", "true"),
+    ], [
+        el(h("path", [attr("d", "M2.25 9.75 9.5 2.5"), attr("vector-effect", "non-scaling-stroke")], [])),
+        el(h("path", [attr("d", "M4.25 2.25H9.75V7.75"), attr("vector-effect", "non-scaling-stroke")], [])),
+    ])
+}
+
+/// Star SVG icon for the sortable stars column header.
+pub fn star_icon() -> Node {
+    h("svg", [
+        attr("class", "star"),
+        attr("width", "14"),
+        attr("height", "14"),
+        attr("viewBox", "0 0 16 16"),
+        attr("fill", "none"),
+        attr("stroke", "currentColor"),
+        attr("stroke-width", "1.35"),
+        attr("stroke-linejoin", "round"),
+        attr("aria-hidden", "true"),
+    ], [
+        el(h("path", [attr("d", "M8 1.25l2.1 4.34 4.77.66-3.47 3.36.83 4.76L8 12.09l-4.23 2.28.83-4.76-3.47-3.36 4.77-.66Z")], [])),
+    ])
+}
+
+/// Appends `target="_blank"` and `rel="noopener noreferrer"` to an attribute list.
+pub fn push_external(mut attrs: Vec<Attr>) {
+    attrs.push(attr("target", "_blank"))
+    attrs.push(attr("rel", "noopener noreferrer"))
+}
+
+/// Renders a non-link inline ink stamp.
+pub fn stamp(label: str) -> Node {
+    h("span", [attr("class", "bs-stamp")], [txt(label)])
+}
+
+/// Renders a linked inline ink stamp.
+pub fn stamp_link(label: str, href: str) -> Node {
+    h("a", [attr("class", "bs-stamp"), attr("href", href)], [txt(label)])
+}
+
+/// Renders a linked inline ink stamp with an element `id`.
+pub fn stamp_link_id(label: str, href: str, id: str) -> Node {
+    h("a", [attr("class", "bs-stamp"), attr("href", href), attr("id", id)], [txt(label)])
+}
+
+/// Renders a `.choices` ARIA tablist controlling `panel`.
+pub fn choices(name: str, label: str, active: str, options: [(str, str)], panel: str) -> Node {
+    let tabs: Vec<Child> = Vec.with_capacity(options.len())
+    for opt in options {
+        let key = opt.0
+        let text = opt.1
+        let selected = active == key
+        let attrs: Vec<Attr> = [
+            attr("role", "tab"),
+            attr("id", "$name-$key"),
+            attr("data-value", key),
+            attr("aria-controls", panel),
+            attr("aria-selected", if selected { "true" } else { "false" }),
+            attr("tabindex", if selected { "0" } else { "-1" }),
+        ]
+        if key == "codeLines" {
+            attrs.push(attr("title", "Exclude blank lines and lines starting with //"))
+        }
+        tabs.push(el(h("button", move attrs, [txt(text)])))
+    }
+    h("div", [
+        attr("class", "choices"),
+        attr("role", "tablist"),
+        attr("aria-label", label),
+        attr("id", name),
+    ], move tabs)
+}

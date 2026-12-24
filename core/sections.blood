@@ -1,0 +1,475 @@
+namespace core
+
+/// Formatted hero headline text strings for a given metric.
+@derive(Eq)
+pub struct Headline {
+    pub count: str
+    pub community: str
+    pub change: str
+    pub scope: str
+}
+
+/// Computes the hero headline strings for `metric`.
+pub fn headline(d: Data, metric: Metric) -> Headline {
+    let t = d.totals
+    let total_val = t.metric(metric)
+    let comm_val = d.groups.community.metric(metric)
+    let duplicates = if metric == .CodeLines {
+        t.gross_code_lines.saturating_sub(t.code_lines)
+    } else {
+        t.duplicate_lines
+    }
+    let change = if d.points.len() >= 2 {
+        let prev = d.points[d.points.len() - 2]
+        let line_diff = diff_i64(total_val, prev.metric(metric))
+        let repo_diff = diff_i64(t.repos, prev.repos)
+        let repo_noun = if std.i64.unsigned_abs(repo_diff) == 1 { "repo" } else { "repos" }
+        "${delta_i64(line_diff)} lines · ${delta_i64(repo_diff)} $repo_noun since ${fmt_day(prev.date)}"
+    } else {
+        ""
+    }
+    Headline {
+        count: fmt_u64(total_val),
+        community: "${share(comm_val, total_val)} community",
+        change,
+        scope: "${quantity(duplicates, "duplicate line")} removed. updated daily.",
+    }
+}
+
+/// Splits a comma-formatted count so each comma sits in `<span class="comma">,</span>`.
+///
+/// A comma has the same 600-unit advance as a digit in OpenMono; wrapping only the
+/// separators closes them up while keeping the number selectable and digits on their cells.
+pub fn digits(count: str) -> Vec<Child> {
+    let parts = count.split(",")
+    let out: Vec<Child> = Vec.with_capacity(if parts.is_empty() { 0 } else { parts.len() * 2 - 1 })
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push(el(h("span", [attr("class", "comma")], [txt(",")])))
+        }
+        out.push(txt(parts[i]))
+    }
+    out
+}
+
+/// Renders the `<header class="bs-hero">` section, prefixing data links with `base`.
+pub fn hero(d: Data, base: str) -> Node {
+    let t = d.totals
+    let hl = headline(d, .Lines)
+    let raw_lines = "${t.lines}"
+    let count_len = hl.count.len().to_f64()
+    let commas = (hl.count.len() - raw_lines.len()).to_f64()
+    // Reserve the larger metric's width for both readings, including the commas.
+    let width = count_len * 0.545 - commas * 0.21
+    let fit = fmt_fixed(99.0 / width, 3)
+
+    let stars_attrs: Vec<Attr> = [attr("href", "https://github.com/${d.core}/stargazers")]
+    push_external(mut stars_attrs)
+    let gh_attrs: Vec<Attr> = [attr("href", "https://github.com/${d.core}")]
+    push_external(mut gh_attrs)
+
+    let headline_children: Vec<Child> = [
+        el(h("h1", [attr("aria-live", "polite")], [
+            el(h("span", [attr("id", "hero-count"), attr("style", "--fit:${fit}cqi")], move digits(hl.count))),
+            txt(" "),
+            el(h("span", [attr("class", "bs-hero-lead")], [
+                el(h("span", [attr("class", "lead-unit")], [
+                    txt("lines of Blood"),
+                    el(h("span", [attr("class", "code-only")], [txt(" code")])),
+                    txt(" on GitHub across"),
+                ])),
+                txt(" "),
+                el(stamp_link("${fmt_u64(t.repos)} public repos", "#repositories")),
+                txt(" and "),
+                el(stamp_link(quantity(t.owners, "account"), "#breakdown")),
+                txt("."),
+            ])),
+        ])),
+        el(h("p", [attr("class", "facts")], [
+            el(stamp_link_id(hl.community, "#breakdown", "community")),
+            el(h("span", [], [txt(quantity(t.files, "distinct file"))])),
+            el(h("a", move stars_attrs, [
+                txt("${quantity(t.core_stars, "star")} on ${d.core}"),
+                txt(" "),
+                el(arrow_icon()),
+            ])),
+        ])),
+    ]
+    if !hl.change.is_empty() {
+        headline_children.push(el(h("p", [attr("id", "change")], [txt(hl.change)])))
+    }
+    headline_children.push(el(h("p", [attr("class", "scope")], [
+        el(h("a", [attr("href", "#methodology")], [txt("lower bound.")])),
+        txt(" non-fork default branches, identical files counted once."),
+        el(h("span", [attr("id", "scope")], [txt(hl.scope)])),
+    ])))
+
+    let csv = "$base/data/repos.csv"
+    let json = "$base/data/latest.json"
+    let m_opts = metric_options()
+    h("header", [attr("class", "bs-hero")], [
+        el(brand(base)),
+        el(h("div", [
+            attr("id", "headline"),
+            attr("role", "tabpanel"),
+            attr("aria-labelledby", "metric-lines"),
+        ], move headline_children)),
+        el(h("div", [attr("class", "hero-actions")], [
+            el(choices("metric", "Count", "lines", m_opts.view_of(), "headline")),
+            el(h("nav", [attr("class", "links"), attr("aria-label", "Source and data")], [
+                el(h("a", move gh_attrs, [txt("GitHub "), el(arrow_icon())])),
+                el(h("a", [attr("href", csv)], [txt("CSV")])),
+                el(h("a", [attr("href", json)], [txt("JSON")])),
+            ])),
+        ])),
+    ])
+}
+
+/// Renders the `#breakdown-lead` summary paragraph.
+pub fn breakdown_lead(d: Data, mode: Mode, metric: Metric) -> Node {
+    let owner = mode == .Owner
+    let num = if owner { d.groups.community.metric(metric) } else { d.kinds.source.metric(metric) }
+    let unit = if metric == .Lines { "lines" } else { "code lines" }
+    let tail = if owner {
+        " of public Blood $unit come from outside Anomaly."
+    } else {
+        " of $unit are source, outside tests, gen/ and vendor/."
+    }
+    h("p", [attr("id", "breakdown-lead")], [
+        el(stamp(share(num, d.totals.metric(metric)))),
+        txt(tail),
+    ])
+}
+
+priv fn bar(value: u64, max_val: u64, secondary: bool) -> Node {
+    let denom = if max_val < 1 { 1 } else { max_val }
+    let width = 100.0 * value.to_f64() / denom.to_f64()
+    let cls = if secondary { "track ash" } else { "track" }
+    let children: Vec<Child> = if value > 0 {
+        [el(h("span", [attr("class", "print"), attr("style", "width:${fmt_fixed(width, 5)}%")], []))]
+    } else {
+        []
+    }
+    h("span", [attr("class", cls), attr("aria-hidden", "true")], move children)
+}
+
+priv struct CompPart {
+    key: str
+    label: str
+    amount: u64
+    qty: u64
+}
+
+/// Renders the `#composition` tabpanel for `mode`, `metric`, and active `f`.
+pub fn composition(d: Data, mode: Mode, metric: Metric, f: Filters) -> Node {
+    let owner = mode == .Owner
+    let mode_str = mode.as_str()
+    let total = d.totals.metric(metric)
+    let parts: Vec<CompPart> = if owner {
+        [
+            CompPart { key: "community", label: "community", amount: d.groups.community.metric(metric), qty: d.groups.community.repos },
+            CompPart { key: "core", label: d.core.clone(), amount: d.groups.core.metric(metric), qty: d.groups.core.repos },
+            CompPart { key: "other", label: "other Anomaly", amount: d.groups.anomaly.metric(metric), qty: d.groups.anomaly.repos },
+        ]
+    } else {
+        let ks = all_kinds()
+        let out: Vec<CompPart> = Vec.with_capacity(ks.len())
+        for k in ks {
+            let kt = d.kinds.get(k)
+            out.push(CompPart {
+                key: k.as_str(),
+                label: ascii_lower(kind_label(k)),
+                amount: kt.metric(metric),
+                qty: kt.files,
+            })
+        }
+        out
+    }
+    let active = if owner {
+        f.group.as_str()
+    } else {
+        match f.kind {
+            .Some(k) => k.as_str()
+            .None => ""
+        }
+    }
+
+    let children: Vec<Child> = Vec.with_capacity(parts.len() + 2)
+    children.push(el(h("div", [attr("class", "columns"), attr("aria-hidden", "true")], [
+        el(h("span", [], [txt(mode_str)])),
+        el(h("span", [attr("class", "scale")], [txt("total (100%)")])),
+        el(h("span", [attr("class", "pct")], [txt("share")])),
+        el(h("span", [attr("class", "amount")], [txt(line_label(metric))])),
+        el(h("span", [attr("class", "qty")], [txt(if owner { "repos" } else { "files" })])),
+    ])))
+
+    let qty_unit = if owner { "repo" } else { "file" }
+    let amt_unit = if metric == .Lines { "line" } else { "code line" }
+    for i in 0..parts.len() {
+        let p = parts[i]
+        let count = quantity(p.qty, qty_unit)
+        let pct_str = share(p.amount, total)
+        let amount = quantity(p.amount, amt_unit)
+        let pressed = if active == p.key { "true" } else { "false" }
+        children.push(el(h("button", [
+            attr("class", "part"),
+            attr("data-part", p.key),
+            attr("aria-pressed", pressed),
+            attr("aria-label", "${p.label}, $count, $amount, $pct_str. Filter repositories."),
+            attr("aria-controls", "repositories"),
+        ], [
+            el(h("span", [attr("class", "label")], [txt(p.label)])),
+            el(bar(p.amount, total, i > 0)),
+            el(h("span", [attr("class", "pct")], [txt(pct_str)])),
+            el(h("span", [attr("class", "amount")], [txt(fmt_u64(p.amount))])),
+            el(h("span", [attr("class", "qty")], [txt(fmt_u64(p.qty))])),
+        ])))
+    }
+    children.push(el(h("p", [attr("class", "try")], [
+        el(h("span", [attr("class", "try-act")], [txt("select a row to filter repositories below.")])),
+    ])))
+
+    h("div", [
+        attr("id", "composition"),
+        attr("role", "tabpanel"),
+        attr("aria-labelledby", "mode-$mode_str"),
+    ], move children)
+}
+
+/// Renders the `#breakdown` section, prefixing `/data/repos.csv` with `base`.
+pub fn breakdown(d: Data, base: str) -> Node {
+    let csv = "$base/data/repos.csv"
+    let opts = mode_options()
+    h("section", [
+        attr("class", "bs-band"),
+        attr("id", "breakdown"),
+        attr("aria-labelledby", "breakdown-title"),
+    ], [
+        el(h("div", [attr("class", "bs-rail")], [
+            el(h("h2", [attr("id", "breakdown-title")], [txt("Breakdown")])),
+            el(breakdown_lead(d, .Owner, .Lines)),
+            el(h("a", [attr("href", csv), attr("download", "")], [txt("download csv "), el(arrow_icon())])),
+        ])),
+        el(h("div", [attr("class", "bs-body")], [
+            el(choices("mode", "Break down lines", "owner", opts.view_of(), "composition")),
+            el(composition(d, .Owner, .Lines, Filters {})),
+        ])),
+    ])
+}
+
+/// Renders removable chip buttons for active sub-group (`core`/`other`) or `kind` filters.
+pub fn more_filters(d: Data, f: Filters) -> Vec<Node> {
+    let buttons: Vec<Node> = []
+    if f.group == .Core || f.group == .Other {
+        let who = if f.group == .Core { d.core.clone() } else { "other Anomaly repos" }
+        buttons.push(h("button", [attr("id", "clear-owner")], [txt("only $who ×")]))
+    }
+    if f.kind is .Some(k) {
+        buttons.push(h("button", [attr("id", "clear-kind")], [txt("contains ${ascii_lower(kind_label(k))} lines ×")]))
+    }
+    buttons
+}
+
+/// Short lowercase column label for `metric` (`"lines"` or `"code"`).
+pub fn line_label(metric: Metric) -> str {
+    if metric == .Lines { "lines" } else { "code" }
+}
+
+priv fn sortable(key: Sort, title: str, active: Sort, class_name: str) -> Node {
+    let selected = active == key
+    let th_attrs: Vec<Attr> = [attr("scope", "col"), attr("class", class_name)]
+    if selected {
+        th_attrs.push(attr("aria-sort", "descending"))
+    }
+    let btn_attrs: Vec<Attr> = [attr("data-sort", key.as_str())]
+    if selected {
+        btn_attrs.push(attr("class", "sorted"))
+    }
+    let btn_children: Vec<Child> = []
+    if key == .Stars {
+        btn_children.push(el(star_icon()))
+    }
+    btn_children.push(txt(title))
+    h("th", move th_attrs, [el(h("button", move btn_attrs, move btn_children))])
+}
+
+/// Renders the repository table `<tr>` header row.
+pub fn headers(metric: Metric, sort: Sort) -> Node {
+    let updated = sort == .Updated
+    h("tr", [], [
+        el(h("th", [attr("scope", "col"), attr("class", "repo")], [txt("repository")])),
+        el(h("th", [attr("scope", "col"), attr("class", "files")], [txt("files")])),
+        el(sortable(.Stars, "stars", sort, "stars")),
+        el(sortable(if updated { .Updated } else { .Newest }, if updated { "updated" } else { "created" }, sort, "date")),
+        el(sortable(.Lines, line_label(metric), sort, "lines")),
+    ])
+}
+
+/// Renders one repository table `<tr>` row.
+pub fn row(r: Row, d: Data, metric: Metric, sort: Sort) -> Node {
+    let date_iso = if sort == .Updated { r.pushed_at.clone() } else { r.created_at.clone() }
+    let d_yr = if d.date.len() >= 4 { d.date[0..4].clone() } else { "" }
+    let r_yr = if date_iso.len() >= 4 { date_iso[0..4].clone() } else { "" }
+    let day_str = fmt_day(date_iso)
+    let short_date = if d_yr == r_yr {
+        day_str
+    } else {
+        let sp = day_str.find(" ") ?? day_str.len()
+        "${day_str[0..sp]} $r_yr"
+    }
+    let slash = r.name.find("/") ?? r.name.len()
+    let owner = r.name[0..slash].clone()
+    let repo_name = if slash < r.name.len() { r.name[(slash + 1)..r.name.len()].clone() } else { "" }
+
+    let link_attrs: Vec<Attr> = [attr("href", repo_url(r.name, r.commit))]
+    push_external(mut link_attrs)
+    link_attrs.push(attr("title", r.name))
+
+    let repo_cell: Vec<Child> = [
+        el(h("a", move link_attrs, [
+            el(h("span", [attr("class", "name")], [
+                el(h("span", [attr("class", "owner")], [txt("$owner/")])),
+                txt(repo_name),
+            ])),
+            el(arrow_icon()),
+        ])),
+    ]
+    if !r.note.is_empty() {
+        repo_cell.push(el(h("span", [attr("class", "note"), attr("title", r.note)], [txt(r.note)])))
+    }
+    if !r.description.is_empty() {
+        repo_cell.push(el(h("span", [attr("class", "description"), attr("dir", "auto"), attr("title", r.description)], [txt(r.description)])))
+    }
+
+    let val = r.metric(metric)
+    h("tr", [], [
+        el(h("td", [attr("class", "repo")], move repo_cell)),
+        el(h("td", [attr("class", "files")], [txt(fmt_u64(r.files))])),
+        el(h("td", [attr("class", "stars")], [txt(fmt_u64(r.stars))])),
+        el(h("td", [attr("class", "date"), attr("title", date_iso)], [txt(short_date)])),
+        el(h("td", [attr("class", "lines")], [
+            txt(fmt_u64(val)),
+            el(bar(val, d.max.metric(metric), r.group != .Community)),
+        ])),
+    ])
+}
+
+/// Formats the `#count` label (`"924 repos"` when unfiltered, `"12 of 924"` when filtered).
+pub fn count_label(n: u64, total: u64) -> str {
+    if n == total { quantity(n, "repo") } else { "${fmt_u64(n)} of ${fmt_u64(total)}" }
+}
+
+/// Renders the `#pagination` footer controls.
+pub fn pagination(shown: u64, n: u64) -> Vec<Node> {
+    if n == 0 {
+        return [
+            h("p", [], [txt("no matching repositories.")]),
+            h("button", [attr("id", "reset")], [txt("clear filters")]),
+        ]
+    }
+    let out: Vec<Node> = [
+        h("span", [], [txt("showing ${fmt_u64(shown)} of ${fmt_u64(n)}")]),
+    ]
+    if shown < n {
+        let label = if n - shown > PAGE_SIZE { "show $PAGE_SIZE more" } else { "show all ${fmt_u64(n)}" }
+        out.push(h("button", [attr("id", "more")], [txt(label)]))
+    }
+    out
+}
+
+/// Renders the `#repositories` directory section, prefixing data links with `base`.
+pub fn repos_section(d: Data, base: str) -> Node {
+    let idxs = select_indices(d.repos.view_of(), Filters {}, .Lines)
+    let shown = std.num.min(idxs.len(), INITIAL_LIMIT)
+    let body_rows: Vec<Child> = Vec.with_capacity(shown)
+    for i in 0..shown {
+        body_rows.push(el(row(d.repos[idxs[i]], d, .Lines, .Lines)))
+    }
+    let page_nodes = pagination(shown, d.repos.len())
+    let page_children: Vec<Child> = Vec.with_capacity(page_nodes.len())
+    for n in move page_nodes {
+        page_children.push(el(move n))
+    }
+    let s_opts = sort_options()
+    let opt_children: Vec<Child> = Vec.with_capacity(s_opts.len())
+    for opt in s_opts {
+        opt_children.push(el(h("option", [attr("value", opt.0)], [txt(ascii_lower(opt.1))])))
+    }
+    let g_opts = group_options()
+    let csv = "$base/data/repos.csv"
+    let json = "$base/data/latest.json"
+
+    h("section", [
+        attr("class", "bs-band"),
+        attr("id", "repositories"),
+        attr("aria-labelledby", "directory"),
+        attr("tabindex", "-1"),
+    ], [
+        el(h("div", [attr("class", "bs-rail")], [
+            el(h("h2", [attr("id", "directory")], [txt("Repositories")])),
+            el(h("p", [], [
+                el(h("span", [attr("id", "count"), attr("aria-live", "polite")], [txt(quantity(d.repos.len(), "repo"))])),
+                txt(". each link opens the commit counted. totals here include files shared across repos."),
+            ])),
+            el(h("div", [attr("class", "links")], [
+                el(h("a", [attr("href", csv)], [txt("repos.csv")])),
+                el(h("a", [attr("href", json)], [txt("latest.json")])),
+            ])),
+        ])),
+        el(h("div", [attr("class", "bs-body")], [
+            el(h("div", [attr("class", "find")], [
+                el(h("svg", [
+                    attr("width", "16"),
+                    attr("height", "16"),
+                    attr("viewBox", "0 0 16 16"),
+                    attr("fill", "none"),
+                    attr("stroke", "currentColor"),
+                    attr("stroke-width", "1.5"),
+                    attr("aria-hidden", "true"),
+                ], [
+                    el(h("circle", [attr("cx", "6.5"), attr("cy", "6.5"), attr("r", "4.75")], [])),
+                    el(h("path", [attr("d", "M10 10l4 4")], [])),
+                ])),
+                el(h("input", [
+                    attr("type", "search"),
+                    attr("id", "query"),
+                    attr("autocomplete", "off"),
+                    attr("spellcheck", "false"),
+                    attr("placeholder", "search repos or descriptions"),
+                    attr("aria-label", "Search repos or descriptions"),
+                    attr("aria-keyshortcuts", "/"),
+                ], [])),
+                el(h("kbd", [], [txt("/")])),
+            ])),
+            el(h("div", [attr("class", "toolbar")], [
+                el(choices("group", "Repository owner", "all", g_opts.view_of(), "results")),
+                el(h("button", [
+                    attr("id", "blood"),
+                    attr("aria-pressed", "false"),
+                    attr("title", "At least half Blood by estimated source bytes"),
+                ], [txt("mostly Blood")])),
+                el(h("label", [attr("class", "sort")], [
+                    txt("sort"),
+                    el(h("select", [attr("id", "sort"), attr("aria-label", "Sort repositories")], move opt_children)),
+                ])),
+            ])),
+            el(h("div", [attr("id", "results"), attr("role", "tabpanel"), attr("aria-labelledby", "group-all")], [
+                el(h("div", [attr("id", "extra")], [])),
+                el(h("table", [attr("aria-label", "Repositories before deduplication")], [
+                    el(h("thead", [], [el(headers(.Lines, .Lines))])),
+                    el(h("tbody", [], move body_rows)),
+                ])),
+                el(h("div", [attr("id", "pagination")], move page_children)),
+                el(h("noscript", [], [
+                    el(h("p", [], [
+                        txt("all repositories: "),
+                        el(h("a", [attr("href", csv)], [txt("CSV")])),
+                        txt(" or "),
+                        el(h("a", [attr("href", json)], [txt("JSON")])),
+                        txt("."),
+                    ])),
+                ])),
+            ])),
+        ])),
+    ])
+}

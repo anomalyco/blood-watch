@@ -1,0 +1,1147 @@
+namespace cli
+
+/// Maximum uncompressed size allowed when reading gzip-compressed cache files (256 MiB).
+priv const MAX_GZIP_OUT: u64 = 256 * 1024 * 1024
+
+/// Nanoseconds per second.
+priv const SEC_NS: u64 = 1_000_000_000
+
+/// Maximum OIDs passed per `git fetch` invocation (keeps argv well under OS `ARG_MAX`).
+priv const GIT_FETCH_BATCH: u64 = 500
+
+/// Number of `gh api` tree requests dispatched per `run_capture_batch` progress window.
+priv const TREE_WINDOW: u64 = 100
+
+/// `jq` filter used with `gh api repos/{repo}/git/trees/{oid}?recursive=1`.
+priv const TREE_JQ: str = "{truncated: .truncated, src: [.tree[] | select(.type==\"blob\" and .mode!=\"120000\" and (.path|endswith(\".blood\"))) | [.path, (.size // 0), .sha]]}"
+
+priv fn log_msg(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[collect] $msg")
+}
+
+priv fn io_fail(action: str, e: std.sys.IoError) -> CollectError {
+    .Fail { msg: "$action (${e.path}): ${e.kind.message()}" }
+}
+
+priv fn exit_code(ex: std.sys.Exit) -> i64 {
+    match ex {
+        .Code { code } => code.to_i64()
+        .Signal { number } => -(number.to_i64())
+        .Unknown => -1
+    }
+}
+
+priv fn now_epoch_secs() -> i64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    std.i64.div_floor(ts.ns, 1_000_000_000)
+}
+
+priv fn sleep_secs(secs: u64) needs { std.sys.Clock } {
+    let ns = (secs * SEC_NS).to_i64()
+    std.sys.Clock.sleep(std.time.Duration { ns })
+}
+
+priv fn atomic_write(path: str, data: [u8]) needs { std.sys.Fs } fails { CollectError } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            e => fail io_fail("mkdir", e)
+        }
+    }
+    std.sys.Fs.write_atomic(path, data) catch {
+        e => fail io_fail("write", e)
+    }
+}
+
+priv fn save_text_atomic(path: str, text: str) needs { std.sys.Fs } fails { CollectError } {
+    let buf = std.bytes.Bytes.with_capacity(text.len() + 1)
+    buf.push_str(text)
+    buf.push_byte('\n')
+    atomic_write(path, buf.view_of())?
+}
+
+/// Reads and decompresses a gzip file if it exists, returning `.None` when absent.
+pub fn read_gzip_if_exists(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { CollectError } {
+    let exists = std.sys.Fs.exists(path) catch { e => fail io_fail("stat", e) }
+    if !exists {
+        return .None
+    }
+    let raw = std.sys.Fs.read(path) catch { e => fail io_fail("read", e) }
+    let dec = std.compress.gzip.decompress(raw, MAX_GZIP_OUT) catch {
+        e => fail .Fail { msg: "gzip decompress failed ($path): ${std.text.show(e)}" }
+    }
+    .Some(dec)
+}
+
+/// Compresses `raw` at gzip level 4 and writes it atomically to `path`.
+pub fn write_gzip_atomic(path: str, raw: [u8]) needs { std.sys.Fs } fails { CollectError } {
+    let gz = std.compress.gzip.compress_level(raw, 4)
+    atomic_write(path, gz)?
+}
+
+priv fn load_known_repos(path: str) -> Set<str> needs { std.sys.Fs } fails { CollectError } {
+    let exists = std.sys.Fs.exists(path) catch { e => fail io_fail("stat", e) }
+    if !exists {
+        return Set.new()
+    }
+    let raw = std.sys.Fs.read(path) catch { e => fail io_fail("read", e) }
+    let names = decode_known_repos_json(raw) catch {
+        e => fail .Fail { msg: "invalid JSON in $path: ${e.format()}" }
+    }
+    let out: Set<str> = Set.new()
+    for n in names {
+        let _ = out.insert(n.clone())
+    }
+    out
+}
+
+priv fn load_trees_cache(path: str) -> Map<str, TreeEntry> needs { std.sys.Fs } fails { CollectError } {
+    let .Some(raw) = read_gzip_if_exists(path)? else { return Map.new() }
+    decode_trees_json(raw) catch {
+        e => fail .Fail { msg: "invalid JSON in $path: ${e.format()}" }
+    }
+}
+
+priv fn load_blobs_cache(path: str) -> Map<str, Option<BlobEntry>> needs { std.sys.Fs } fails { CollectError } {
+    let .Some(raw) = read_gzip_if_exists(path)? else { return Map.new() }
+    decode_blobs_json(raw) catch {
+        e => fail .Fail { msg: "invalid JSON in $path: ${e.format()}" }
+    }
+}
+
+priv fn run_gh(args: [str], timeout_secs: u64) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("gh")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, timeout_secs * SEC_NS)
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn gh_api_with_headers(args: [str], timeout_secs: u64) -> (i64, HttpResponse) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("gh")
+    std.sys.arg(mut cmd, "api")
+    std.sys.arg(mut cmd, "-i")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, timeout_secs * SEC_NS)
+    let out = std.sys.Process.run_status(cmd)?
+    (exit_code(out.status), parse_http_response(out.stdout))
+}
+
+priv fn wait_for_rate(headers: Map<str, str>, bucket: str, min_left: i64) needs { std.sys.Clock, std.sys.Stdio } {
+    let .Some(rem_s) = headers.lookup("x-ratelimit-remaining") else { return }
+    let .Some(reset_s) = headers.lookup("x-ratelimit-reset") else { return }
+    let rem = std.num.parse_i64(rem_s) catch {
+        std.Malformed { .. } => return
+        std.Overflow { .. } => return
+    }
+    let reset = std.num.parse_i64(reset_s) catch {
+        std.Malformed { .. } => return
+        std.Overflow { .. } => return
+    }
+    if rem <= min_left {
+        let delay = rate_limit_delay_secs(reset, now_epoch_secs())
+        log_msg("rate limit ($bucket): waiting ${delay}s")
+        sleep_secs(delay)
+    }
+}
+
+priv fn rate_limit_delay_secs(reset: i64, now_s: i64) -> u64 {
+    if reset < now_s {
+        return 1
+    }
+    let diff: u64 = if now_s >= 0 || reset <= 0 {
+        (reset - now_s).to_u64()
+    } else {
+        let neg = std.i64.unsigned_abs(now_s)
+        let pos = reset.to_u64()
+        if pos >= 68 || neg >= 68 {
+            return 70
+        }
+        pos + neg
+    }
+    if diff >= 68 { 70 } else { diff + 2 }
+}
+
+priv fn retry_after_delay_secs(rv: u64) -> u64 {
+    if rv >= 68 { 70 } else { rv + 2 }
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn search_paginated(
+    endpoint: str,
+    query: str,
+    max_pages: u64,
+    bucket: str,
+    is_code: bool,
+) -> (Set<str>, u64, bool) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let found: Set<str> = Set.new()
+    let total: u64 = 0
+    let incomplete = false
+    for page in 1..=max_pages {
+        let ok = false
+        let resp = HttpResponse { headers: Map.new(), body: "" }
+        for attempt in 0..3u64 {
+            let args: Vec<str> = [
+                "-X", "GET", endpoint.clone(),
+                "-f", "q=$query",
+                "-F", "per_page=100",
+                "-F", "page=$page",
+            ]
+            let res = try gh_api_with_headers(args.view_of(), 45)
+            let .Ok(pair) = res else {
+                log_msg("search failed ($endpoint p$page '$query'): process error")
+                return (found, total, true)
+            }
+            let rc = pair.0
+            resp = pair.1
+            if rc == 0 {
+                ok = true
+                break
+            }
+            let rem_zero = (resp.headers.lookup("x-ratelimit-remaining") ?? "") == "0"
+            let low_body = core.ascii_lower(resp.body)
+            if rem_zero || low_body.contains("rate limit") || low_body.contains("secondary") {
+                let retry = resp.headers.lookup("retry-after") ?? ""
+                if is_all_digits(retry) {
+                    let rv = std.num.parse_u64(retry) ?? 15
+                    sleep_secs(retry_after_delay_secs(rv))
+                } else {
+                    wait_for_rate(resp.headers, bucket, 999)
+                    if !resp.headers.contains("x-ratelimit-reset") {
+                        sleep_secs(15 * (attempt + 1))
+                    }
+                }
+                continue
+            }
+            let snippet = truncate_chars(resp.body, 160)
+            log_msg("search failed ($endpoint p$page '$query'): $snippet")
+            return (found, total, true)
+        }
+        if !ok {
+            log_msg("search exhausted retries ($endpoint p$page '$query')")
+            return (found, total, true)
+        }
+        let parsed = parse_search_page(resp.body, is_code) catch {
+            std.json.Bad { .. } => return (found, total, true)
+        }
+        total = parsed.total_count
+        if parsed.incomplete {
+            incomplete = true
+        }
+        for r in parsed.repos {
+            let _ = found.insert(r.clone())
+        }
+        wait_for_rate(resp.headers, bucket, 1)
+        let cap_total: u64 = if total < 1000 { total } else { 1000 }
+        if parsed.item_count == 0 || (!is_code && parsed.item_count < 100) || page * 100 >= cap_total {
+            break
+        }
+    }
+    (found, total, incomplete)
+}
+
+priv fn discover_repos(
+    known: Set<str>,
+    skip_discovery: bool,
+    max_code_pages: Option<u64>,
+) -> (Vec<str>, u64) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let candidates: Set<str> = Set.new()
+    for r in known.items_view() {
+        let _ = candidates.insert(r.clone())
+    }
+    let _ = candidates.insert(CORE_REPO.clone())
+    if skip_discovery {
+        let out: Vec<str> = []
+        for r in candidates.items_view() {
+            out.push(r.clone())
+        }
+        return (out, 0)
+    }
+    let before: Set<str> = Set.new()
+    for r in candidates.items_view() {
+        let _ = before.insert(core.ascii_lower(r))
+    }
+    for sq in repo_queries() {
+        let res = search_paginated("search/repositories", sq.q, sq.max_pages, "search", false)
+        for h in res.0.items_view() {
+            let _ = candidates.insert(h.clone())
+        }
+        log_msg("repo search '${sq.q}': total=${res.1}, unique=${res.0.len()}")
+    }
+    for sq in code_queries() {
+        let pages = match max_code_pages {
+            .Some(cap) => if cap > 0 && cap < sq.max_pages { cap } else { sq.max_pages }
+            .None => sq.max_pages
+        }
+        let res = search_paginated("search/code", sq.q, pages, "code_search", true)
+        for h in res.0.items_view() {
+            let _ = candidates.insert(h.clone())
+        }
+        log_msg("code search '${sq.q}': total=${res.1}, unique=${res.0.len()}")
+    }
+    // Deduplicate case-insensitively while preserving the first sorted canonical spelling.
+    let sorted: Vec<str> = []
+    for r in candidates.items_view() {
+        sorted.push(r.clone())
+    }
+    sorted.sort_by { a, b => std.text.cmp(a, b) }
+    let dedup: Map<str, str> = Map.with_capacity(sorted.len())
+    let added: u64 = 0
+    for r in sorted {
+        let low = core.ascii_lower(r)
+        if !dedup.contains(low) {
+            if !before.contains(low) {
+                added += 1
+            }
+            dedup.insert(low, r.clone())
+        }
+    }
+    (dedup.values(), added)
+}
+
+priv fn fetch_repo_metadata(names: [str]) -> (Map<str, RepoMeta>, Vec<str>) needs { std.sys.Process, std.sys.Stdio } {
+    let out: Map<str, RepoMeta> = Map.with_capacity(names.len())
+    let unavailable: Vec<str> = []
+    let ordered: Vec<str> = Vec.with_capacity(names.len())
+    for n in names {
+        ordered.push(n.clone())
+    }
+    ordered.sort_by { a, b => std.text.cmp(core.ascii_lower(a), core.ascii_lower(b)) }
+
+    let i: u64 = 0
+    while i < ordered.len() {
+        let end = if i + 35 < ordered.len() { i + 35 } else { ordered.len() }
+        let chunk = ordered.slice(i, end)
+        let q = build_graphql_query(chunk.view_of())
+        let args: Vec<str> = ["api", "graphql", "-f", "query=$q"]
+        let res = try run_gh(args.view_of(), 60)
+        match res {
+            .Err(e) => {
+                log_msg("graphql batch $i failed: ${e.kind.message()}")
+                for full in chunk {
+                    unavailable.push(full.clone())
+                }
+            }
+            .Ok(p) => {
+                if p.stdout.trim().is_empty() {
+                    let snippet = truncate_chars(p.stderr, 200)
+                    log_msg("graphql batch $i failed: $snippet")
+                    for full in chunk {
+                        unavailable.push(full.clone())
+                    }
+                } else {
+                    let parsed = try parse_graphql_batch(p.stdout, chunk.view_of())
+                    match parsed {
+                        .Err(e) => {
+                            log_msg("graphql batch $i invalid JSON: ${e.format()}")
+                            for full in chunk {
+                                unavailable.push(full.clone())
+                            }
+                        }
+                        .Ok(pair) => {
+                            for m in pair.0 {
+                                out.insert(m.name.clone(), m.clone())
+                            }
+                            for u in pair.1 {
+                                unavailable.push(u.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = end
+    }
+    (out, unavailable)
+}
+
+priv struct TreeJob {
+    pub name: str
+    pub oid: str
+    pub key: str
+}
+
+priv fn fetch_trees_parallel(
+    jobs: [TreeJob],
+    workers: u64,
+    mut trees: Map<str, TreeEntry>,
+) needs { std.sys.Process, std.sys.Stdio } {
+    let total = jobs.len()
+    let start: u64 = 0
+    let done: u64 = 0
+    while start < total {
+        let end = if start + TREE_WINDOW < total { start + TREE_WINDOW } else { total }
+        let cmds: Vec<std.sys.Command> = Vec.with_capacity(end - start)
+        for i in start..end {
+            let job = jobs[i]
+            let cmd = std.sys.command("gh")
+            std.sys.arg(mut cmd, "api")
+            std.sys.arg(mut cmd, "repos/${job.name}/git/trees/${job.oid}?recursive=1")
+            std.sys.arg(mut cmd, "--jq")
+            std.sys.arg(mut cmd, TREE_JQ)
+            std.sys.timeout(mut cmd, 45 * SEC_NS)
+            cmds.push(cmd)
+        }
+        let batch_res = try std.sys.run_capture_batch(cmds, workers)
+        match batch_res {
+            .Err(e) => {
+                for i in start..end {
+                    trees.insert(jobs[i].key.clone(), TreeEntry {
+                        status: "error",
+                        files: [],
+                        ignored: 0,
+                        oversized: .None,
+                        error: .Some(e.kind.message()),
+                    })
+                }
+            }
+            .Ok(outputs) => {
+                for j in 0..outputs.len() {
+                    let key = jobs[start + j].key.clone()
+                    let bo = outputs[j]
+                    if bo.spawn is .Some(se) {
+                        trees.insert(key, TreeEntry {
+                            status: "error",
+                            files: [],
+                            ignored: 0,
+                            oversized: .None,
+                            error: .Some(se.kind.message()),
+                        })
+                    } else if bo.timed_out {
+                        trees.insert(key, TreeEntry {
+                            status: "error",
+                            files: [],
+                            ignored: 0,
+                            oversized: .None,
+                            error: .Some("timeout"),
+                        })
+                    } else if exit_code(bo.status) != 0 {
+                        let err_s = truncate_chars(std.text.from_utf8_lossy(bo.stderr).trim(), 120)
+                        trees.insert(key, TreeEntry {
+                            status: "error",
+                            files: [],
+                            ignored: 0,
+                            oversized: .None,
+                            error: .Some(err_s),
+                        })
+                    } else {
+                        trees.insert(key, parse_tree_response(bo.stdout))
+                    }
+                }
+            }
+        }
+        done += end - start
+        log_msg("  trees $done/$total")
+        start = end
+    }
+}
+
+/// Filters an environment for anonymous third-party `git` calls, stripping every
+/// inherited `GIT_*` variable (repo-location, config, askpass, hooks) and `SSH_ASKPASS*`.
+priv fn filter_anon_git_env(vars: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(vars.len() + 3)
+    for kv in vars {
+        let k = kv.0
+        if k.is_empty() ||
+            k.starts_with("GIT_") ||
+            k == "SSH_ASKPASS" ||
+            k == "SSH_ASKPASS_REQUIRE"
+        {
+            continue
+        }
+        out.push("$k=${kv.1}")
+    }
+    out.push("GIT_TERMINAL_PROMPT=0")
+    out.push("GIT_CONFIG_NOSYSTEM=1")
+    out.push("GIT_CONFIG_GLOBAL=/dev/null")
+    out
+}
+
+/// Builds an environment for anonymous third-party `git` calls from the current process env.
+priv fn build_anon_git_env() -> Vec<str> needs { std.sys.Env } {
+    filter_anon_git_env(std.sys.Env.vars())
+}
+
+priv fn make_temp_git_dir(seq: u64) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let base = std.sys.temp_dir()
+    for attempt in 0..32u64 {
+        let seed = std.sys.Fs.temp_seed("bw-git")
+        let dir = std.path.join(base, "bw-git-${seed.0}-${seed.1}-$seq-$attempt")
+        let res = try std.sys.Fs.create_dir_mode(dir, 448)
+        match res {
+            .Ok(_) => return dir
+            .Err(e) => {
+                if e.kind == .Exists {
+                    continue
+                }
+                fail e
+            }
+        }
+    }
+    fail std.sys.io(.Exists, base)
+}
+
+priv struct BlobJob {
+    pub repo: str
+    pub oids: Vec<str>
+    pub sizes: Vec<u64>
+    pub is_sha256: bool
+}
+
+priv fn make_blob_job(repo: str, wanted: [(str, u64)]) -> Option<BlobJob> {
+    if !is_valid_repo(repo) || wanted.is_empty() {
+        return .None
+    }
+    let seen: Map<str, u64> = Map.with_capacity(wanted.len())
+    let oids: Vec<str> = []
+    let sizes: Vec<u64> = []
+    for item in wanted {
+        if !is_valid_oid(item.0) {
+            return .None
+        }
+        if seen.lookup(item.0) is .Some(idx) {
+            sizes[idx] = item.1
+        } else {
+            seen.insert(item.0.clone(), oids.len())
+            oids.push(item.0.clone())
+            sizes.push(item.1)
+        }
+    }
+    if oids.is_empty() {
+        return .None
+    }
+    let is_sha256 = oids[0].len() == 64
+    .Some(BlobJob { repo: repo.clone(), oids, sizes, is_sha256 })
+}
+
+priv fn read_cat_file_blobs(
+    tmp_dir: str,
+    git_env: Vec<str>,
+    job: BlobJob,
+) -> Vec<(str, Option<BlobEntry>)> needs { std.sys.Process } fails { CollectError } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "cat-file")
+    std.sys.arg(mut cmd, "--batch")
+    std.sys.in_dir(mut cmd, tmp_dir)
+    cmd.env = .Some(git_env.clone())
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        e => fail io_fail("git cat-file spawn", e)
+    }
+    let res = try read_cat_file_loop(mut child, job)
+    match res {
+        .Err(e) => {
+            child.abort()
+            fail e
+        }
+        .Ok(entries) => {
+            child.close_stdin()
+            let ex = child.close_exit() catch {
+                e => fail io_fail("git cat-file wait", e)
+            }
+            if exit_code(ex) != 0 {
+                fail .Fail { msg: "git cat-file exited non-zero" }
+            }
+            entries
+        }
+    }
+}
+
+priv fn read_cat_file_loop(
+    mut child: std.sys.IoChild,
+    job: BlobJob,
+) -> Vec<(str, Option<BlobEntry>)> fails { CollectError } {
+    let results: Vec<(str, Option<BlobEntry>)> = Vec.with_capacity(job.oids.len())
+    let buf = std.bytes.Bytes.with_capacity(65_536)
+    let req = std.bytes.Bytes.with_capacity(80)
+    for i in 0..job.oids.len() {
+        let oid = job.oids[i]
+        let expect = job.sizes[i]
+        req.clear()
+        req.push_str(oid)
+        req.push_byte('\n')
+        child.write_all(req.view_of()) catch {
+            e => fail io_fail("git cat-file write", e)
+        }
+        loop {
+            match parse_cat_file_frame(buf.view_of(), oid, expect) {
+                .Err { msg } => fail .Fail { msg }
+                .Ok { data_start, data_end, consumed } => {
+                    let counted = count_blob(buf.view_of()[data_start..data_end])
+                    if counted is .Some(entry) {
+                        if !job.is_sha256 && entry.canon != oid {
+                            fail .Fail { msg: "sha1 mismatch for $oid" }
+                        }
+                        results.push((oid.clone(), .Some(entry)))
+                    } else {
+                        results.push((oid.clone(), .None))
+                    }
+                    buf.consume(consumed)
+                    break
+                }
+                .NeedMore => {
+                    let n = child.read_stdout_within(mut buf, 30 * SEC_NS) catch {
+                        e => fail io_fail("git cat-file read", e)
+                    }
+                    if n == 0 {
+                        fail .Fail { msg: "short blob read for $oid" }
+                    }
+                }
+            }
+        }
+    }
+    results
+}
+
+priv fn make_git_fetch_cmd(tmp_dir: str, git_env: Vec<str>, repo: str, oids: [str], from: u64, to: u64) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.version=2")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "credential.helper=")
+    std.sys.arg(mut cmd, "fetch")
+    std.sys.arg(mut cmd, "-q")
+    std.sys.arg(mut cmd, "--no-write-fetch-head")
+    std.sys.arg(mut cmd, "--no-tags")
+    std.sys.arg(mut cmd, "--no-recurse-submodules")
+    std.sys.arg(mut cmd, "--no-auto-maintenance")
+    std.sys.arg(mut cmd, "https://github.com/$repo.git")
+    for i in from..to {
+        std.sys.arg(mut cmd, oids[i])
+    }
+    std.sys.in_dir(mut cmd, tmp_dir)
+    cmd.env = .Some(git_env.clone())
+    std.sys.timeout(mut cmd, 120 * SEC_NS)
+    cmd
+}
+
+/// Fetches missing blobs across repos in bounded parallel waves using anonymous
+/// bare `git` repositories (no checkout, no hooks, no credentials).
+priv fn fetch_blobs_parallel(
+    need_blobs: [(str, Vec<(str, u64)>)],
+    workers: u64,
+    mut blobs: Map<str, Option<BlobEntry>>,
+) -> Set<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let failed: Set<str> = Set.new()
+    let total = need_blobs.len()
+    if total == 0 {
+        return failed
+    }
+    let git_env = build_anon_git_env()
+    let wave_size: u64 = if workers > 50 { workers } else { 50 }
+    let start: u64 = 0
+    let done: u64 = 0
+    while start < total {
+        let end = if start + wave_size < total { start + wave_size } else { total }
+        let jobs: Vec<BlobJob> = []
+        let dirs: Vec<str> = []
+        for i in start..end {
+            let repo = need_blobs[i].0
+            let .Some(job) = make_blob_job(repo, need_blobs[i].1.view_of()) else {
+                log_msg("  blob fetch failed for $repo: invalid repo or oid")
+                let _ = failed.insert(repo.clone())
+                continue
+            }
+            let dir_res = try make_temp_git_dir(i)
+            match dir_res {
+                .Err(e) => {
+                    log_msg("  blob fetch failed for $repo: tempdir ${e.kind.message()}")
+                    let _ = failed.insert(repo.clone())
+                }
+                .Ok(d) => {
+                    jobs.push(job)
+                    dirs.push(d)
+                }
+            }
+        }
+
+        // 1. Initialize temporary bare repositories in parallel.
+        let ok_flags: Vec<bool> = Vec.with_capacity(jobs.len())
+        let init_cmds: Vec<std.sys.Command> = Vec.with_capacity(jobs.len())
+        for j in 0..jobs.len() {
+            ok_flags.push(true)
+            let cmd = std.sys.command("git")
+            std.sys.arg(mut cmd, "init")
+            std.sys.arg(mut cmd, "-q")
+            std.sys.arg(mut cmd, "--bare")
+            if jobs[j].is_sha256 {
+                std.sys.arg(mut cmd, "--object-format=sha256")
+            }
+            std.sys.arg(mut cmd, dirs[j])
+            cmd.env = .Some(git_env.clone())
+            std.sys.timeout(mut cmd, 20 * SEC_NS)
+            init_cmds.push(cmd)
+        }
+        if !init_cmds.is_empty() {
+            match try std.sys.run_capture_batch(init_cmds, workers) {
+                .Err(e) => {
+                    for j in 0..jobs.len() {
+                        ok_flags[j] = false
+                        log_msg("  blob fetch failed for ${jobs[j].repo}: git init ${e.kind.message()}")
+                        let _ = failed.insert(jobs[j].repo.clone())
+                    }
+                }
+                .Ok(outs) => {
+                    for j in 0..outs.len() {
+                        let bo = outs[j]
+                        if bo.spawn is .Some(_) || bo.timed_out || exit_code(bo.status) != 0 {
+                            ok_flags[j] = false
+                            let msg = truncate_chars(std.text.from_utf8_lossy(bo.stderr).trim(), 140)
+                            log_msg("  blob fetch failed for ${jobs[j].repo}: git init failed: $msg")
+                            let _ = failed.insert(jobs[j].repo.clone())
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Fetch exact blob OIDs in rounds of GIT_FETCH_BATCH, up to `workers` repos at once.
+        let round: u64 = 0
+        loop {
+            let offset = round * GIT_FETCH_BATCH
+            let fetch_cmds: Vec<std.sys.Command> = []
+            let fetch_map: Vec<u64> = []
+            for j in 0..jobs.len() {
+                if !ok_flags[j] || offset >= jobs[j].oids.len() {
+                    continue
+                }
+                let to = if offset + GIT_FETCH_BATCH < jobs[j].oids.len() {
+                    offset + GIT_FETCH_BATCH
+                } else {
+                    jobs[j].oids.len()
+                }
+                fetch_cmds.push(make_git_fetch_cmd(dirs[j], git_env, jobs[j].repo, jobs[j].oids.view_of(), offset, to))
+                fetch_map.push(j)
+            }
+            if fetch_cmds.is_empty() {
+                break
+            }
+            match try std.sys.run_capture_batch(fetch_cmds, workers) {
+                .Err(e) => {
+                    for j in fetch_map {
+                        ok_flags[j] = false
+                        log_msg("  blob fetch failed for ${jobs[j].repo}: git fetch ${e.kind.message()}")
+                        let _ = failed.insert(jobs[j].repo.clone())
+                    }
+                }
+                .Ok(outs) => {
+                    for k in 0..outs.len() {
+                        let j = fetch_map[k]
+                        let bo = outs[k]
+                        let rc = exit_code(bo.status)
+                        if bo.spawn is .Some(_) || bo.timed_out || rc != 0 {
+                            ok_flags[j] = false
+                            let msg = if bo.timed_out {
+                                "timeout"
+                            } else {
+                                truncate_chars(std.text.from_utf8_lossy(bo.stderr).trim(), 140)
+                            }
+                            log_msg("  blob fetch failed for ${jobs[j].repo}: git fetch failed ($rc): $msg")
+                            let _ = failed.insert(jobs[j].repo.clone())
+                        }
+                    }
+                }
+            }
+            round += 1
+        }
+
+        // 3. Stream blobs out via `git cat-file --batch`, count/verify, and remove temp dirs.
+        for j in 0..jobs.len() {
+            if ok_flags[j] {
+                match try read_cat_file_blobs(dirs[j], git_env, jobs[j]) {
+                    .Err(e) => {
+                        log_msg("  blob fetch failed for ${jobs[j].repo}: ${e.message()}")
+                        let _ = failed.insert(jobs[j].repo.clone())
+                    }
+                    .Ok(got) => {
+                        for pair in got {
+                            blobs.insert(pair.0.clone(), pair.1.clone())
+                        }
+                    }
+                }
+            }
+            std.sys.Fs.remove_tree(dirs[j]) catch {
+                e => log_msg("  warn: failed to remove temp dir ${dirs[j]}: ${e.kind.message()}")
+            }
+        }
+
+        done += end - start
+        log_msg("  blobs $done/$total repos")
+        start = end
+    }
+    failed
+}
+
+priv fn fetch_star_curve(total_stars: u64) -> Vec<core.StarPoint> needs { std.sys.Process } {
+    let pages = sample_star_pages(total_stars)
+    if pages.is_empty() {
+        return []
+    }
+    let points: Vec<core.StarPoint> = []
+    for pg in pages {
+        let args: Vec<str> = [
+            "api",
+            "-H", "Accept: application/vnd.github.star+json",
+            "repos/$CORE_REPO/stargazers?per_page=100&page=$pg",
+            "--jq", "[.[0].starred_at, .[-1].starred_at, length]",
+        ]
+        let .Ok(p) = (try run_gh(args.view_of(), 30)) else { continue }
+        if exit_code(p.status) != 0 {
+            continue
+        }
+        let .Some(sp) = parse_star_page(p.stdout) else { continue }
+        let base = (pg - 1) * 100
+        points.push(core.StarPoint { at: sp.first, stars: base + 1 })
+        if sp.count > 1 {
+            if sp.last is .Some(last_at) {
+                points.push(core.StarPoint { at: last_at, stars: base + sp.count })
+            }
+        }
+    }
+    clean_star_points(mut points)
+}
+
+priv fn fetch_releases() -> Vec<core.ReleaseEntry> needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "api",
+        "repos/$CORE_REPO/releases?per_page=20",
+        "--jq", "[.[] | select(.draft==false) | {tag:.tag_name, at:.published_at}]",
+    ]
+    let .Ok(p) = (try run_gh(args.view_of(), 30)) else { return [] }
+    if exit_code(p.status) != 0 {
+        return []
+    }
+    parse_releases_response(p.stdout)
+}
+
+priv fn write_snapshot_outputs(
+    data_dir: str,
+    snap: core.Snapshot,
+    check_drop_guard: bool,
+) needs { std.sys.Fs, std.sys.Stdio } fails { CollectError } {
+    let latest_path = std.path.join(data_dir, "latest.json")
+    if check_drop_guard {
+        let has_prev = std.sys.Fs.exists(latest_path) catch { e => fail io_fail("stat", e) }
+        if has_prev {
+            let prev_raw = std.sys.Fs.read(latest_path) catch { e => fail io_fail("read", e) }
+            let prev_repos = read_prev_repo_count(prev_raw)
+            if prev_repos > 0 && snap.totals.repos.to_f64() < prev_repos.to_f64() * 0.75 {
+                let msg = "repo count dropped from $prev_repos to ${snap.totals.repos}; refusing overwrite"
+                log_msg("ERROR: $msg")
+                fail .Fail { msg }
+            }
+        }
+    }
+
+    save_text_atomic(latest_path, std.json.encode(snap))?
+    let pt = summary_point(snap)
+    let snap_dir = std.path.join(data_dir, "snapshots")
+    let snap_path = std.path.join(snap_dir, "${snap.date}.json")
+    save_text_atomic(snap_path, std.json.encode_pretty(pt))?
+
+    let hist_path = std.path.join(data_dir, "history.json")
+    let has_hist = std.sys.Fs.exists(hist_path) catch { e => fail io_fail("stat", e) }
+    let existing_pts: Vec<core.HistoryPoint> = []
+    if has_hist {
+        let hist_raw = std.sys.Fs.read(hist_path) catch { e => fail io_fail("read", e) }
+        let prev_hist = std.json.decode_bytes<core.HistoryFile>(hist_raw) catch {
+            e => fail .Fail { msg: "invalid JSON in $hist_path: ${e.format()}" }
+        }
+        existing_pts = prev_hist.points
+    }
+    let next_pts = upsert_history(existing_pts.view_of(), pt)
+    let n_days = next_pts.len()
+    let hist = core.HistoryFile {
+        schema_version: SCHEMA_VERSION,
+        updated_at: snap.captured_at.clone(),
+        points: next_pts,
+    }
+    save_text_atomic(hist_path, std.json.encode_pretty(hist))?
+    log_msg("wrote $latest_path and $hist_path ($n_days day(s))")
+}
+
+priv fn read_prev_repo_count(raw: [u8]) -> u64 {
+    read_prev_repo_count_inner(raw) catch { std.json.Bad { .. } => 0 }
+}
+
+priv fn read_prev_repo_count_inner(raw: [u8]) -> u64 fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    let .Some(totals) = root.opt_field("totals")? else { return 0 }
+    if totals.kind()? != .Object {
+        return 0
+    }
+    totals.opt_u64("repos")? ?? 0
+}
+
+priv fn log_snapshot_summary(snap: core.Snapshot, truncated: u64, errors: u64) needs { std.sys.Stdio } {
+    let t = snap.totals
+    let msg = "snapshot ${snap.date}: ${t.repos} repos, ${t.owners} owners, "
+    msg.push("${core.fmt_u64(t.files)} distinct files, ${core.fmt_u64(t.lines)} lines (${core.fmt_u64(t.code_lines)} code), ")
+    msg.push("gross=${core.fmt_u64(t.gross_lines)}, dup=${core.fmt_u64(t.duplicate_lines)}, ")
+    msg.push("ignored_cache_files=${snap.coverage.ignored_cache_files}, ")
+    msg.push("truncated=$truncated, errors=$errors, stars=${core.fmt_u64(t.core_stars)}")
+    log_msg(msg)
+}
+
+priv fn run_offline(opts: CollectOpts, src_path: str) needs { std.sys.Fs, std.sys.Stdio } fails { CollectError } {
+    let src_raw = std.sys.Fs.read(src_path) catch { e => fail io_fail("read", e) }
+    let src = std.json.decode_bytes<core.Snapshot>(src_raw) catch {
+        e => fail .Fail { msg: "invalid snapshot JSON in $src_path: ${e.format()}" }
+    }
+    let trees_path = std.path.join(opts.cache_dir, "trees.json.gz")
+    let blobs_path = std.path.join(opts.cache_dir, "blobs.json.gz")
+    let trees = load_trees_cache(trees_path)?
+    let blobs = load_blobs_cache(blobs_path)?
+    log_msg("offline cache loaded: ${trees.len()} trees, ${blobs.len()} blobs")
+
+    let meta = meta_from_snapshot(src)
+    let truncated = src.coverage.excluded_truncated_repos
+    let errors = src.coverage.excluded_error_repos
+    let snap = build_snapshot(
+        src.captured_at,
+        meta,
+        trees,
+        blobs,
+        src.star_history.view_of(),
+        src.core.releases.view_of(),
+        truncated,
+        errors,
+    )?
+    log_snapshot_summary(snap, truncated, errors)
+    if !opts.dry_run {
+        write_snapshot_outputs(opts.data_dir, snap, true)?
+    }
+}
+
+priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { CollectError } {
+    let known_path = std.path.join(opts.cache_dir, "known_repos.json")
+    let trees_path = std.path.join(opts.cache_dir, "trees.json.gz")
+    let blobs_path = std.path.join(opts.cache_dir, "blobs.json.gz")
+
+    let known = load_known_repos(known_path)?
+    let trees = load_trees_cache(trees_path)?
+    let blobs = load_blobs_cache(blobs_path)?
+    log_msg("cache loaded: ${known.len()} known repos, ${trees.len()} trees, ${blobs.len()} blobs")
+
+    let disc = discover_repos(known, opts.skip_discovery, opts.max_code_pages)
+    let candidates = disc.0
+    log_msg("candidates: ${candidates.len()} (+${disc.1} new)")
+
+    let meta_pair = fetch_repo_metadata(candidates.view_of())
+    let meta = meta_pair.0
+    let unavailable = meta_pair.1
+    log_msg("public non-fork repos verified: ${meta.len()} (${unavailable.len()} skipped/unavailable)")
+    if !meta.contains(CORE_REPO) {
+        let msg = "could not fetch anomalyco/blood metadata; aborting without overwriting data"
+        log_msg("ERROR: $msg")
+        fail .Fail { msg }
+    }
+
+    // Fetch missing recursive trees.
+    let need_tree: Vec<TreeJob> = []
+    let mk = meta.keys_view()
+    let mv = meta.values_view()
+    for i in 0..mk.len() {
+        let name = mk[i]
+        let oid = mv[i].oid
+        let key = "$name@$oid"
+        let needs_fetch = match trees.get_view(key) {
+            .None => true
+            .Some(t) => t.status == "error"
+        }
+        if needs_fetch {
+            need_tree.push(TreeJob { name: name.clone(), oid: oid.clone(), key })
+        }
+    }
+    log_msg("fetching ${need_tree.len()} git trees...")
+    if !need_tree.is_empty() {
+        fetch_trees_parallel(need_tree.view_of(), opts.tree_workers, mut trees)
+    }
+
+    // Find missing blobs per repo (and re-check up to 3 smallest seeded blobs when unverified).
+    let need_blobs: Vec<(str, Vec<(str, u64)>)> = []
+    let truncated: u64 = 0
+    let errors: u64 = 0
+    let total_missing: u64 = 0
+    for i in 0..mk.len() {
+        let name = mk[i]
+        let oid = mv[i].oid
+        let key = "$name@$oid"
+        let .Some(t) = trees.get_view(key) else {
+            errors += 1
+            continue
+        }
+        if t.status == "truncated" {
+            truncated += 1
+            continue
+        }
+        if t.status != "ok" {
+            errors += 1
+            continue
+        }
+        let missing: Vec<(str, u64)> = []
+        for tf in t.files {
+            if !blobs.contains(tf.oid) {
+                missing.push((tf.oid.clone(), tf.size))
+            }
+        }
+        if missing.is_empty() && !t.files.is_empty() && !is_verified_blood_repo(t.files.view_of(), blobs) {
+            let seeded: Vec<(u64, str)> = []
+            for tf in t.files {
+                if blobs.get_view(tf.oid) is .Some(slot) {
+                    if slot is .Some(b) {
+                        if b.sig == -1 {
+                            seeded.push((tf.size, tf.oid.clone()))
+                        }
+                    }
+                }
+            }
+            seeded.sort_by { a, b =>
+                if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { std.text.cmp(a.1, b.1) }
+            }
+            let take_n: u64 = if seeded.len() < 3 { seeded.len() } else { 3 }
+            for si in 0..take_n {
+                missing.push((seeded[si].1.clone(), seeded[si].0))
+            }
+        }
+        if !missing.is_empty() {
+            total_missing += missing.len()
+            need_blobs.push((name.clone(), missing))
+        }
+    }
+
+    log_msg("fetching $total_missing uncached .blood blobs across ${need_blobs.len()} repos...")
+    let failed_repos = fetch_blobs_parallel(need_blobs.view_of(), opts.blob_workers, mut blobs)
+
+    // Keep only repos whose blobs are completely fetched.
+    let active_meta: Map<str, RepoMeta> = Map.with_capacity(meta.len())
+    for i in 0..mk.len() {
+        if !failed_repos.contains(mk[i]) {
+            active_meta.insert(mk[i].clone(), mv[i].clone())
+        }
+    }
+    errors += failed_repos.len()
+    let .Some(core_m) = active_meta.lookup(CORE_REPO) else {
+        let msg = "failed to fetch anomalyco/blood blobs; aborting"
+        log_msg("ERROR: $msg")
+        fail .Fail { msg }
+    }
+
+    // Prune tree cache to active repo@oid entries to keep disk compact.
+    let active_keys: Set<str> = Set.new()
+    for i in 0..mk.len() {
+        let _ = active_keys.insert("${mk[i]}@${mv[i].oid}")
+    }
+    trees.retain { k, v => active_keys.contains(k) && v.status != "error" }
+    write_gzip_atomic(trees_path, encode_trees_json(trees))?
+    write_gzip_atomic(blobs_path, encode_blobs_json(blobs))?
+
+    let star_curve = fetch_star_curve(core_m.stars)
+    let releases = fetch_releases()
+
+    let captured_at = core.epoch_secs_to_iso(now_epoch_secs())
+    let snap = build_snapshot(
+        captured_at,
+        active_meta,
+        trees,
+        blobs,
+        star_curve.view_of(),
+        releases.view_of(),
+        truncated,
+        errors,
+    )?
+
+    // Persist verified Blood repos plus any previously known repo that hit a transient fetch error.
+    let known_lower: Set<str> = Set.new()
+    for r in known.items_view() {
+        let _ = known_lower.insert(core.ascii_lower(r))
+    }
+    let verified_set: Set<str> = Set.new()
+    let _ = verified_set.insert(CORE_REPO.clone())
+    for r in snap.repos {
+        let _ = verified_set.insert(r.name.clone())
+    }
+    for i in 0..mk.len() {
+        let name = mk[i]
+        let key = "$name@${mv[i].oid}"
+        if known_lower.contains(core.ascii_lower(name)) && (failed_repos.contains(name) || !trees.contains(key)) {
+            let _ = verified_set.insert(name.clone())
+        }
+    }
+    let verified_names: Vec<str> = []
+    for r in verified_set.items_view() {
+        verified_names.push(r.clone())
+    }
+    verified_names.sort_by { a, b => std.text.cmp(core.ascii_lower(a), core.ascii_lower(b)) }
+    atomic_write(known_path, encode_known_repos_json(verified_names.view_of()))?
+
+    log_snapshot_summary(snap, truncated, errors)
+    if !opts.dry_run {
+        write_snapshot_outputs(opts.data_dir, snap, true)?
+    }
+}
+
+/// Runs the Blood Watch GitHub collector (or offline rebuild via `--offline-from`).
+pub fn run_collect(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { CollectError } {
+    let default_data = std.sys.Env.var_non_empty("DATA_DIR") ?? "data"
+    let default_cache = std.sys.Env.var_non_empty("CACHE_DIR") ?? ".local/cache"
+    let opts = parse_collect_args(args, default_data, default_cache)?
+    if opts.show_help {
+        let usage = std.bytes.of_str(collect_usage())
+        std.sys.Stdio.write_out(usage) catch { e => fail io_fail("stdout", e) }
+        return
+    }
+
+    if opts.offline_from is .Some(src_path) {
+        run_offline(opts, src_path)?
+        return
+    }
+
+    std.sys.Fs.make_dir_all(opts.cache_dir) catch { e => fail io_fail("mkdir", e) }
+    let parent_raw = std.path.parent(opts.cache_dir) ?? "."
+    let lock_parent = if parent_raw.is_empty() { "." } else { parent_raw }
+    let lock_path = std.path.join(lock_parent, "collect.lock")
+    let lock_fd = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow) catch {
+        e => fail io_fail("open lock", e)
+    }
+    let lock_res = try std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)
+    match lock_res {
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move lock_fd)
+            if e.kind == .WouldBlock {
+                log_msg("another collection is already running; exiting")
+                return
+            }
+            fail io_fail("lock", e)
+        }
+        .Ok(_) => {}
+    }
+
+    let run_res = try run_online_locked(opts)
+    std.sys.Fs.close_quiet(move lock_fd)
+    match run_res {
+        .Ok(_) => {}
+        .Err(e) => fail e
+    }
+}

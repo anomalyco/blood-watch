@@ -1,0 +1,215 @@
+namespace core
+
+test "enum wire names and json" {
+    assert RepoGroup.Core.as_str() == "core"
+    assert RepoGroup.Anomaly.as_str() == "anomaly"
+    assert RepoGroup.Community.as_str() == "community"
+    assert std.json.encode(RepoGroup.Community) == "\"community\""
+    assert std.json.decode<RepoGroup>("\"anomaly\"")? == .Anomaly
+
+    assert FileKind.Source.as_str() == "source"
+    assert FileKind.Test.as_str() == "test"
+    assert FileKind.Generated.as_str() == "generated"
+    assert FileKind.Vendor.as_str() == "vendor"
+    assert std.json.encode(FileKind.Generated) == "\"generated\""
+    assert std.json.decode<FileKind>("\"vendor\"")? == .Vendor
+
+    assert Metric.Lines.as_str() == "lines"
+    assert Metric.CodeLines.as_str() == "codeLines"
+    assert std.json.encode(Metric.CodeLines) == "\"codeLines\""
+    assert std.json.decode<Metric>("\"codeLines\"")? == .CodeLines
+
+    assert Sort.Updated.as_str() == "updated"
+    assert GroupFilter.Other.as_str() == "other"
+    assert Mode.Kind.as_str() == "kind"
+    assert Chart.Repos.as_str() == "repos"
+}
+
+test "history file defaults missing updatedAt" {
+    let h = std.json.decode<HistoryFile>("{\"schemaVersion\":1,\"points\":[]}")?
+    assert h.schema_version == 1
+    assert h.updated_at == ""
+    assert h.points.is_empty()
+}
+
+test "filters defaults and clone" {
+    let f = Filters {}
+    assert f.q == ""
+    assert f.group == .All
+    assert f.kind is .None
+    assert !f.blood
+    assert f.sort == .Lines
+    let f2 = f.clone()
+    assert f == f2
+}
+
+test "parse_site_url valid and path" {
+    let root = parse_site_url("https://blood-watch.kit-langton.workers.dev")?
+    assert root.origin == "https://blood-watch.kit-langton.workers.dev"
+    assert root.base == ""
+    assert root.full == "https://blood-watch.kit-langton.workers.dev"
+    assert root.path("/data/repos.csv") == "/data/repos.csv"
+    assert root.path("/") == "/"
+
+    let root_slash = parse_site_url("http://localhost:8080/")?
+    assert root_slash.origin == "http://localhost:8080"
+    assert root_slash.base == ""
+    assert root_slash.full == "http://localhost:8080"
+
+    let sub = parse_site_url("https://blood-lang.org/watch")?
+    assert sub.origin == "https://blood-lang.org"
+    assert sub.base == "/watch"
+    assert sub.full == "https://blood-lang.org/watch"
+    assert sub.path("/data/repos.csv") == "/watch/data/repos.csv"
+    assert sub.path("/") == "/watch/"
+    assert sub.path("og.png") == "/watch/og.png"
+
+    let sub_slash = parse_site_url("https://blood-lang.org/watch/")?
+    assert sub_slash == sub
+
+    let deep = parse_site_url("https://blood-lang.org/a/b/")?
+    assert deep.base == "/a/b"
+    assert deep.full == "https://blood-lang.org/a/b"
+}
+
+test "parse_site_url rejects invalid" {
+    assert (try parse_site_url("ftp://example.com")).is_err()
+    assert (try parse_site_url("example.com")).is_err()
+    assert (try parse_site_url("https://")).is_err()
+    assert (try parse_site_url("https:///watch")).is_err()
+    assert (try parse_site_url("https://user@example.com")).is_err()
+    assert (try parse_site_url("https://example.com/watch?a=1")).is_err()
+    assert (try parse_site_url("https://example.com/watch#top")).is_err()
+    assert (try parse_site_url("https://example.com/..")).is_err()
+    assert (try parse_site_url("https://example.com/a/../b")).is_err()
+    assert (try parse_site_url("https://example.com/a/./b")).is_err()
+    assert (try parse_site_url("https://example.com//")).is_err()
+    assert (try parse_site_url("https://example.com/watch//")).is_err()
+    assert (try parse_site_url("https://example.com/a//b")).is_err()
+    assert (try parse_site_url("https://example.com/a b")).is_err()
+    assert (try parse_site_url("https://example.com/a\"b")).is_err()
+    assert (try parse_site_url("https://example.com/a'b")).is_err()
+    assert (try parse_site_url("https://example.com/a<b")).is_err()
+    assert (try parse_site_url("https://example.com/a>b")).is_err()
+    assert (try parse_site_url("https://example.com/a(b)")).is_err()
+    assert (try parse_site_url("https://example.com/a_b-1.0~x")).is_ok()
+}
+
+test "fmt_u64 and compact_u64" {
+    assert fmt_u64(0) == "0"
+    assert fmt_u64(999) == "999"
+    assert fmt_u64(1_000) == "1,000"
+    assert fmt_u64(12_345) == "12,345"
+    assert fmt_u64(123_456) == "123,456"
+    assert fmt_u64(26_663_013) == "26,663,013"
+    assert fmt_u64(std.u64.MAX) == "18,446,744,073,709,551,615"
+
+    assert compact_u64(0) == "0"
+    assert compact_u64(999) == "999"
+    assert compact_u64(1_000) == "1K"
+    assert compact_u64(1_240) == "1.2K"
+    assert compact_u64(1_250) == "1.3K"
+    assert compact_u64(999_949) == "999.9K"
+    assert compact_u64(999_950) == "1M"
+    assert compact_u64(26_663_013) == "26.7M"
+    assert compact_u64(999_950_000) == "1B"
+    assert compact_u64(1_500_000_000) == "1.5B"
+    assert compact_u64(999_950_000_000) == "1T"
+}
+
+test "fmt_fixed fmt_trimmed fmt_num fmt_share_num" {
+    assert fmt_fixed(0.0, 1) == "0.0"
+    assert fmt_fixed(-0.0, 1) == "0.0"
+    assert fmt_fixed(-0.001, 1) == "0.0"
+    assert fmt_fixed(1.999, 2) == "2.00"
+    assert fmt_fixed(2.5, 0) == "3"
+    assert fmt_fixed(0.959, 3) == "0.959"
+    assert fmt_fixed(83.123, 1) == "83.1"
+
+    assert fmt_trimmed(12.3400, 4) == "12.34"
+    assert fmt_trimmed(12.0, 4) == "12"
+    assert fmt_trimmed(-0.00001, 4) == "0"
+
+    assert fmt_num(0.959) == "0.959"
+    assert fmt_num(1.0) == "1"
+    assert fmt_num(0.0) == "0"
+    assert fmt_num(-0.0) == "0"
+    assert fmt_num(0.87) == "0.87"
+    assert fmt_num(347.19) == "347.19"
+
+    assert fmt_share_num(0.959) == "0.959"
+    assert fmt_share_num(1.0) == "1"
+    assert fmt_share_num(0.5) == "0.5"
+}
+
+test "dates quantity delta share ascii_lower hex_lower" {
+    assert fmt_day("2026-12-24") == "Dec 24"
+    assert fmt_day("2026-12-04T06:15:22Z") == "Dec 4"
+    assert fmt_date("2026-12-24") == "Dec 24, 2026"
+    assert fmt_date("2026-01-05T00:00:00Z") == "Jan 5, 2026"
+
+    assert quantity(0, "repo") == "0 repos"
+    assert quantity(1, "repo") == "1 repo"
+    assert quantity(924, "repo") == "924 repos"
+    assert quantity(1_234, "line") == "1,234 lines"
+
+    assert delta_i64(0) == "0"
+    assert delta_i64(42) == "+42"
+    assert delta_i64(1_234) == "+1,234"
+    assert delta_i64(-1_234) == "−1,234"
+    assert delta_i64(std.i64.MIN) == "−9,223,372,036,854,775,808"
+
+    assert share(0, 0) == "0.0%"
+    assert share(22_163_344, 26_663_013) == "83.1%"
+
+    assert ascii_lower("Blood-Watch 2026 · Café") == "blood-watch 2026 · café"
+
+    let bytes: Vec<u8> = [0, 15, 16, 171, 255]
+    assert hex_lower(bytes.view_of()) == "000f10abff"
+    assert hex_lower([]) == ""
+}
+
+test "url form encoding and query parsing" {
+    assert url_encode_form("hello world") == "hello+world"
+    assert url_encode_form("Az09*-._") == "Az09*-._"
+    assert url_encode_form("a+b=c&d/e") == "a%2Bb%3Dc%26d%2Fe"
+    assert url_encode_form("café") == "caf%C3%A9"
+
+    assert url_decode_form("hello+world") == "hello world"
+    assert url_decode_form("a%2Bb%3dc%26d%2Fe") == "a+b=c&d/e"
+    assert url_decode_form("caf%C3%A9") == "café"
+    assert url_decode_form("100%zz%2") == "100%zz%2"
+
+    assert parse_query("").is_empty()
+    assert parse_query("?").is_empty()
+    let pairs = parse_query("?metric=code&q=hello+world&&flag&eq=a=b")
+    assert pairs.len() == 4
+    assert pairs[0].0 == "metric" && pairs[0].1 == "code"
+    assert pairs[1].0 == "q" && pairs[1].1 == "hello world"
+    assert pairs[2].0 == "flag" && pairs[2].1 == ""
+    assert pairs[3].0 == "eq" && pairs[3].1 == "a=b"
+
+    assert encode_query(pairs.view_of()) == "metric=code&q=hello+world&flag=&eq=a%3Db"
+}
+
+test "iso epoch and add_days_iso" {
+    assert iso_to_epoch_ms("1970-01-01") == 0
+    assert iso_to_epoch_ms("1970-01-01T00:00:00Z") == 0
+    assert iso_to_epoch_ms("1970-01-02T00:00:00Z") == 86_400_000
+    assert iso_to_epoch_ms("1969-12-31T23:59:59Z") == -1_000
+    assert iso_to_epoch_ms("2026-12-24T06:15:22Z") == 1_798_092_922_000
+    assert iso_to_epoch_ms("2026-12-24T06:15:22.5Z") == 1_798_092_922_500
+    assert iso_to_epoch_ms("2026-12-24T06:15:22.123456Z") == 1_798_092_922_123
+    assert iso_to_epoch_ms("2026-12-24T08:15:22+02:00") == 1_798_092_922_000
+
+    assert epoch_secs_to_iso(0) == "1970-01-01T00:00:00Z"
+    assert epoch_secs_to_iso(-1) == "1969-12-31T23:59:59Z"
+    assert epoch_secs_to_iso(1_798_092_922) == "2026-12-24T06:15:22Z"
+    assert epoch_secs_to_iso(1_709_164_800) == "2024-02-29T00:00:00Z"
+
+    assert add_days_iso("2024-02-28", 1) == "2024-02-29"
+    assert add_days_iso("2024-02-29", 1) == "2024-03-01"
+    assert add_days_iso("2026-12-31", 1) == "2027-01-01"
+    assert add_days_iso("2026-01-01", -1) == "2025-12-31"
+    assert add_days_iso("2026-12-24", -12) == "2026-12-12"
+}

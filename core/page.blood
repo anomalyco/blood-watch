@@ -1,0 +1,571 @@
+namespace core
+
+priv const LANGUAGE_URL: str = "https://blood-lang.org/"
+
+/// Document `<title>` for the main index page.
+pub const TITLE: str = "Blood Watch: public Blood code on GitHub"
+
+/// Content-Security-Policy shared by `_headers` and the local HTTP server.
+pub const CSP: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+/// Ordered list of self-hosted `.woff2` font basenames (the first 4 are preloaded).
+pub fn fonts() -> Vec<str> {
+    [
+        "openmono-kinky-400",
+        "openmono-brand-700",
+        "anton",
+        "openmono-cond-500",
+        "openmono-kinky-400i",
+    ]
+}
+
+/// Page and social metadata strings derived from a snapshot.
+@derive(Eq)
+pub struct Meta {
+    pub og_title: str
+    pub description: str
+    pub social: str
+    pub alt: str
+}
+
+/// Computes SEO and Open Graph metadata strings for `s`.
+pub fn meta(s: Snapshot) -> Meta {
+    let lines = s.totals.lines
+    let repos = s.totals.repos
+    let owners = s.totals.owners
+    Meta {
+        og_title: "Blood Watch: ${compact_u64(lines)} lines of Blood",
+        description: "Track the growth of the Blood programming language on GitHub. Explore public repositories, daily line counts, stars and downloadable snapshots.",
+        social: "${quantity(lines, "line")} of Blood across ${quantity(repos, "public repo")} and ${quantity(owners, "account")} on GitHub. Updated daily. Identical files count once.",
+        alt: "Blood Watch: ${fmt_u64(lines)} lines of Blood in ${fmt_u64(repos)} public GitHub repositories.",
+    }
+}
+
+/// Rewrites root-relative `url("/...")` references in CSS to `url("${base}/...")`.
+///
+/// Leaves `url("//...")`, `data:` URIs, fragment `url(#...)`, and already-prefixed
+/// `url("${base}/...")` references untouched.
+pub fn rewrite_css(css: str, base: str) -> str {
+    if base.is_empty() {
+        return css.clone()
+    }
+    let needle = "url(\"/"
+    let already = "url(\"$base/"
+    let len = css.len()
+    let out = std.text.with_capacity(len + 64)
+    let pos: u64 = 0
+    while pos < len {
+        let hit = css.find_from(needle, pos) ?? len
+        if hit == len {
+            out.push(css[pos..len])
+            break
+        }
+        out.push(css[pos..hit])
+        let after = hit + needle.len()
+        let is_proto_rel = after < len && css.byte(after) == '/'
+        let is_prefixed = std.text.matches_at(css, hit, already)
+        if is_proto_rel || is_prefixed {
+            out.push(needle)
+        } else {
+            out.push(already)
+        }
+        pos = after
+    }
+    out
+}
+
+priv fn render_head(site: SiteUrl, css: str) -> str {
+    let styled = rewrite_css(css, site.base)
+    let out = std.text.with_capacity(styled.len() + 1_024)
+    out.push("<!doctype html>\n<html lang=\"en\">\n<head>\n")
+    out.push("<meta charset=\"utf-8\">\n")
+    out.push("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n")
+    out.push("<meta name=\"theme-color\" content=\"#0a0a0a\">\n")
+    out.push("<meta name=\"color-scheme\" content=\"dark\">\n")
+    out.push("<link rel=\"icon\" href=\"${escape(site.path("/favicon.ico"))}\" sizes=\"32x32\">\n")
+    out.push("<link rel=\"icon\" href=\"${escape(site.path("/favicon.svg"))}\" type=\"image/svg+xml\">\n")
+    out.push("<link rel=\"apple-touch-icon\" href=\"${escape(site.path("/apple-touch-icon.png"))}\">\n")
+    out.push("<link rel=\"manifest\" href=\"${escape(site.path("/site.webmanifest"))}\">\n")
+    let fs = fonts()
+    let preload_count = std.num.min(4u64, fs.len())
+    for i in 0..preload_count {
+        let href = site.path("/fonts/${fs[i]}.woff2")
+        out.push("<link rel=\"preload\" href=\"${escape(href)}\" as=\"font\" type=\"font/woff2\" crossorigin>\n")
+    }
+    out.push("<style>")
+    out.push(styled)
+    out.push("</style>")
+    out
+}
+
+/// Renders `404.html` with `site.base` applied to assets, CSS, and the home link.
+pub fn render_missing(site: SiteUrl, css: str) -> str {
+    let ink = ""
+    for n in sheet_ink() {
+        ink.push(markup(n))
+    }
+    let home = escape(site.path("/"))
+    let out = render_head(site, css)
+    out.push("\n<title>Page not found | Blood Watch</title>\n")
+    out.push("<meta name=\"robots\" content=\"noindex\">\n")
+    out.push("</head><body>\n")
+    out.push(ink)
+    out.push("\n<main class=\"bs-wide-main missing\">")
+    out.push(markup(brand(site.base)))
+    out.push("<h1>Page not found</h1><p><a href=\"$home\">Back to Blood Watch</a></p></main>\n</body></html>")
+    out
+}
+
+priv fn json_ld(s: Snapshot, site: SiteUrl, m: Meta) -> str {
+    let canonical = "${site.full}/"
+    let c_json = std.json.encode(canonical)
+    let ws_id = std.json.encode("${canonical}#website")
+    let ds_id = std.json.encode("${canonical}#dataset")
+    let desc = std.json.encode(m.description)
+    let social = std.json.encode(m.social)
+    let mod_at = std.json.encode(s.captured_at)
+    let dl_latest = std.json.encode("${site.full}/data/latest.json")
+    let dl_hist = std.json.encode("${site.full}/data/history.json")
+    let dl_csv = std.json.encode("${site.full}/data/repos.csv")
+
+    let out = "{\"@context\":\"https://schema.org\",\"@graph\":["
+    out.push("{\"@type\":\"WebSite\",\"@id\":$ws_id,\"name\":\"Blood Watch\",\"url\":$c_json,\"description\":$desc,\"inLanguage\":\"en-US\"},")
+    out.push("{\"@type\":\"Dataset\",\"@id\":$ds_id,\"name\":\"Public Blood repositories on GitHub\",\"description\":$social,\"url\":$c_json,\"dateModified\":$mod_at,\"isPartOf\":{\"@id\":$ws_id},")
+    out.push("\"variableMeasured\":[\"Lines\",\"Code lines\",\"Files\",\"Repositories\",\"GitHub stars\"],")
+    out.push("\"distribution\":[")
+    out.push("{\"@type\":\"DataDownload\",\"contentUrl\":$dl_latest,\"encodingFormat\":\"application/json\"},")
+    out.push("{\"@type\":\"DataDownload\",\"contentUrl\":$dl_hist,\"encodingFormat\":\"application/json\"},")
+    out.push("{\"@type\":\"DataDownload\",\"contentUrl\":$dl_csv,\"encodingFormat\":\"text/csv\"}")
+    out.push("]}]}")
+    json_script_escape(out)
+}
+
+priv fn render_metadata(s: Snapshot, site: SiteUrl) -> str {
+    let m = meta(s)
+    let canonical = "${site.full}/"
+    let image = "${site.full}/og.png"
+    let tags: Vec<(str, str)> = [
+        ("description", m.description.clone()),
+        ("og:title", m.og_title.clone()),
+        ("og:description", m.social.clone()),
+        ("og:type", "website"),
+        ("og:site_name", "Blood Watch"),
+        ("og:url", canonical.clone()),
+        ("og:locale", "en_US"),
+        ("og:image", image.clone()),
+        ("og:image:type", "image/png"),
+        ("og:image:width", "1200"),
+        ("og:image:height", "630"),
+        ("og:image:alt", m.alt.clone()),
+        ("twitter:card", "summary_large_image"),
+        ("twitter:creator", "@kitlangton"),
+        ("twitter:title", m.og_title.clone()),
+        ("twitter:description", m.social.clone()),
+        ("twitter:image", image),
+        ("twitter:image:alt", m.alt.clone()),
+    ]
+    let out = "<title>$TITLE</title>\n"
+    out.push("<link rel=\"canonical\" href=\"${escape(canonical)}\">\n")
+    out.push("<link rel=\"alternate\" type=\"text/plain\" href=\"${escape(site.path("/llms.txt"))}\" title=\"llms.txt\">\n")
+    for t in tags {
+        let key = t.0
+        let val = t.1
+        let kind = if key.starts_with("og:") { "property" } else { "name" }
+        out.push("<meta $kind=\"$key\" content=\"${escape(val)}\">\n")
+    }
+    out.push("<script type=\"application/ld+json\">${json_ld(s, site, m)}</script>")
+    out
+}
+
+priv fn corner(s: Snapshot) -> Node {
+    let hm = if s.captured_at.len() >= 16 { s.captured_at[11..16].clone() } else { "00:00" }
+    let link_attrs: Vec<Attr> = [attr("href", LANGUAGE_URL)]
+    push_external(mut link_attrs)
+    h("div", [attr("class", "bs-corner")], [
+        el(h("time", [attr("datetime", s.captured_at), attr("title", s.captured_at)], [
+            el(h("span", [], [txt("updated ")])),
+            txt("${fmt_day(s.captured_at)}, $hm UTC"),
+        ])),
+        el(h("a", move link_attrs, [txt("blood-lang.org "), el(arrow_icon())])),
+    ])
+}
+
+priv fn method_items(s: Snapshot) -> Vec<(str, str)> {
+    let c = s.coverage
+    let t = s.totals
+    let skipped: Vec<str> = [quantity(c.ignored_cache_files, "cache file")]
+    if c.oversized_files > 0 {
+        skipped.push(quantity(c.oversized_files, "oversized file"))
+    }
+    if c.excluded_truncated_repos > 0 {
+        if c.excluded_truncated_repos == 1 {
+            skipped.push("1 repo with an incomplete file listing")
+        } else {
+            skipped.push("${fmt_u64(c.excluded_truncated_repos)} repos with incomplete file listings")
+        }
+    }
+    if c.excluded_error_repos > 0 {
+        skipped.push("${quantity(c.excluded_error_repos, "repo")} with retrieval errors")
+    }
+    let skipped_text = if skipped.len() == 1 {
+        skipped[0].clone()
+    } else {
+        let head = skipped.slice(0, skipped.len() - 1)
+        "${std.text.join(head, ", ")} and ${skipped[skipped.len() - 1]}"
+    }
+    let mib = fmt_num(c.max_blob_bytes.to_f64() / 1_048_576.0)
+    let org = owner_of(s.core.name)
+    let area_parts: Vec<str> = Vec.with_capacity(s.core.areas.len())
+    for a in s.core.areas {
+        area_parts.push("${a.name}: ${fmt_u64(a.lines)}")
+    }
+    let areas_text = "${std.text.join(area_parts, " · ")} lines before deduplication."
+    [
+        ("Discovery", "Each day we search GitHub for Blood files and repositories, then recheck previous matches. We count only current default branches of public, non-fork repos. Deleted, private and forked repos drop out. GitHub limits search results, so this is a lower bound."),
+        ("Files", "A repo needs a Blood manifest (package.blood or workspace.blood) or a namespace header with Blood syntax. We count regular .blood files up to $mib MiB. We skip symlinks, binary files and caches such as .blood/, node_modules/ and target/. This run skipped $skipped_text."),
+        ("Identical files", "${fmt_u64(t.gross_lines)} lines minus ${fmt_u64(t.duplicate_lines)} duplicate lines leaves ${fmt_u64(t.lines)}. We count each Git blob SHA-1 once, crediting ${s.core.name} first, then other $org repos, then the community. Edited copies count separately. The table shows full repo counts before deduplication."),
+        ("Code", "Code excludes blank lines and lines starting with // after whitespace. Inline and block comments remain. File paths determine the kind, for example *_tests.blood, gen/ and vendor/. For identical files in multiple paths, source takes priority over tests, then generated, then vendored files."),
+        ("Mostly Blood", "At least half of the estimated source bytes are Blood. We divide Blood bytes by the sum of Blood bytes and the language bytes GitHub reports. Repo dates show creation or the latest push in UTC. A repo may have added Blood later."),
+        ("Inside ${s.core.name}", areas_text),
+    ]
+}
+
+priv fn footer(d: Data, site: SiteUrl) -> Node {
+    let lang_attrs: Vec<Attr> = [attr("href", LANGUAGE_URL)]
+    push_external(mut lang_attrs)
+    let gh_attrs: Vec<Attr> = [attr("href", "https://github.com/${d.core}")]
+    push_external(mut gh_attrs)
+    h("footer", [attr("class", "bs-footer")], [
+        el(h("a", [
+            attr("class", "bs-sig-link"),
+            attr("href", "https://anoma.ly"),
+            attr("aria-label", "Anomaly"),
+        ], [
+            el(h("span", [attr("class", "bs-sig-mark"), attr("aria-hidden", "true")], [])),
+        ])),
+        el(h("p", [attr("class", "bs-colophon")], [
+            txt("©2026 "),
+            el(h("a", [attr("href", "https://anoma.ly")], [txt("anomaly")])),
+            txt(" · "),
+            el(h("a", move lang_attrs, [txt("blood-lang.org")])),
+            txt(" · "),
+            el(h("a", move gh_attrs, [txt("github")])),
+            txt(" · "),
+            el(h("a", [attr("href", site.path("/data/repos.csv"))], [txt("csv")])),
+            txt(" · "),
+            el(h("a", [attr("href", site.path("/data/latest.json"))], [txt("json")])),
+            txt(" · "),
+            el(h("a", [attr("href", site.path("/data/history.json"))], [txt("history")])),
+            txt(" · "),
+            el(h("a", [attr("href", site.path("/llms.txt"))], [txt("llms.txt")])),
+        ])),
+    ])
+}
+
+/// Renders the complete prerendered `index.html`.
+///
+/// `css` is passed through `rewrite_css(css, site.base)` (idempotent for already-rewritten CSS).
+/// `boot_src` and `wasm_src` should already include `site.base` (e.g. `"/assets/boot.<hash>.js"`).
+pub fn render_index(s: Snapshot, hist: HistoryFile, site: SiteUrl, css: str, boot_src: str, wasm_src: str) -> str {
+    let data = client_data(s, hist)
+    let items = method_items(s)
+    let dl_children: Vec<Child> = Vec.with_capacity(items.len())
+    for item in items {
+        dl_children.push(el(h("div", [attr("class", "bs-band")], [
+            el(h("dt", [], [txt(item.0)])),
+            el(h("dd", [], [txt(item.1)])),
+        ])))
+    }
+    let details = h("details", [attr("id", "methodology")], [
+        el(h("summary", [attr("class", "bs-band")], [
+            el(h("span", [attr("class", "method-title")], [txt("How we count")])),
+            el(h("span", [attr("class", "try-act")], [txt("coverage, exclusions and duplicate files")])),
+        ])),
+        el(h("dl", [], move dl_children)),
+    ])
+
+    let base = site.base
+    let main_node = h("main", [attr("class", "bs-wide-main")], [
+        el(hero(data, base)),
+        el(breakdown(data, base)),
+        el(growth_section(data, base)),
+        el(repos_section(data, base)),
+        el(move details),
+    ])
+
+    let parts: Vec<Node> = sheet_ink()
+    parts.push(corner(s))
+    parts.push(move main_node)
+    parts.push(footer(data, site))
+
+    let payload = json_script_escape(std.json.encode(data))
+    let boot = escape(safe_url(boot_src))
+    let wasm = escape(safe_url(wasm_src))
+
+    let b = Buf.with_capacity(css.len() + payload.len() + 65_536)
+    b.text.push(render_head(site, css))
+    std.text.push_byte(mut b.text, '\n')
+    b.text.push(render_metadata(s, site))
+    b.text.push("\n<script type=\"module\" src=\"$boot\" data-wasm=\"$wasm\"></script>\n</head>\n<body>\n")
+    for i in 0..parts.len() {
+        if i > 0 {
+            std.text.push_byte(mut b.text, '\n')
+        }
+        write_markup(mut b, parts[i])
+    }
+    b.text.push("\n<script type=\"application/json\" id=\"bw-data\">")
+    b.text.push(payload)
+    b.text.push("</script>\n</body></html>\n")
+    Buf.finish(move b)
+}
+
+/// Renders `(llms.txt, llms-full.txt)` for `s` and `site`.
+pub fn render_docs(s: Snapshot, site: SiteUrl) -> (str, str) {
+    let root = site.full
+    let data_sec = "## Data\n\n- [Latest snapshot]($root/data/latest.json): Counts, public repositories, sampled stars and releases.\n- [Daily history]($root/data/history.json): One aggregate point per collection date in UTC.\n- [Repository CSV]($root/data/repos.csv): Full repository counts with commit links."
+    let summary = "# Blood Watch\n\n> ${meta(s).social}"
+    let short = "$summary\n\n$data_sec\n\n## Optional\n\n- [Full notes]($root/llms-full.txt): Snapshot breakdown, top repositories, schema and counting method.\n- [Blood Watch]($root/): Interactive charts and searchable repository index.\n- [Blood]($LANGUAGE_URL): Programming language documentation.\n"
+
+    let idxs: Vec<u64> = Vec.with_capacity(s.repos.len())
+    for i in 0..s.repos.len() {
+        idxs.push(i)
+    }
+    idxs.sort_by { a, b =>
+        let la = s.repos[a].lines
+        let lb = s.repos[b].lines
+        if la > lb { .Less } else if la < lb { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let top_n = std.num.min(30u64, idxs.len())
+    let hms = if s.captured_at.len() >= 19 { s.captured_at[11..19].clone() } else { "00:00:00" }
+
+    let full = "$summary\n\n"
+    full.push("Captured ${fmt_date(s.date)} UTC at $hms. ${fmt_u64(s.totals.files)} distinct files, ${fmt_u64(s.totals.code_lines)} code lines. ${fmt_u64(s.core.stars)} stars on ${s.core.name}.\n\n")
+    full.push("## By owner\n\n")
+    let owners: Vec<(str, GroupTotals)> = [
+        ("Community", s.groups.community),
+        (s.core.name.clone(), s.groups.core),
+        ("Other Anomaly", s.groups.anomaly),
+    ]
+    for i in 0..owners.len() {
+        let name = owners[i].0
+        let g = owners[i].1
+        if i > 0 { std.text.push_byte(mut full, '\n') }
+        full.push("- $name: ${quantity(g.lines, "line")}, ${quantity(g.code_lines, "code line")}, ${quantity(g.repos, "repo")}.")
+    }
+    full.push("\n\n## By kind\n\n")
+    let ks = all_kinds()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        let kt = s.kinds.get(k)
+        if i > 0 { std.text.push_byte(mut full, '\n') }
+        full.push("- ${kind_label(k)}: ${quantity(kt.lines, "line")}, ${quantity(kt.code_lines, "code line")}, ${quantity(kt.files, "file")}.")
+    }
+    full.push("\n\n## Top $top_n repositories by lines before deduplication\n\n")
+    for i in 0..top_n {
+        let r = s.repos[idxs[i]]
+        if i > 0 { std.text.push_byte(mut full, '\n') }
+        full.push("- [${r.name}](${repo_url(r.name, r.commit)}): ${quantity(r.lines, "line")}, ${quantity(r.code_lines, "code line")}, ${quantity(r.stars, "star")}.")
+    }
+    full.push("\n\n$data_sec\n\n## Schema ${s.schema_version}\n\n")
+    full.push("Snapshot: date and capturedAt are UTC. totals, groups and kinds report deduplicated lines, codeLines and files. core contains repository metadata, areas and releases. coverage records limits and exclusions. repoCreation counts current repositories by creation date. starHistory contains sampled GitHub timestamps and cumulative counts. repos contains one record per default branch at its recorded commit.\n\n")
+    full.push("History: points contains daily totals, owner groups, file kinds, coreStars and coreForks. A repeat collection replaces that UTC day's point.\n\n")
+    full.push("CSV: one row per repository. Counts are before deduplication. blood_share is a fraction from 0 to 1. shared_lines counts lines in files also present in another repo. shared_with names a matching repo, prioritizing Anomaly for substantial matches.\n\n")
+    full.push("## Methodology\n\n")
+    let items = method_items(s)
+    for i in 0..items.len() {
+        if i > 0 { full.push("\n\n") }
+        full.push("${items[i].0}. ${items[i].1}")
+    }
+    std.text.push_byte(mut full, '\n')
+    (short, full)
+}
+
+/// Renders `site.webmanifest` with `start_url`, `scope`, and icons rooted at `site.base`.
+pub fn render_manifest(site: SiteUrl) -> str {
+    let root = std.json.encode(site.path("/"))
+    let i192 = std.json.encode(site.path("/icon-192.png"))
+    let i512 = std.json.encode(site.path("/icon-512.png"))
+    "{\"name\":\"Blood Watch\",\"short_name\":\"Blood Watch\",\"start_url\":$root,\"scope\":$root,\"display\":\"standalone\",\"background_color\":\"#0a0a0a\",\"theme_color\":\"#0a0a0a\",\"icons\":[{\"src\":$i192,\"sizes\":\"192x192\",\"type\":\"image/png\"},{\"src\":$i512,\"sizes\":\"512x512\",\"type\":\"image/png\"}]}\n"
+}
+
+/// Renders `robots.txt` pointing at `${site.full}/sitemap.xml`.
+pub fn render_robots(site: SiteUrl) -> str {
+    "User-agent: *\nAllow: /\nSitemap: ${site.full}/sitemap.xml\n"
+}
+
+/// Renders `sitemap.xml` with `s.date` as `<lastmod>`.
+pub fn render_sitemap(s: Snapshot, site: SiteUrl) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><url><loc>${escape(site.full)}/</loc><lastmod>${escape(s.date)}</lastmod></url></urlset>\n"
+}
+
+/// Escapes one CSV string cell, prefixing formula-injection starters (`=`, `+`, `-`, `@`, `\t`, `\r`) with `'`.
+pub fn csv_cell(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let first = s.byte(0)
+    let needs_prefix = first == '=' || first == '+' || first == '-' ||
+        first == '@' || first == '\t' || first == '\r'
+    let text = if needs_prefix { "'$s" } else { s.clone() }
+    let needs_quote = for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == ',' || b == '"' || b == '\r' || b == '\n' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs_quote {
+        return text
+    }
+    let out = std.text.with_capacity(text.len() + 4)
+    std.text.push_byte(mut out, '"')
+    out.push(text.replace("\"", "\"\""))
+    std.text.push_byte(mut out, '"')
+    out
+}
+
+priv fn push_csv_opt(mut out: str, v: Option<str>) {
+    if v is .Some(s) {
+        out.push(csv_cell(s))
+    }
+}
+
+/// Renders `data/repos.csv` with CRLF (`\r\n`) line endings and formula-safe cells.
+pub fn render_csv(s: Snapshot) -> str {
+    let out = std.text.with_capacity(s.repos.len() * 180 + 256)
+    out.push("repository,group,commit,files,lines,code_lines,test_lines,generated_lines,vendor_lines,shared_lines,shared_with,blood_share,stars,forks,created_at,pushed_at,license,url\r\n")
+    for r in s.repos {
+        out.push(csv_cell(r.name))
+        std.text.push_byte(mut out, ',')
+        out.push(r.group.as_str())
+        std.text.push_byte(mut out, ',')
+        out.push(csv_cell(r.commit))
+        std.text.push_byte(mut out, ',')
+        std.text.push_u64(mut out, r.files)
+        std.text.push_byte(mut out, ',')
+        std.text.push_u64(mut out, r.lines)
+        std.text.push_byte(mut out, ',')
+        std.text.push_u64(mut out, r.code_lines)
+        std.text.push_byte(mut out, ',')
+        std.text.push_u64(mut out, r.test_lines)
+        std.text.push_byte(mut out, ',')
+        std.text.push_u64(mut out, r.generated_lines)
+        std.text.push_byte(mut out, ',')
+        std.text.push_u64(mut out, r.vendor_lines)
+        std.text.push_byte(mut out, ',')
+        std.text.push_u64(mut out, r.shared_lines)
+        std.text.push_byte(mut out, ',')
+        push_csv_opt(mut out, r.shared_with)
+        std.text.push_byte(mut out, ',')
+        out.push(fmt_num(r.blood_share))
+        std.text.push_byte(mut out, ',')
+        std.text.push_u64(mut out, r.stars)
+        std.text.push_byte(mut out, ',')
+        std.text.push_u64(mut out, r.forks)
+        std.text.push_byte(mut out, ',')
+        out.push(csv_cell(r.created_at))
+        std.text.push_byte(mut out, ',')
+        out.push(csv_cell(r.pushed_at))
+        std.text.push_byte(mut out, ',')
+        push_csv_opt(mut out, r.license)
+        std.text.push_byte(mut out, ',')
+        out.push(csv_cell(repo_url(r.name, r.commit)))
+        out.push("\r\n")
+    }
+    out
+}
+
+priv fn fract_floor(n: f64) -> f64 {
+    n - std.f64.floor(n)
+}
+
+/// Renders `print.svg`: the 144×36 interleaved gradient dither tile shared by all bars.
+pub fn render_print_tile() -> str {
+    let pi = std.f64.PI
+    let out = std.text.with_capacity(24_000)
+    out.push("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"144\" height=\"36\" shape-rendering=\"crispEdges\"><path fill=\"#0a0a0a\" d=\"")
+    for y in 0..36u64 {
+        let yf = y.to_f64()
+        let sy = std.f64.sin(yf * pi / 18.0) * 1.8
+        let y_term = yf * pi / 9.0
+        for x in 0..144u64 {
+            let xf = x.to_f64()
+            let threshold = fract_floor(52.9829189 * fract_floor(0.06711056 * xf + 0.00583715 * yf))
+            let wave = std.f64.sin(xf * pi / 36.0 + sy) * std.f64.sin(y_term + std.f64.cos(xf * pi / 24.0))
+            if threshold > 0.68 + 0.22 * wave {
+                std.text.push_byte(mut out, 'M')
+                std.text.push_u64(mut out, x)
+                std.text.push_byte(mut out, ' ')
+                std.text.push_u64(mut out, y)
+                out.push("h1v1h-1Z")
+            }
+        }
+    }
+    out.push("\"/></svg>")
+    out
+}
+
+priv fn push_security_headers(mut out: Vec<(str, str)>, include_hsts: bool) {
+    out.push(("X-Content-Type-Options", "nosniff"))
+    out.push(("Referrer-Policy", "strict-origin-when-cross-origin"))
+    out.push(("X-Frame-Options", "DENY"))
+    out.push(("Permissions-Policy", "camera=(), microphone=(), geolocation=()"))
+    if include_hsts {
+        out.push(("Strict-Transport-Security", "max-age=31536000"))
+    }
+    out.push(("Content-Security-Policy", CSP))
+}
+
+/// Returns the response headers for a served request path (single source of truth with `_headers`).
+pub fn headers_for(path: str, status: u16, is_https: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    push_security_headers(mut out, is_https)
+    if status >= 400 {
+        out.push(("Cache-Control", "public, max-age=0, must-revalidate"))
+        return out
+    }
+    if path == "/" || path == "/index.html" || path == "/404.html" {
+        out.push(("Cache-Control", "public, max-age=0, must-revalidate"))
+    } else if path.starts_with("/assets/") {
+        out.push(("Cache-Control", "public, max-age=31536000, immutable"))
+        if path.ends_with(".wasm") {
+            out.push(("Content-Type", "application/wasm"))
+        }
+    } else if path.starts_with("/fonts/") {
+        out.push(("Cache-Control", "public, max-age=604800"))
+    } else if path.starts_with("/data/") {
+        out.push(("Cache-Control", "public, max-age=300, must-revalidate"))
+        out.push(("Access-Control-Allow-Origin", "*"))
+        if path == "/data/repos.csv" {
+            out.push(("Content-Type", "text/csv; charset=utf-8"))
+            out.push(("Content-Disposition", "attachment; filename=\"blood-watch-repos.csv\""))
+        } else if path.ends_with(".json") {
+            out.push(("Content-Type", "application/json; charset=utf-8"))
+        }
+    } else if path == "/og.png" {
+        out.push(("Cache-Control", "public, max-age=3600, must-revalidate"))
+    }
+    out
+}
+
+/// Renders the Cloudflare Workers Static Assets `_headers` file.
+pub fn render_headers_file() -> str {
+    let sec: Vec<(str, str)> = []
+    push_security_headers(mut sec, true)
+    let out = "/*\n"
+    for h in sec {
+        out.push("  ${h.0}: ${h.1}\n")
+    }
+    out.push("\n/\n  Cache-Control: public, max-age=0, must-revalidate\n")
+    out.push("\n/index.html\n  Cache-Control: public, max-age=0, must-revalidate\n")
+    out.push("\n/404.html\n  Cache-Control: public, max-age=0, must-revalidate\n")
+    out.push("\n/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n")
+    out.push("\n/assets/*.wasm\n  Content-Type: application/wasm\n")
+    out.push("\n/fonts/*\n  Cache-Control: public, max-age=604800\n")
+    out.push("\n/data/*\n  Cache-Control: public, max-age=300, must-revalidate\n  Access-Control-Allow-Origin: *\n")
+    out.push("\n/data/repos.csv\n  Content-Type: text/csv; charset=utf-8\n  Content-Disposition: attachment; filename=\"blood-watch-repos.csv\"\n")
+    out.push("\n/data/*.json\n  Content-Type: application/json; charset=utf-8\n")
+    out.push("\n/og.png\n  Cache-Control: public, max-age=3600, must-revalidate\n")
+    out
+}

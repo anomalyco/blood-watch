@@ -1,0 +1,136 @@
+namespace core
+
+// The sheet's four cuts distress the rim of each impression, keeping its letters sharp.
+priv fn ink_filter(id: str, seed: u64, mark: bool) -> Node {
+    let x = if mark { "-6%" } else { "-12%" }
+    let y = if mark { "-6%" } else { "-25%" }
+    let width = if mark { "112%" } else { "124%" }
+    let height = if mark { "112%" } else { "150%" }
+    let freq = if mark { "0.025 0.0325" } else { "0.055 0.085" }
+    let scale = if mark { "1.9" } else { "3.4" }
+    h("filter", [
+        attr("id", id),
+        attr("x", x),
+        attr("y", y),
+        attr("width", width),
+        attr("height", height),
+        attr("color-interpolation-filters", "sRGB"),
+    ], [
+        el(h("feTurbulence", [
+            attr("type", "fractalNoise"),
+            attr("baseFrequency", freq),
+            attr("numOctaves", "2"),
+            attr("seed", "$seed"),
+            attr("result", "n"),
+        ], [])),
+        el(h("feDisplacementMap", [
+            attr("in", "SourceGraphic"),
+            attr("in2", "n"),
+            attr("scale", scale),
+            attr("xChannelSelector", "R"),
+            attr("yChannelSelector", "G"),
+        ], [])),
+    ])
+}
+
+/// SVG displacement filters and paper-grain overlays for the broadsheet aesthetic.
+pub fn sheet_ink() -> Vec<Node> {
+    let seeds: Vec<u64> = [7, 19, 31, 43]
+    let filters: Vec<Child> = Vec.with_capacity(5)
+    filters.push(el(ink_filter("bs-ink", 3, true)))
+    for i in 0..seeds.len() {
+        let id = if i == 0 { "bs-stamp-ink" } else { "bs-stamp-ink-${i + 1}" }
+        filters.push(el(ink_filter(id, seeds[i], false)))
+    }
+    [
+        h("svg", [
+            attr("width", "0"),
+            attr("height", "0"),
+            attr("class", "bs-ink-defs"),
+            attr("aria-hidden", "true"),
+        ], move filters),
+        h("div", [attr("class", "bs-ink-grain"), attr("aria-hidden", "true")], []),
+        h("div", [attr("class", "bs-ink-grain bs-ink-paper"), attr("aria-hidden", "true")], []),
+    ]
+}
+
+// Anton at 404px, [advance, left edge, right edge]. WATCH includes the WA and AT
+// kerning pairs. Use the same x stretch for both words as the blood-lang.org plate.
+priv fn ink_word(word: str, advance: f64, left: f64, right: f64, is_stamp: bool) -> Node {
+    let stretch = 1000.0 / 946.09
+    let cap = 347.19
+    let x = left * stretch - (if is_stamp { 52.0 } else { 0.0 })
+    let y = if is_stamp { -34.0 } else { 0.0 }
+    let width = (right - left) * stretch + (if is_stamp { 104.0 } else { 0.0 })
+    let height = cap - 2.0 * y
+    let xs = fmt_num(x)
+    let ys = fmt_num(y)
+    let ws = fmt_num(width)
+    let hs = fmt_num(height)
+    let letters = h("text", [
+        attr("x", "0"),
+        attr("y", fmt_num(cap)),
+        attr("textLength", fmt_num(advance * stretch)),
+        attr("lengthAdjust", "spacingAndGlyphs"),
+        attr("font-size", "404"),
+        attr("fill", if is_stamp { "#000" } else { "currentColor" }),
+    ], [txt(word)])
+    let children: Vec<Child> = if is_stamp {
+        [
+            el(h("defs", [], [
+                el(h("mask", [attr("id", "bs-watch-knockout")], [
+                    el(h("rect", [
+                        attr("x", xs),
+                        attr("y", ys),
+                        attr("width", ws),
+                        attr("height", hs),
+                        attr("fill", "#fff"),
+                    ], [])),
+                    el(move letters),
+                ])),
+            ])),
+            el(h("rect", [
+                attr("x", xs),
+                attr("y", ys),
+                attr("width", ws),
+                attr("height", hs),
+                attr("rx", "4"),
+                attr("fill", "currentColor"),
+                attr("mask", "url(#bs-watch-knockout)"),
+            ], [])),
+        ]
+    } else {
+        [el(move letters)]
+    }
+    let cls = if is_stamp { "bs-lockup-word bs-lockup-stamp" } else { "bs-lockup-word" }
+    h("svg", [
+        attr("class", cls),
+        attr("viewBox", "$xs $ys $ws $hs"),
+        attr("style", "aspect-ratio:$ws/$hs"),
+        attr("preserveAspectRatio", "none"),
+        attr("aria-hidden", "true"),
+    ], move children)
+}
+
+/// Renders the Blood Watch drop + Anton lockup linking to `${base}/`.
+pub fn brand(base: str) -> Node {
+    let href = if base.is_empty() { "/" } else { "$base/" }
+    h("a", [
+        attr("class", "bs-lockup"),
+        attr("href", href),
+        attr("aria-label", "Blood Watch"),
+    ], [
+        el(h("svg", [
+            attr("class", "bs-lockup-drop"),
+            attr("viewBox", "354 297.48 316 450.54"),
+            attr("fill", "currentColor"),
+            attr("aria-hidden", "true"),
+        ], [
+            el(h("path", [
+                attr("d", "M 494.75 307.36 A 20 20 0 0 1 529.25 307.36 L 648.24 510 A 158 158 0 1 1 375.76 510 Z"),
+            ], [])),
+        ])),
+        el(ink_word("BLOOD", 946.09, 15.39, 933.07, false)),
+        el(ink_word("WATCH", 1025.98, 5.33, 1010.59, true)),
+    ])
+}

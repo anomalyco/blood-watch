@@ -1,0 +1,2109 @@
+namespace cli
+
+/// Canonical core repository tracked by Blood Watch.
+pub const CORE_REPO: str = "anomalyco/blood"
+
+/// GitHub organization owning the core repository and sibling first-party repos.
+pub const CORE_ORG: str = "anomalyco"
+
+/// UTC date `anomalyco/blood` was created on GitHub.
+pub const LAUNCH_EPOCH: str = "2026-12-12"
+
+/// Maximum regular `.blood` blob size counted (16 MiB).
+pub const MAX_BLOB_BYTES: u64 = 16 * 1024 * 1024
+
+/// Snapshot and history JSON schema version.
+pub const SCHEMA_VERSION: u64 = 1
+
+/// Default maximum character length for cleaned repository descriptions.
+pub const DEFAULT_DESC_LIMIT: u64 = 180
+
+/// Error returned by the collector and its CLI argument parser.
+@derive(Eq, std.Show)
+pub enum CollectError {
+    Usage { msg: str }
+    Fail { msg: str }
+}
+
+/// Returns the human-readable message for a `CollectError`.
+pub fn CollectError.message(e: CollectError) -> str {
+    match e {
+        .Usage { msg } => msg.clone()
+        .Fail { msg } => msg.clone()
+    }
+}
+
+/// Parsed command-line options for `run_collect`.
+@derive(Eq, std.Show)
+pub struct CollectOpts {
+    pub skip_discovery: bool
+    pub max_code_pages: Option<u64>
+    pub tree_workers: u64
+    pub blob_workers: u64
+    pub dry_run: bool
+    pub data_dir: str
+    pub cache_dir: str
+    pub offline_from: Option<str>
+    pub show_help: bool
+}
+
+/// One GitHub search query and its maximum page count.
+@derive(Eq, std.Show)
+pub struct SearchQuery {
+    pub q: str
+    pub max_pages: u64
+}
+
+/// Returns the repository-search discovery queries in execution order.
+pub fn repo_queries() -> Vec<SearchQuery> {
+    [
+        SearchQuery { q: "topic:blood-lang is:public fork:false", max_pages: 10 },
+        SearchQuery { q: "topic:bloodlang is:public fork:false", max_pages: 5 },
+        SearchQuery { q: "topic:blood-language is:public fork:false", max_pages: 5 },
+        SearchQuery { q: "\"written in Blood\" created:>=2026-12-01 is:public fork:false", max_pages: 10 },
+        SearchQuery { q: "\"built with Blood\" created:>=2026-12-01 is:public fork:false", max_pages: 5 },
+        SearchQuery { q: "\"built in Blood\" created:>=2026-12-01 is:public fork:false", max_pages: 5 },
+        SearchQuery { q: "\"ported to Blood\" created:>=2026-12-01 is:public fork:false", max_pages: 5 },
+        SearchQuery { q: "\"blood-lang.org\" in:description,readme created:>=2026-12-01 is:public fork:false", max_pages: 10 },
+        SearchQuery { q: "\"anomalyco/blood\" in:description,readme created:>=2026-12-01 is:public fork:false", max_pages: 10 },
+        SearchQuery { q: "\"blood-lang\" in:description,readme created:>=2026-12-10 is:public fork:false", max_pages: 5 },
+        SearchQuery { q: "org:anomalyco is:public fork:false", max_pages: 5 },
+    ]
+}
+
+/// Returns the code-search discovery queries in execution order.
+pub fn code_queries() -> Vec<SearchQuery> {
+    [
+        SearchQuery { q: "filename:workspace.blood -repo:anomalyco/blood", max_pages: 10 },
+        SearchQuery { q: "filename:package.blood path:/ -repo:anomalyco/blood", max_pages: 10 },
+        SearchQuery { q: "filename:package.blood -repo:anomalyco/blood", max_pages: 5 },
+        SearchQuery { q: "namespace extension:blood -repo:anomalyco/blood", max_pages: 3 },
+    ]
+}
+
+/// Cached line-count and language-signal record for one non-binary `.blood` blob.
+///
+/// `sig`: `-1` = seeded (unverified), `0` = none, `1` = namespace header,
+/// `2` = manifest or namespace header plus Blood syntax.
+@derive(Eq, std.Show)
+pub struct BlobEntry {
+    pub canon: str
+    pub lines: u64
+    pub code_lines: u64
+    pub sig: i64
+}
+
+/// One kept `.blood` regular file entry inside a cached git tree.
+@derive(Eq, std.Show)
+pub struct TreeFile {
+    pub path: str
+    pub size: u64
+    pub oid: str
+}
+
+/// Cached recursive git tree record keyed by `owner/repo@oid`.
+@derive(Eq, std.Show)
+pub struct TreeEntry {
+    pub status: str
+    pub files: Vec<TreeFile>
+    pub ignored: u64
+    pub oversized: Option<u64>
+    pub error: Option<str>
+}
+
+/// Public, non-fork repository metadata retrieved from GitHub GraphQL (or reconstructed offline).
+@derive(Eq, std.Show)
+pub struct RepoMeta {
+    pub name: str
+    pub owner: str
+    pub owner_type: str
+    pub description: Option<str>
+    pub stars: u64
+    pub forks: u64
+    pub created_at: str
+    pub pushed_at: str
+    pub archived: bool
+    pub license: Option<str>
+    pub primary_language: Option<str>
+    pub other_bytes: u64
+    pub branch: str
+    pub oid: str
+}
+
+/// Parsed response from one GitHub search API page.
+@derive(Eq, std.Show)
+pub struct SearchPage {
+    pub total_count: u64
+    pub incomplete: bool
+    pub item_count: u64
+    pub repos: Vec<str>
+}
+
+/// Parsed `gh api -i` HTTP response headers (lowercased keys) and body.
+pub struct HttpResponse {
+    pub headers: Map<str, str>
+    pub body: str
+}
+
+/// Result of parsing one `git cat-file --batch` object frame from a byte buffer.
+@derive(Eq, std.Show)
+pub enum CatFileFrame {
+    NeedMore
+    Ok { data_start: u64, data_end: u64, consumed: u64 }
+    Err { msg: str }
+}
+
+/// Parsed stargazer page summary `[first_at, last_at, length]`.
+@derive(Eq, std.Show)
+pub struct StarPage {
+    pub first: str
+    pub last: Option<str>
+    pub count: u64
+}
+
+/// Returns usage text for the `collect` subcommand.
+pub fn collect_usage() -> str {
+    let s = "usage: collect [options]\n"
+    s.push("  --skip-discovery        Only refresh already-known repos\n")
+    s.push("  --max-code-pages <N>    Cap pages per code-search query\n")
+    s.push("  --tree-workers <N>      Concurrent git tree fetches (default: 6)\n")
+    s.push("  --blob-workers <N>      Concurrent git blob fetches (default: 4)\n")
+    s.push("  --dry-run               Do not write data output files\n")
+    s.push("  --data-dir <dir>        Output data directory (default: DATA_DIR or data)\n")
+    s.push("  --cache-dir <dir>       Cache directory (default: CACHE_DIR or .local/cache)\n")
+    s.push("  --offline-from <file>   Rebuild snapshot from cached trees/blobs and a latest.json\n")
+    s.push("  -h, --help              Show this help\n")
+    s
+}
+
+priv fn parse_pos_u64(flag: str, raw: str, allow_zero: bool) -> u64 fails { CollectError } {
+    let n = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } => fail .Usage { msg: "invalid integer for $flag: $raw" }
+        std.Overflow { .. } => fail .Usage { msg: "integer overflow for $flag: $raw" }
+    }
+    if !allow_zero && n == 0 {
+        fail .Usage { msg: "$flag must be at least 1" }
+    }
+    n
+}
+
+priv fn take_flag_value(args: [str], mut i: u64, flag: str, inline: Option<str>) -> str fails { CollectError } {
+    if inline is .Some(v) {
+        return v.clone()
+    }
+    if i + 1 >= args.len() {
+        fail .Usage { msg: "missing value for $flag" }
+    }
+    i += 1
+    args[i].clone()
+}
+
+/// Parses CLI arguments for `run_collect`.
+pub fn parse_collect_args(args: [str], default_data_dir: str, default_cache_dir: str) -> CollectOpts fails { CollectError } {
+    let opts = CollectOpts {
+        skip_discovery: false,
+        max_code_pages: .None,
+        tree_workers: 6,
+        blob_workers: 4,
+        dry_run: false,
+        data_dir: default_data_dir.clone(),
+        cache_dir: default_cache_dir.clone(),
+        offline_from: .None,
+        show_help: false,
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        let eq = arg.find("=") ?? arg.len()
+        let has_eq = arg.starts_with("--") && eq < arg.len()
+        let flag = if has_eq { arg[0..eq].clone() } else { arg.clone() }
+        let inline: Option<str> = if has_eq { .Some(arg[(eq + 1)..arg.len()].clone()) } else { .None }
+
+        if flag == "-h" || flag == "--help" {
+            opts.show_help = true
+        } else if flag == "--skip-discovery" {
+            if has_eq { fail .Usage { msg: "--skip-discovery does not take a value" } }
+            opts.skip_discovery = true
+        } else if flag == "--dry-run" {
+            if has_eq { fail .Usage { msg: "--dry-run does not take a value" } }
+            opts.dry_run = true
+        } else if flag == "--max-code-pages" {
+            let v = take_flag_value(args, mut i, flag, inline)?
+            opts.max_code_pages = .Some(parse_pos_u64(flag, v, true)?)
+        } else if flag == "--tree-workers" {
+            let v = take_flag_value(args, mut i, flag, inline)?
+            opts.tree_workers = parse_pos_u64(flag, v, false)?
+        } else if flag == "--blob-workers" {
+            let v = take_flag_value(args, mut i, flag, inline)?
+            opts.blob_workers = parse_pos_u64(flag, v, false)?
+        } else if flag == "--data-dir" {
+            let v = take_flag_value(args, mut i, flag, inline)?
+            if v.is_empty() { fail .Usage { msg: "--data-dir must not be empty" } }
+            opts.data_dir = v
+        } else if flag == "--cache-dir" {
+            let v = take_flag_value(args, mut i, flag, inline)?
+            if v.is_empty() { fail .Usage { msg: "--cache-dir must not be empty" } }
+            opts.cache_dir = v
+        } else if flag == "--offline-from" {
+            let v = take_flag_value(args, mut i, flag, inline)?
+            if v.is_empty() { fail .Usage { msg: "--offline-from must not be empty" } }
+            opts.offline_from = .Some(v)
+        } else {
+            fail .Usage { msg: "unknown argument: $arg" }
+        }
+        i += 1
+    }
+    opts
+}
+
+priv fn is_repo_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') ||
+        (b >= 'a' && b <= 'z') ||
+        (b >= '0' && b <= '9') ||
+        b == '.' || b == '_' || b == '-'
+}
+
+/// Validates an `owner/repo` string against `^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`.
+pub fn is_valid_repo(s: str) -> bool {
+    let len = s.len()
+    if len < 3 {
+        return false
+    }
+    let slash_count: u64 = 0
+    let slash_pos: u64 = 0
+    for i in 0..len {
+        let b = s.byte(i)
+        if b == '/' {
+            slash_count += 1
+            slash_pos = i
+            if slash_count > 1 {
+                return false
+            }
+        } else if !is_repo_char(b) {
+            return false
+        }
+    }
+    slash_count == 1 && slash_pos > 0 && slash_pos + 1 < len
+}
+
+/// Validates a lowercase hex git object ID (40-char SHA-1 or 64-char SHA-256).
+pub fn is_valid_oid(s: str) -> bool {
+    let len = s.len()
+    if len != 40 && len != 64 {
+        return false
+    }
+    for i in 0..len {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Truncates `s` to at most `max_chars` Unicode scalar values without splitting UTF-8.
+pub fn truncate_chars(s: str, max_chars: u64) -> str {
+    let out = std.text.with_capacity(if s.len() < max_chars { s.len() } else { max_chars })
+    let count: u64 = 0
+    for c in s.chars() {
+        if count >= max_chars {
+            break
+        }
+        std.text.push_scalar(mut out, c)
+        count += 1
+    }
+    out
+}
+
+priv fn is_ignored_dir(d: str) -> bool {
+    d == ".blood" || d == ".git" || d == "node_modules" ||
+        d == "target" || d == ".cache" || d == ".wrangler"
+}
+
+priv fn is_vendor_dir(d: str) -> bool {
+    d == "vendor" || d == "vendored" || d == "third_party" ||
+        d == "third-party" || d == "thirdparty" || d == "external" || d == "deps"
+}
+
+priv fn is_test_dir(d: str) -> bool {
+    d == "test" || d == "tests" || d == "__tests__"
+}
+
+priv fn is_gen_dir(d: str) -> bool {
+    d == "gen" || d == "generated" || d == "__generated__"
+}
+
+/// Classifies a repository-relative `.blood` path, returning `.None` for ignored paths.
+pub fn classify_path(path: str) -> Option<core.FileKind> {
+    let len = path.len()
+    let parts: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= len {
+        if i == len || path.byte(i) == '/' {
+            if i > start {
+                parts.push((start, i))
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if parts.is_empty() {
+        return .None
+    }
+    let last_idx = parts.len() - 1
+    let bp = parts[last_idx]
+    let base = path[bp.0..bp.1]
+    if base == ".blood" || !base.ends_with(".blood") {
+        return .None
+    }
+
+    let has_vendor = false
+    let has_test = false
+    let has_gen = false
+    for di in 0..last_idx {
+        let dp = parts[di]
+        let d = core.ascii_lower(path[dp.0..dp.1].clone())
+        if is_ignored_dir(d) {
+            return .None
+        }
+        if is_vendor_dir(d) {
+            has_vendor = true
+        }
+        if is_test_dir(d) {
+            has_test = true
+        }
+        if is_gen_dir(d) {
+            has_gen = true
+        }
+    }
+    if has_vendor {
+        return .Some(.Vendor)
+    }
+    let low_base = core.ascii_lower(path[bp.0..bp.1].clone())
+    if low_base.ends_with("_tests.blood") ||
+        low_base.ends_with("_test.blood") ||
+        low_base == "test.blood" ||
+        low_base == "tests.blood" ||
+        has_test
+    {
+        return .Some(.Test)
+    }
+    if low_base.ends_with(".gen.blood") ||
+        low_base.ends_with("_generated.blood") ||
+        has_gen
+    {
+        return .Some(.Generated)
+    }
+    .Some(.Source)
+}
+
+/// Returns the final non-empty `/`-separated component of `path` (like `pathlib.PurePosixPath.name`).
+priv fn path_basename(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 {
+        return ""
+    }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' {
+        start -= 1
+    }
+    path[start..end].clone()
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn skip_ascii_ws(data: [u8], from: u64) -> u64 {
+    let i = from
+    let n = data.len()
+    while i < n && is_ascii_ws(data[i]) {
+        i += 1
+    }
+    i
+}
+
+priv fn match_lit(data: [u8], at: u64, lit: str) -> bool {
+    let m = lit.len()
+    if at + m > data.len() {
+        return false
+    }
+    for j in 0..m {
+        if data[at + j] != lit.byte(j) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_manifest_at(data: [u8], p: u64) -> bool {
+    let after: u64 = if match_lit(data, p, "Package") {
+        p + 7
+    } else if match_lit(data, p, "Workspace") {
+        p + 9
+    } else {
+        return false
+    }
+    let q = skip_ascii_ws(data, after)
+    q < data.len() && data[q] == '{'
+}
+
+priv fn check_namespace_at(data: [u8], p: u64) -> bool {
+    if !match_lit(data, p, "namespace") {
+        return false
+    }
+    let after = p + 9
+    let q = skip_ascii_ws(data, after)
+    q > after && q < data.len() && is_ident_start(data[q])
+}
+
+priv fn check_fn_at(data: [u8], p: u64) -> bool {
+    let cur = p
+    if match_lit(data, cur, "pub") {
+        let q = skip_ascii_ws(data, cur + 3)
+        if q == cur + 3 {
+            return false
+        }
+        cur = q
+    } else if match_lit(data, cur, "priv") {
+        let q = skip_ascii_ws(data, cur + 4)
+        if q == cur + 4 {
+            return false
+        }
+        cur = q
+    }
+    if !match_lit(data, cur, "fn") {
+        return false
+    }
+    let after = cur + 2
+    let q = skip_ascii_ws(data, after)
+    q > after && q < data.len() && is_ident_start(data[q])
+}
+
+priv fn has_inline_syntax(data: [u8]) -> bool {
+    let n = data.len()
+    for i in 0..n {
+        let b = data[i]
+        if b == '@' && match_lit(data, i, "@derive(") {
+            return true
+        }
+        if (b == 'n' || b == 'f') && (i == 0 || !is_word_byte(data[i - 1])) {
+            if (b == 'n' && match_lit(data, i, "needs")) || (b == 'f' && match_lit(data, i, "fails")) {
+                let q = skip_ascii_ws(data, i + 5)
+                if q < n && data[q] == '{' {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Computes `(canon_sha1, physical_lines, code_lines, sig_flag)` for a raw blob,
+/// returning `.None` if the blob contains a NUL byte (binary).
+pub fn count_blob(data: [u8]) -> Option<BlobEntry> {
+    let n = data.len()
+    for i in 0..n {
+        if data[i] == 0 {
+            return .None
+        }
+    }
+
+    let h = std.crypto.Sha1.new()
+    let hdr = std.bytes.Bytes.with_capacity(32)
+    hdr.push_str("blob ")
+    hdr.push_u64(n)
+    hdr.push_byte(0)
+    h.update(hdr.view_of())
+    h.update(data)
+    let digest = h.finish()
+    let canon = core.hex_lower(digest)
+
+    let newlines: u64 = 0
+    let code: u64 = 0
+    let has_manifest = false
+    let has_header = false
+    let has_fn = false
+
+    let line_start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || data[i] == '\n' {
+            if i < n {
+                newlines += 1
+            }
+            let s = line_start
+            while s < i && is_ascii_ws(data[s]) {
+                s += 1
+            }
+            if s < i {
+                let is_comment = s + 1 < i && data[s] == '/' && data[s + 1] == '/'
+                if !is_comment {
+                    code += 1
+                }
+            }
+            if !has_manifest {
+                let p = skip_ascii_ws(data, line_start)
+                if p < n {
+                    if check_manifest_at(data, p) {
+                        has_manifest = true
+                    } else {
+                        if !has_header && check_namespace_at(data, p) {
+                            has_header = true
+                        }
+                        if !has_fn && check_fn_at(data, p) {
+                            has_fn = true
+                        }
+                    }
+                }
+            }
+            line_start = i + 1
+        }
+        i += 1
+    }
+
+    let lines = newlines + (if n > 0 && data[n - 1] != '\n' { 1 } else { 0 })
+    let sig: i64 = if has_manifest {
+        2
+    } else if has_header {
+        if has_fn || has_inline_syntax(data) { 2 } else { 1 }
+    } else {
+        0
+    }
+    .Some(BlobEntry { canon, lines, code_lines: code, sig })
+}
+
+priv fn is_py_ws_or_ctrl(c: u32) -> bool {
+    c <= 0x20 || c == 0x7F || c == 0x85 || c == 0xA0 || c == 0x1680 ||
+        (c >= 0x2000 && c <= 0x200A) ||
+        c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// Replaces control characters with spaces, collapses Unicode whitespace, and
+/// truncates to `limit` Unicode scalar values using a trailing ellipsis (`…`).
+pub fn clean_description(text: Option<str>, limit: u64) -> str {
+    let .Some(raw) = text else { return "" }
+    if raw.is_empty() {
+        return ""
+    }
+    let scalars: Vec<std.text.Char> = []
+    let space: std.text.Char = 0x20
+    let pending_space = false
+    for c in raw.chars() {
+        if is_py_ws_or_ctrl(c) {
+            if !scalars.is_empty() {
+                pending_space = true
+            }
+        } else {
+            if pending_space {
+                scalars.push(space)
+                pending_space = false
+            }
+            scalars.push(c)
+        }
+    }
+    if scalars.is_empty() {
+        return ""
+    }
+    let out = std.text.with_capacity(raw.len() + 3)
+    if scalars.len() > limit {
+        if limit == 0 {
+            return ""
+        }
+        let keep = limit - 1
+        while keep > 0 && scalars[keep - 1] == 0x20 {
+            keep -= 1
+        }
+        for i in 0..keep {
+            std.text.push_scalar(mut out, scalars[i])
+        }
+        out.push("…")
+    } else {
+        for c in scalars {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+/// Returns the ownership group (`core`, `anomaly`, or `community`) of `owner/repo`.
+pub fn repo_group(name: str) -> core.RepoGroup {
+    let low = core.ascii_lower(name)
+    if low == CORE_REPO {
+        .Core
+    } else if low.starts_with("anomalyco/") {
+        .Anomaly
+    } else {
+        .Community
+    }
+}
+
+/// Confirms at least one non-ignored `.blood` file in `files` is genuinely Blood.
+pub fn is_verified_blood_repo(files: [TreeFile], blobs: Map<str, Option<BlobEntry>>) -> bool {
+    let has_manifest_name = for f in files {
+        let base = path_basename(f.path)
+        if base == "package.blood" || base == "workspace.blood" {
+            break true
+        }
+    } else {
+        false
+    }
+    let max_sig: i64 = 0
+    let has_seeded = false
+    for f in files {
+        if blobs.get_view(f.oid) is .Some(slot) {
+            if slot is .Some(entry) {
+                if entry.sig == -1 {
+                    has_seeded = true
+                } else if entry.sig > max_sig {
+                    max_sig = entry.sig
+                }
+                if max_sig >= 2 {
+                    return true
+                }
+            }
+        }
+    }
+    has_manifest_name && (max_sig >= 1 || has_seeded)
+}
+
+/// Computes `round(blood_bytes / (blood_bytes + other_bytes), 3)` with round-half-to-even,
+/// returning `1.0` when both counts are zero.
+pub fn round_blood_share(blood_bytes: u64, other_bytes: u64) -> f64 {
+    let denom = blood_bytes + other_bytes
+    if denom == 0 {
+        return 1.0
+    }
+    let ratio = blood_bytes.to_f64() / denom.to_f64()
+    let s = ""
+    std.text.push_f64_ties_even(mut s, ratio, 3)
+    std.num.parse_f64(s) catch {
+        std.Malformed { .. } => std.f64.round_ties_even(ratio * 1000.0) / 1000.0
+    }
+}
+
+priv fn group_rank(g: core.RepoGroup) -> u64 {
+    match g {
+        .Core => 0
+        .Anomaly => 1
+        .Community => 2
+    }
+}
+
+priv fn group_peer_prio(g: core.RepoGroup) -> u64 {
+    match g {
+        .Core => 2
+        .Anomaly => 1
+        .Community => 0
+    }
+}
+
+priv fn kind_priority(k: core.FileKind) -> u64 {
+    match k {
+        .Source => 0
+        .Test => 1
+        .Generated => 2
+        .Vendor => 3
+    }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn core_area_bucket(path: str) -> str {
+    let slash = path.find("/") ?? path.len()
+    if slash == path.len() {
+        return "other"
+    }
+    let top = path[0..slash]
+    if top == "compiler" || top == "pkg" || top == "std" ||
+        top == "apps" || top == "tools" || top == "bench"
+    {
+        top.clone()
+    } else {
+        "other"
+    }
+}
+
+priv struct ResolvedFile {
+    pub path: str
+    pub kind: core.FileKind
+    pub size: u64
+    pub canon: str
+    pub lines: u64
+    pub code: u64
+}
+
+priv struct ValidRepo {
+    pub name: str
+    pub name_lower: str
+    pub group: core.RepoGroup
+    pub meta: RepoMeta
+    pub files: Vec<ResolvedFile>
+}
+
+@derive(Copy)
+priv struct GlobalBlob {
+    pub lines: u64
+    pub code: u64
+    pub group: core.RepoGroup
+    pub kind: core.FileKind
+    pub first_repo: u32
+    /// `std.u32.MAX` when only `first_repo` contains this blob; otherwise index into `shared_lists`.
+    pub shared_idx: u32
+}
+
+priv fn add_group_blob(mut g: core.Groups, grp: core.RepoGroup, lines: u64, code: u64) {
+    match grp {
+        .Core => {
+            g.core.files += 1
+            g.core.lines += lines
+            g.core.code_lines += code
+        }
+        .Anomaly => {
+            g.anomaly.files += 1
+            g.anomaly.lines += lines
+            g.anomaly.code_lines += code
+        }
+        .Community => {
+            g.community.files += 1
+            g.community.lines += lines
+            g.community.code_lines += code
+        }
+    }
+}
+
+priv fn add_group_repo(mut g: core.Groups, grp: core.RepoGroup) {
+    match grp {
+        .Core => { g.core.repos += 1 }
+        .Anomaly => { g.anomaly.repos += 1 }
+        .Community => { g.community.repos += 1 }
+    }
+}
+
+priv fn add_kind_blob(mut k: core.Kinds, kind: core.FileKind, lines: u64, code: u64) {
+    match kind {
+        .Source => {
+            k.source.files += 1
+            k.source.lines += lines
+            k.source.code_lines += code
+        }
+        .Test => {
+            k.r#test.files += 1
+            k.r#test.lines += lines
+            k.r#test.code_lines += code
+        }
+        .Generated => {
+            k.generated.files += 1
+            k.generated.lines += lines
+            k.generated.code_lines += code
+        }
+        .Vendor => {
+            k.vendor.files += 1
+            k.vendor.lines += lines
+            k.vendor.code_lines += code
+        }
+    }
+}
+
+/// Assembles a self-consistent public snapshot with exact blob deduplication.
+pub fn build_snapshot(
+    captured_at: str,
+    meta: Map<str, RepoMeta>,
+    trees: Map<str, TreeEntry>,
+    blobs: Map<str, Option<BlobEntry>>,
+    star_curve: [core.StarPoint],
+    releases: [core.ReleaseEntry],
+    excluded_truncated: u64,
+    excluded_errors: u64,
+) -> core.Snapshot fails { CollectError } {
+    if captured_at.len() < 10 {
+        fail .Fail { msg: "invalid captured_at timestamp: $captured_at" }
+    }
+    let date_utc = captured_at[0..10].clone()
+
+    let valid: Vec<ValidRepo> = []
+    let ignored_cache_files: u64 = 0
+    let oversized_files: u64 = 0
+    let meta_keys = meta.keys_view()
+    let meta_vals = meta.values_view()
+    for mi in 0..meta_keys.len() {
+        let name = meta_keys[mi]
+        let m = meta_vals[mi]
+        let key = "$name@${m.oid}"
+        let .Some(t) = trees.get_view(key) else { continue }
+        if t.status != "ok" {
+            continue
+        }
+        ignored_cache_files += t.ignored
+        oversized_files += t.oversized ?? 0
+        if t.files.is_empty() {
+            continue
+        }
+        let name_lower = core.ascii_lower(name)
+        if name_lower != CORE_REPO && !is_verified_blood_repo(t.files.view_of(), blobs) {
+            continue
+        }
+        let resolved: Vec<ResolvedFile> = Vec.with_capacity(t.files.len())
+        for tf in t.files {
+            let .Some(slot) = blobs.get_view(tf.oid) else { continue }
+            let .Some(b) = slot else { continue }
+            let .Some(kind) = classify_path(tf.path) else { continue }
+            resolved.push(ResolvedFile {
+                path: tf.path.clone(),
+                kind,
+                size: tf.size,
+                canon: b.canon.clone(),
+                lines: b.lines,
+                code: b.code_lines,
+            })
+        }
+        if !resolved.is_empty() {
+            valid.push(ValidRepo {
+                name: name.clone(),
+                name_lower,
+                group: repo_group(name),
+                meta: m.clone(),
+                files: resolved,
+            })
+        }
+    }
+
+    // Canonical group-attribution order: core -> anomaly -> community, then createdAt, then name.lower().
+    valid.sort_by { a, b =>
+        let g = cmp_u64(group_rank(a.group), group_rank(b.group))
+        if g is .Equal {
+            let c = std.text.cmp(a.meta.created_at, b.meta.created_at)
+            if c is .Equal {
+                std.text.cmp(a.name_lower, b.name_lower)
+            } else {
+                c
+            }
+        } else {
+            g
+        }
+    }
+
+    // Pass 1: assign each distinct blob to its earliest group, best (non-vendor) kind,
+    // and deduplicated list of containing repo indices (unique blobs allocate no Vec).
+    let seen_global: Map<str, GlobalBlob> = Map.with_capacity(blobs.len() + 16)
+    let shared_lists: Vec<Vec<u32>> = []
+    let n_valid = valid.len()
+    for ri in 0..n_valid {
+        let ri32 = ri.to_u32()
+        let grp = valid[ri].group
+        for f in valid[ri].files {
+            if seen_global.index_of_str_opt(f.canon) is .Some(idx) {
+                let prev = seen_global.values_view()[idx]
+                if prev.lines != f.lines || prev.code != f.code {
+                    fail .Fail { msg: "inconsistent blob count for ${f.canon}" }
+                }
+                let best_kind = if kind_priority(f.kind) < kind_priority(prev.kind) { f.kind } else { prev.kind }
+                let sidx = prev.shared_idx
+                if sidx == std.u32.MAX {
+                    if prev.first_repo != ri32 {
+                        let new_idx = shared_lists.len().to_u32()
+                        shared_lists.push([prev.first_repo, ri32])
+                        sidx = new_idx
+                    }
+                } else {
+                    let li = sidx.to_u64()
+                    let list_len = shared_lists[li].len()
+                    if shared_lists[li][list_len - 1] != ri32 {
+                        shared_lists[li].push(ri32)
+                    }
+                }
+                if best_kind != prev.kind || sidx != prev.shared_idx {
+                    let updated = GlobalBlob {
+                        lines: prev.lines,
+                        code: prev.code,
+                        group: prev.group,
+                        kind: best_kind,
+                        first_repo: prev.first_repo,
+                        shared_idx: sidx,
+                    }
+                    seen_global.with_value_mut(idx) { mut v => v = updated }
+                }
+            } else {
+                seen_global.insert(f.canon.clone(), GlobalBlob {
+                    lines: f.lines,
+                    code: f.code,
+                    group: grp,
+                    kind: f.kind,
+                    first_repo: ri32,
+                    shared_idx: std.u32.MAX,
+                })
+            }
+        }
+    }
+
+    let zero_g = core.GroupTotals { repos: 0, files: 0, lines: 0, code_lines: 0 }
+    let groups = core.Groups { core: zero_g, anomaly: zero_g, community: zero_g }
+    let zero_k = core.KindTotals { files: 0, lines: 0, code_lines: 0 }
+    let kinds = core.Kinds { source: zero_k, r#test: zero_k, generated: zero_k, vendor: zero_k }
+
+    let total_files = seen_global.len()
+    let total_lines: u64 = 0
+    let total_code: u64 = 0
+    for gb in seen_global.values_view() {
+        total_lines += gb.lines
+        total_code += gb.code
+        add_group_blob(mut groups, gb.group, gb.lines, gb.code)
+        add_kind_blob(mut kinds, gb.kind, gb.lines, gb.code)
+    }
+
+    let gross_files: u64 = 0
+    let gross_lines: u64 = 0
+    let gross_code: u64 = 0
+    let repos_out: Vec<core.RepoEntry> = Vec.with_capacity(n_valid)
+    let owners: Set<str> = Set.new()
+    let community_owners: Set<str> = Set.new()
+    let core_dirs: Map<str, core.KindTotals> = Map.new()
+    let created_by_day: Map<str, u64> = Map.new()
+    let pre_launch_repos: u64 = 0
+
+    // Reusable dense peer-line accumulator indexed by `valid` position.
+    let peer_lines: Vec<u64> = Vec.with_capacity(n_valid)
+    for _ in 0..n_valid {
+        peer_lines.push(0)
+    }
+    let peer_seen: Vec<bool> = Vec.with_capacity(n_valid)
+    for _ in 0..n_valid {
+        peer_seen.push(false)
+    }
+    let touched: Vec<u32> = []
+
+    for ri in 0..n_valid {
+        let ri32 = ri.to_u32()
+        let vr = valid[ri]
+        let grp = vr.group
+        add_group_repo(mut groups, grp)
+        let owner_low = core.ascii_lower(vr.meta.owner)
+        let _ = owners.insert(owner_low.clone())
+        if grp == .Community {
+            let _ = community_owners.insert(owner_low)
+        }
+
+        let r_lines: u64 = 0
+        let r_code: u64 = 0
+        let r_bytes: u64 = 0
+        let r_test: u64 = 0
+        let r_vendor: u64 = 0
+        let r_gen: u64 = 0
+        let r_shared: u64 = 0
+        let r_shared_anom: u64 = 0
+        touched.clear()
+
+        for f in vr.files {
+            r_lines += f.lines
+            r_code += f.code
+            r_bytes += f.size
+            match f.kind {
+                .Test => { r_test += f.lines }
+                .Vendor => { r_vendor += f.lines }
+                .Generated => { r_gen += f.lines }
+                .Source => {}
+            }
+            if seen_global.get_view(f.canon) is .Some(gb) {
+                if gb.shared_idx != std.u32.MAX {
+                    r_shared += f.lines
+                    let peers = shared_lists[gb.shared_idx.to_u64()]
+                    let hits_anom = false
+                    for p32 in peers {
+                        if p32 != ri32 {
+                            let pi = p32.to_u64()
+                            let pg = valid[pi].group
+                            if pg == .Core || pg == .Anomaly {
+                                hits_anom = true
+                            }
+                            if !peer_seen[pi] {
+                                peer_seen[pi] = true
+                                touched.push(p32)
+                            }
+                            peer_lines[pi] += f.lines
+                        }
+                    }
+                    if hits_anom {
+                        r_shared_anom += f.lines
+                    }
+                }
+            }
+            if grp == .Core {
+                let bucket = core_area_bucket(f.path)
+                let prev = core_dirs.lookup(bucket) ?? zero_k
+                core_dirs.insert(bucket, core.KindTotals {
+                    files: prev.files + 1,
+                    lines: prev.lines + f.lines,
+                    code_lines: prev.code_lines + f.code,
+                })
+            }
+        }
+
+        gross_files += vr.files.len()
+        gross_lines += r_lines
+        gross_code += r_code
+
+        let shared_with: Option<str> = .None
+        if !touched.is_empty() {
+            let has_anom_peer = false
+            if grp == .Community {
+                for p32 in touched {
+                    let pg = valid[p32.to_u64()].group
+                    if pg == .Core || pg == .Anomaly {
+                        has_anom_peer = true
+                        break
+                    }
+                }
+            }
+            let use_anom = grp == .Community && has_anom_peer && r_shared_anom.to_f64() >= r_lines.to_f64() * 0.4
+            let best_idx: Option<u64> = .None
+            for p32 in touched {
+                let pi = p32.to_u64()
+                let pg = valid[pi].group
+                if use_anom && pg == .Community {
+                    continue
+                }
+                if best_idx is .Some(bi) {
+                    let pl = peer_lines[pi]
+                    let bl = peer_lines[bi]
+                    let better = if pl != bl {
+                        pl > bl
+                    } else {
+                        let pp = group_peer_prio(pg)
+                        let bp = group_peer_prio(valid[bi].group)
+                        if pp != bp {
+                            pp > bp
+                        } else {
+                            let ps = valid[pi].meta.stars
+                            let bs = valid[bi].meta.stars
+                            if ps != bs {
+                                ps > bs
+                            } else {
+                                // Deterministic tie-break (Python's set order is hash-seeded).
+                                let lc = std.text.cmp(valid[pi].name_lower, valid[bi].name_lower)
+                                if lc is .Equal {
+                                    std.text.cmp(valid[pi].name, valid[bi].name) is .Less
+                                } else {
+                                    lc is .Less
+                                }
+                            }
+                        }
+                    }
+                    if better {
+                        best_idx = .Some(pi)
+                    }
+                } else {
+                    best_idx = .Some(pi)
+                }
+            }
+            if r_shared > 0 {
+                if best_idx is .Some(bi) {
+                    shared_with = .Some(valid[bi].name.clone())
+                }
+            }
+            for p32 in touched {
+                let pi = p32.to_u64()
+                peer_lines[pi] = 0
+                peer_seen[pi] = false
+            }
+        }
+
+        let other_bytes = vr.meta.other_bytes
+        let blood_share = round_blood_share(r_bytes, other_bytes)
+        let created_at = vr.meta.created_at.clone()
+        let created_day = if created_at.len() >= 10 { created_at[0..10].clone() } else { created_at.clone() }
+        if std.text.cmp(created_day, LAUNCH_EPOCH) is .Less {
+            pre_launch_repos += 1
+        } else {
+            let prev_c = created_by_day.lookup(created_day) ?? 0
+            created_by_day.insert(created_day, prev_c + 1)
+        }
+
+        let lic: Option<str> = match vr.meta.license {
+            .Some(spdx) => if spdx == "NOASSERTION" || spdx.is_empty() { .None } else { .Some(spdx.clone()) }
+            .None => .None
+        }
+        let owner_type = if vr.meta.owner_type.is_empty() { "User" } else { vr.meta.owner_type.clone() }
+        let branch = if vr.meta.branch.is_empty() { "main" } else { vr.meta.branch.clone() }
+
+        repos_out.push(core.RepoEntry {
+            name: vr.name.clone(),
+            group: grp,
+            owner: vr.meta.owner.clone(),
+            owner_type,
+            description: clean_description(vr.meta.description, DEFAULT_DESC_LIMIT),
+            commit: vr.meta.oid.clone(),
+            branch,
+            files: vr.files.len(),
+            lines: r_lines,
+            code_lines: r_code,
+            test_lines: r_test,
+            vendor_lines: r_vendor,
+            generated_lines: r_gen,
+            shared_lines: r_shared,
+            shared_with_anomaly: r_shared_anom,
+            shared_with,
+            blood_bytes: r_bytes,
+            other_bytes,
+            blood_share,
+            other_language: vr.meta.primary_language.clone(),
+            stars: vr.meta.stars,
+            forks: vr.meta.forks,
+            created_at,
+            pushed_at: vr.meta.pushed_at.clone(),
+            archived: vr.meta.archived,
+            license: lic,
+        })
+    }
+
+    repos_out.sort_by { a, b =>
+        let lc = cmp_u64(b.lines, a.lines)
+        if lc is .Equal {
+            std.text.cmp(core.ascii_lower(a.name), core.ascii_lower(b.name))
+        } else {
+            lc
+        }
+    }
+
+    // Continuous daily repo-creation series from LAUNCH_EPOCH through date_utc.
+    let daily_repos: Vec<core.DailyRepoCreation> = []
+    let running: u64 = 0
+    let cur = LAUNCH_EPOCH.clone()
+    while !(std.text.cmp(cur, date_utc) is .Greater) {
+        let n = created_by_day.lookup(cur) ?? 0
+        running += n
+        let partial = cur == date_utc
+        daily_repos.push(core.DailyRepoCreation {
+            date: cur.clone(),
+            created: n,
+            cumulative: running,
+            partial,
+        })
+        let next = core.add_days_iso(cur, 1)
+        if next == cur {
+            break
+        }
+        cur = next
+    }
+
+    // Internal consistency invariants matching collect.py.
+    let g_lines = groups.core.lines + groups.anomaly.lines + groups.community.lines
+    let g_code = groups.core.code_lines + groups.anomaly.code_lines + groups.community.code_lines
+    let g_files = groups.core.files + groups.anomaly.files + groups.community.files
+    let g_repos = groups.core.repos + groups.anomaly.repos + groups.community.repos
+    let k_lines = kinds.source.lines + kinds.r#test.lines + kinds.generated.lines + kinds.vendor.lines
+    if total_lines != g_lines || total_code != g_code || total_files != g_files ||
+        total_lines != k_lines || repos_out.len() != g_repos
+    {
+        fail .Fail { msg: "snapshot totals failed internal consistency check" }
+    }
+
+    let core_idx_opt: Option<u64> = .None
+    for i in 0..repos_out.len() {
+        if repos_out[i].group == .Core {
+            core_idx_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(core_idx) = core_idx_opt else {
+        fail .Fail { msg: "core repository anomalyco/blood missing from snapshot" }
+    }
+
+    // Keep core star count and the final star-curve point consistent.
+    let curve: Vec<core.StarPoint> = Vec.with_capacity(star_curve.len() + 1)
+    for pt in star_curve {
+        curve.push(pt.clone())
+    }
+    let core_stars = repos_out[core_idx].stars
+    if !curve.is_empty() && curve[curve.len() - 1].stars > core_stars {
+        core_stars = curve[curve.len() - 1].stars
+        repos_out[core_idx].stars = core_stars
+    } else if curve.is_empty() || curve[curve.len() - 1].stars < core_stars {
+        curve.push(core.StarPoint { at: captured_at.clone(), stars: core_stars })
+    }
+
+    let blood_first_repos: u64 = 0
+    for r in repos_out {
+        if r.blood_share >= 0.5 {
+            blood_first_repos += 1
+        }
+    }
+
+    let areas: Vec<core.CoreArea> = Vec.with_capacity(core_dirs.len())
+    let cd_keys = core_dirs.keys_view()
+    let cd_vals = core_dirs.values_view()
+    for i in 0..cd_keys.len() {
+        areas.push(core.CoreArea {
+            name: cd_keys[i].clone(),
+            files: cd_vals[i].files,
+            lines: cd_vals[i].lines,
+            code_lines: cd_vals[i].code_lines,
+        })
+    }
+    areas.sort_by { a, b =>
+        let lc = cmp_u64(b.lines, a.lines)
+        if lc is .Equal { std.text.cmp(a.name, b.name) } else { lc }
+    }
+
+    let rels: Vec<core.ReleaseEntry> = Vec.with_capacity(releases.len())
+    for r in releases {
+        rels.push(r.clone())
+    }
+
+    let core_commit = repos_out[core_idx].commit.clone()
+    let core_forks = repos_out[core_idx].forks
+    let core_lines = repos_out[core_idx].lines
+    let core_code_lines = repos_out[core_idx].code_lines
+    let core_files = repos_out[core_idx].files
+
+    core.Snapshot {
+        schema_version: SCHEMA_VERSION,
+        date: date_utc,
+        captured_at: captured_at.clone(),
+        totals: core.Totals {
+            repos: repos_out.len(),
+            owners: owners.len(),
+            community_owners: community_owners.len(),
+            files: total_files,
+            lines: total_lines,
+            code_lines: total_code,
+            gross_files,
+            gross_lines,
+            gross_code_lines: gross_code,
+            duplicate_files: gross_files - total_files,
+            duplicate_lines: gross_lines - total_lines,
+            pre_launch_repos,
+            new_repos_since_launch: running,
+            blood_first_repos,
+            core_stars,
+            core_forks,
+        },
+        groups,
+        kinds,
+        core: core.CoreInfo {
+            name: CORE_REPO.clone(),
+            commit: core_commit,
+            stars: core_stars,
+            forks: core_forks,
+            lines: core_lines,
+            code_lines: core_code_lines,
+            files: core_files,
+            areas,
+            releases: rels,
+        },
+        coverage: core.Coverage {
+            launch_epoch: LAUNCH_EPOCH.clone(),
+            max_blob_bytes: MAX_BLOB_BYTES,
+            ignored_cache_files,
+            oversized_files,
+            excluded_truncated_repos: excluded_truncated,
+            excluded_error_repos: excluded_errors,
+        },
+        repo_creation: daily_repos,
+        star_history: curve,
+        repos: repos_out,
+    }
+}
+
+/// Reconstructs a `RepoMeta` map from an existing `Snapshot` for `--offline-from`.
+pub fn meta_from_snapshot(snap: core.Snapshot) -> Map<str, RepoMeta> {
+    let out: Map<str, RepoMeta> = Map.with_capacity(snap.repos.len())
+    for r in snap.repos {
+        let desc: Option<str> = if r.description.is_empty() { .None } else { .Some(r.description.clone()) }
+        out.insert(r.name.clone(), RepoMeta {
+            name: r.name.clone(),
+            owner: r.owner.clone(),
+            owner_type: r.owner_type.clone(),
+            description: desc,
+            stars: r.stars,
+            forks: r.forks,
+            created_at: r.created_at.clone(),
+            pushed_at: r.pushed_at.clone(),
+            archived: r.archived,
+            license: r.license.clone(),
+            primary_language: r.other_language.clone(),
+            other_bytes: r.other_bytes,
+            branch: r.branch.clone(),
+            oid: r.commit.clone(),
+        })
+    }
+    out
+}
+
+/// Builds the daily `HistoryPoint` summary for a completed `Snapshot`.
+pub fn summary_point(snap: core.Snapshot) -> core.HistoryPoint {
+    let t = snap.totals
+    let g = snap.groups
+    let k = snap.kinds
+    core.HistoryPoint {
+        date: snap.date.clone(),
+        captured_at: snap.captured_at.clone(),
+        repos: t.repos,
+        owners: t.owners,
+        files: t.files,
+        lines: t.lines,
+        code_lines: t.code_lines,
+        gross_lines: t.gross_lines,
+        duplicate_lines: t.duplicate_lines,
+        core_lines: g.core.lines,
+        anomaly_lines: g.anomaly.lines,
+        community_lines: g.community.lines,
+        core_code_lines: g.core.code_lines,
+        anomaly_code_lines: g.anomaly.code_lines,
+        community_code_lines: g.community.code_lines,
+        source_lines: k.source.lines,
+        test_lines: k.r#test.lines,
+        generated_lines: k.generated.lines,
+        vendor_lines: k.vendor.lines,
+        core_stars: t.core_stars,
+        core_forks: t.core_forks,
+    }
+}
+
+/// Inserts or replaces `point` by `date` and returns points sorted ascending by `date`.
+pub fn upsert_history(existing: [core.HistoryPoint], point: core.HistoryPoint) -> Vec<core.HistoryPoint> {
+    let by_date: Map<str, core.HistoryPoint> = Map.with_capacity(existing.len() + 1)
+    for row in existing {
+        if !row.date.is_empty() {
+            by_date.insert(row.date.clone(), row.clone())
+        }
+    }
+    by_date.insert(point.date.clone(), point.clone())
+    let dates = by_date.keys()
+    dates.sort_by { a, b => std.text.cmp(a, b) }
+    let out: Vec<core.HistoryPoint> = Vec.with_capacity(dates.len())
+    for d in dates {
+        if by_date.lookup(d) is .Some(pt) {
+            out.push(pt)
+        }
+    }
+    out
+}
+
+/// Computes the sorted 1-based stargazer API pages to sample (up to 24 samples, capped at page 400).
+pub fn sample_star_pages(total_stars: u64) -> Vec<u64> {
+    if total_stars == 0 {
+        return []
+    }
+    let last_page = (total_stars + 99) / 100
+    let max_page: u64 = if last_page < 400 { last_page } else { 400 }
+    let target_samples: u64 = 24
+    if max_page <= target_samples {
+        let out: Vec<u64> = Vec.with_capacity(max_page)
+        for p in 1..=max_page {
+            out.push(p)
+        }
+        return out
+    }
+    let seen: Set<u64> = Set.new()
+    let _ = seen.insert(1)
+    let _ = seen.insert(2)
+    let _ = seen.insert(max_page)
+    let span = (max_page - 1).to_f64()
+    let denom = (target_samples - 1).to_f64()
+    for i in 0..target_samples {
+        let r = std.f64.round_ties_even(1.0 + i.to_f64() * span / denom).to_u64()
+        let clamped = if r < 1 { 1 } else if r > max_page { max_page } else { r }
+        let _ = seen.insert(clamped)
+    }
+    let pages: Vec<u64> = []
+    for p in seen.items_view() {
+        pages.push(p)
+    }
+    pages.sort()
+    pages
+}
+
+/// Sorts star points by `(stars, at)` and keeps strictly increasing star counts
+/// with non-decreasing timestamps.
+pub fn clean_star_points(mut points: Vec<core.StarPoint>) -> Vec<core.StarPoint> {
+    points.sort_by { a, b =>
+        let sc = cmp_u64(a.stars, b.stars)
+        if sc is .Equal { std.text.cmp(a.at, b.at) } else { sc }
+    }
+    let cleaned: Vec<core.StarPoint> = Vec.with_capacity(points.len())
+    for pt in points {
+        if !cleaned.is_empty() {
+            let prev = cleaned[cleaned.len() - 1]
+            if std.text.cmp(pt.at, prev.at) is .Less {
+                continue
+            }
+            if pt.stars == prev.stars {
+                continue
+            }
+        }
+        cleaned.push(pt.clone())
+    }
+    cleaned
+}
+
+/// Parses `gh api -i` output into lowercased headers and body, stripping leading
+/// `HTTP/` header blocks (including interim `100` or redirect blocks).
+pub fn parse_http_response(out: str) -> HttpResponse {
+    let headers: Map<str, str> = Map.new()
+    let rest = out.clone()
+    while rest.starts_with("HTTP/") {
+        let crlf = rest.find("\r\n\r\n") ?? rest.len()
+        let lf = rest.find("\n\n") ?? rest.len()
+        let sep_pos: u64 = 0
+        let sep_len: u64 = 0
+        if crlf < rest.len() && crlf <= lf {
+            sep_pos = crlf
+            sep_len = 4
+        } else if lf < rest.len() {
+            sep_pos = lf
+            sep_len = 2
+        } else {
+            break
+        }
+        let head = rest[0..sep_pos].clone()
+        let after = rest[(sep_pos + sep_len)..rest.len()].clone()
+        headers.clear()
+        let lines = head.lines()
+        for i in 1..lines.len() {
+            let line = lines[i]
+            let colon = line.find(":") ?? line.len()
+            if colon < line.len() {
+                let k = core.ascii_lower(line[0..colon].trim())
+                let v = line[(colon + 1)..line.len()].trim()
+                headers.insert(k, v)
+            }
+        }
+        // Check if this was a 1xx/3xx block immediately followed by another HTTP/ block.
+        let status_line = if lines.is_empty() { "" } else { lines[0].clone() }
+        let is_interim = is_interim_http_status(status_line)
+        rest = after
+        if !is_interim || !rest.starts_with("HTTP/") {
+            break
+        }
+    }
+    HttpResponse { headers, body: rest }
+}
+
+priv fn is_interim_http_status(line: str) -> bool {
+    let sp = line.find(" ") ?? line.len()
+    if sp + 3 >= line.len() {
+        return false
+    }
+    let d0 = line.byte(sp + 1)
+    let d1 = line.byte(sp + 2)
+    let d2 = line.byte(sp + 3)
+    (d0 == '1' || d0 == '3') && d1 >= '0' && d1 <= '9' && d2 >= '0' && d2 <= '9'
+}
+
+/// Parses one `git cat-file --batch` response frame (`<oid> blob <size>\n<data>\n`)
+/// starting at byte 0 of `buf`.
+pub fn parse_cat_file_frame(buf: [u8], oid: str, expect_size: u64) -> CatFileFrame {
+    let n = buf.len()
+    let nl_opt: Option<u64> = .None
+    for i in 0..n {
+        if buf[i] == '\n' {
+            nl_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(nl) = nl_opt else {
+        if n > 256 {
+            return .Err { msg: "unexpected overlong cat-file header for $oid" }
+        }
+        return .NeedMore
+    }
+    let hdr_str = std.text.from_utf8_lossy(buf[0..nl]).trim()
+    let expect_hdr = "$oid blob $expect_size"
+    if hdr_str != expect_hdr {
+        return .Err { msg: "unexpected cat-file header for $oid: $hdr_str" }
+    }
+    let data_start = nl + 1
+    let need = data_start + expect_size + 1
+    if n < need {
+        return .NeedMore
+    }
+    let data_end = data_start + expect_size
+    if buf[data_end] != '\n' {
+        return .Err { msg: "short blob read for $oid" }
+    }
+    .Ok { data_start, data_end, consumed: need }
+}
+
+/// Decodes `blobs.json` (`oid -> [canon, lines, code, sig]` or `null`) using a streaming pull parser.
+pub fn decode_blobs_json(bytes: [u8]) -> Map<str, Option<BlobEntry>> fails { std.json.Bad } {
+    let out: Map<str, Option<BlobEntry>> = Map.with_capacity(bytes.len() / 90 + 16)
+    let p = std.json.Pull.new(bytes)
+    p.enter_object()?
+    loop {
+        let .Some(kraw) = p.next_field_key()? else { break }
+        let oid = std.json.key_str(kraw)?
+        let kind = p.peek_kind()?
+        if kind == .Null {
+            p.read_null()?
+            out.insert(oid, .None)
+        } else {
+            p.enter_array()?
+            let canon = ""
+            let lines: u64 = 0
+            let code: u64 = 0
+            let sig: i64 = 1
+            let idx: u64 = 0
+            loop {
+                let .Some(_) = p.next_elem_kind()? else { break }
+                if idx == 0 {
+                    canon = p.read_str()?
+                } else if idx == 1 {
+                    lines = p.read_u64()?
+                } else if idx == 2 {
+                    code = p.read_u64()?
+                } else if idx == 3 {
+                    sig = p.read_i64()?
+                } else {
+                    p.skip_value()?
+                }
+                idx += 1
+            }
+            if idx >= 3 {
+                out.insert(oid, .Some(BlobEntry { canon, lines, code_lines: code, sig }))
+            } else {
+                out.insert(oid, .None)
+            }
+        }
+    }
+    out
+}
+
+/// Encodes `blobs` as compact JSON (`oid -> [canon,lines,code,sig]` or `null`) with a trailing newline.
+pub fn encode_blobs_json(blobs: Map<str, Option<BlobEntry>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(blobs.len() * 100 + 4)
+    out.push_byte('{')
+    let keys = blobs.keys_view()
+    let vals = blobs.values_view()
+    for i in 0..keys.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        std.json.push_str(mut out, keys[i])
+        out.push_byte(':')
+        match vals[i] {
+            .None => out.push_str("null")
+            .Some(b) => {
+                out.push_byte('[')
+                std.json.push_str(mut out, b.canon)
+                out.push_byte(',')
+                out.push_u64(b.lines)
+                out.push_byte(',')
+                out.push_u64(b.code_lines)
+                out.push_byte(',')
+                out.push_i64(b.sig)
+                out.push_byte(']')
+            }
+        }
+    }
+    out.push_str("}\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes `trees.json` (`"owner/repo@oid" -> {status, files, ignored, oversized?, error?}`).
+pub fn decode_trees_json(bytes: [u8]) -> Map<str, TreeEntry> fails { std.json.Bad } {
+    let out: Map<str, TreeEntry> = Map.with_capacity(bytes.len() / 4096 + 64)
+    let p = std.json.Pull.new(bytes)
+    p.enter_object()?
+    loop {
+        let .Some(kraw) = p.next_field_key()? else { break }
+        let key = std.json.key_str(kraw)?
+        p.enter_object()?
+        let status = ""
+        let files: Vec<TreeFile> = []
+        let ignored: u64 = 0
+        let oversized: Option<u64> = .None
+        let err: Option<str> = .None
+        loop {
+            let .Some(fk) = p.next_field_key()? else { break }
+            if std.json.key_eq(fk, "status") {
+                status = p.read_str()?
+            } else if std.json.key_eq(fk, "ignored") {
+                if p.peek_kind()? == .Null {
+                    p.read_null()?
+                } else {
+                    ignored = p.read_u64()?
+                }
+            } else if std.json.key_eq(fk, "oversized") {
+                if p.peek_kind()? == .Null {
+                    p.read_null()?
+                } else {
+                    oversized = .Some(p.read_u64()?)
+                }
+            } else if std.json.key_eq(fk, "error") {
+                if p.peek_kind()? == .Null {
+                    p.read_null()?
+                } else {
+                    err = .Some(p.read_str()?)
+                }
+            } else if std.json.key_eq(fk, "files") {
+                if p.peek_kind()? == .Null {
+                    p.read_null()?
+                } else {
+                    p.enter_array()?
+                    loop {
+                        let .Some(_) = p.next_elem_kind()? else { break }
+                        p.enter_array()?
+                        let fp = ""
+                        let sz: u64 = 0
+                        let sha = ""
+                        let ei: u64 = 0
+                        loop {
+                            let .Some(_) = p.next_elem_kind()? else { break }
+                            if ei == 0 {
+                                fp = p.read_str()?
+                            } else if ei == 1 {
+                                sz = p.read_u64()?
+                            } else if ei == 2 {
+                                sha = p.read_str()?
+                            } else {
+                                p.skip_value()?
+                            }
+                            ei += 1
+                        }
+                        if ei >= 3 {
+                            files.push(TreeFile { path: fp, size: sz, oid: sha })
+                        }
+                    }
+                }
+            } else {
+                p.skip_value()?
+            }
+        }
+        out.insert(key, TreeEntry { status, files, ignored, oversized, error: err })
+    }
+    out
+}
+
+/// Encodes `trees` as compact JSON with a trailing newline, preserving `collect.py`'s exact keys.
+pub fn encode_trees_json(trees: Map<str, TreeEntry>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(trees.len() * 256 + 4)
+    out.push_byte('{')
+    let keys = trees.keys_view()
+    let vals = trees.values_view()
+    for i in 0..keys.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        std.json.push_str(mut out, keys[i])
+        let t = vals[i]
+        out.push_str(":{\"status\":")
+        std.json.push_str(mut out, t.status)
+        if t.status == "error" && t.error is .Some(msg) {
+            out.push_str(",\"error\":")
+            std.json.push_str(mut out, msg)
+        } else {
+            out.push_str(",\"files\":[")
+            for fi in 0..t.files.len() {
+                if fi > 0 {
+                    out.push_byte(',')
+                }
+                let f = t.files[fi]
+                out.push_byte('[')
+                std.json.push_str(mut out, f.path)
+                out.push_byte(',')
+                out.push_u64(f.size)
+                out.push_byte(',')
+                std.json.push_str(mut out, f.oid)
+                out.push_byte(']')
+            }
+            out.push_str("],\"ignored\":")
+            out.push_u64(t.ignored)
+            if t.oversized is .Some(ov) {
+                out.push_str(",\"oversized\":")
+                out.push_u64(ov)
+            }
+        }
+        out.push_byte('}')
+    }
+    out.push_str("}\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes `known_repos.json` (a JSON array of `"owner/repo"` strings).
+pub fn decode_known_repos_json(bytes: [u8]) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let p = std.json.Pull.new(bytes)
+    p.enter_array()?
+    loop {
+        let .Some(_) = p.next_elem_kind()? else { break }
+        out.push(p.read_str()?)
+    }
+    out
+}
+
+/// Encodes `known_repos.json` with 2-space indentation and a trailing newline.
+pub fn encode_known_repos_json(names: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(names.len() * 32 + 8)
+    if names.is_empty() {
+        out.push_str("[]\n")
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    out.push_str("[\n")
+    for i in 0..names.len() {
+        out.push_str("  ")
+        std.json.push_str(mut out, names[i])
+        if i + 1 < names.len() {
+            out.push_byte(',')
+        }
+        out.push_byte('\n')
+    }
+    out.push_str("]\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses a GitHub `search/repositories` or `search/code` JSON response body.
+pub fn parse_search_page(body: str, is_code: bool) -> SearchPage fails { std.json.Bad } {
+    let raw = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(raw)
+    let total = root.opt_u64("total_count")? ?? 0
+    let incomplete = root.opt_bool("incomplete_results")? ?? false
+    let repos: Vec<str> = []
+    let item_count: u64 = 0
+    if root.opt_field("items")? is .Some(items_cur) {
+        if items_cur.kind()? == .Array {
+            let it = items_cur
+            loop {
+                let .Some(item) = it.next_elem()? else { break }
+                item_count += 1
+                if item.kind()? != .Object {
+                    continue
+                }
+                let repo_opt: Option<std.json.Cursor> = if is_code {
+                    item.opt_field("repository")?
+                } else {
+                    .Some(item)
+                }
+                let .Some(repo) = repo_opt else { continue }
+                if repo.kind()? != .Object {
+                    continue
+                }
+                let is_priv = repo.opt_bool("private")?
+                let is_fork = repo.opt_bool("fork")?
+                if !(is_priv is .Some(pv) && !pv) {
+                    continue
+                }
+                if !(is_fork is .Some(fv) && !fv) {
+                    continue
+                }
+                let full = repo.opt_str("full_name")? ?? ""
+                if is_valid_repo(full) {
+                    repos.push(full)
+                }
+            }
+        }
+    }
+    SearchPage { total_count: total, incomplete, item_count, repos }
+}
+
+/// Builds a batched GitHub GraphQL query for up to 35 validated `owner/repo` names.
+pub fn build_graphql_query(chunk: [str]) -> str {
+    let out = std.text.with_capacity(chunk.len() * 340 + 16)
+    out.push("query { ")
+    let first = true
+    for j in 0..chunk.len() {
+        let full = chunk[j]
+        if !is_valid_repo(full) {
+            continue
+        }
+        let slash = full.find("/") ?? 0
+        let owner = full[0..slash]
+        let repo = full[(slash + 1)..full.len()]
+        if !first {
+            out.push(" ")
+        }
+        first = false
+        out.push("r$j: repository(owner:\"$owner\", name:\"$repo\") {")
+        out.push(" nameWithOwner isPrivate isFork isArchived isEmpty description")
+        out.push(" stargazerCount forkCount createdAt pushedAt")
+        out.push(" owner { login __typename }")
+        out.push(" licenseInfo { spdxId }")
+        out.push(" primaryLanguage { name }")
+        out.push(" languages(first: 1, orderBy: {field: SIZE, direction: DESC}) { totalSize }")
+        out.push(" defaultBranchRef { name target { oid } }")
+        out.push(" }")
+    }
+    out.push(" }")
+    out
+}
+
+/// Parses one batched GraphQL metadata response into `(verified_metas, unavailable_names)`.
+pub fn parse_graphql_batch(body: str, chunk: [str]) -> (Vec<RepoMeta>, Vec<str>) fails { std.json.Bad } {
+    let raw = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(raw)
+    let metas: Vec<RepoMeta> = []
+    let unavailable: Vec<str> = []
+    let data_opt = root.opt_field("data")?
+    let .Some(data) = data_opt else {
+        for full in chunk {
+            unavailable.push(full.clone())
+        }
+        return (metas, unavailable)
+    }
+    if data.kind()? != .Object {
+        for full in chunk {
+            unavailable.push(full.clone())
+        }
+        return (metas, unavailable)
+    }
+    for j in 0..chunk.len() {
+        let full = chunk[j]
+        let alias = "r$j"
+        let .Some(v) = data.opt_field(alias)? else {
+            unavailable.push(full.clone())
+            continue
+        }
+        if v.kind()? != .Object {
+            unavailable.push(full.clone())
+            continue
+        }
+        let is_priv = v.opt_bool("isPrivate")?
+        let is_fork = v.opt_bool("isFork")?
+        let is_empty = v.opt_bool("isEmpty")? ?? false
+        if !(is_priv is .Some(pv) && !pv) || !(is_fork is .Some(fv) && !fv) || is_empty {
+            unavailable.push(full.clone())
+            continue
+        }
+        let branch = "main"
+        let oid = ""
+        if v.opt_field("defaultBranchRef")? is .Some(ref_c) {
+            if ref_c.kind()? == .Object {
+                let bn = ref_c.opt_str("name")? ?? ""
+                if !bn.is_empty() {
+                    branch = bn
+                }
+                if ref_c.opt_field("target")? is .Some(tgt) {
+                    if tgt.kind()? == .Object {
+                        oid = tgt.opt_str("oid")? ?? ""
+                    }
+                }
+            }
+        }
+        if !is_valid_oid(oid) {
+            unavailable.push(full.clone())
+            continue
+        }
+        let canon = v.opt_str("nameWithOwner")? ?? ""
+        if !is_valid_repo(canon) {
+            continue
+        }
+        let owner_login = ""
+        let owner_type = "User"
+        if v.opt_field("owner")? is .Some(oc) {
+            if oc.kind()? == .Object {
+                owner_login = oc.opt_str("login")? ?? ""
+                let ot = oc.opt_str("__typename")? ?? ""
+                if !ot.is_empty() {
+                    owner_type = ot
+                }
+            }
+        }
+        let license: Option<str> = .None
+        if v.opt_field("licenseInfo")? is .Some(lc) {
+            if lc.kind()? == .Object {
+                license = lc.opt_str("spdxId")?
+            }
+        }
+        let primary_language: Option<str> = .None
+        if v.opt_field("primaryLanguage")? is .Some(pc) {
+            if pc.kind()? == .Object {
+                primary_language = pc.opt_str("name")?
+            }
+        }
+        let other_bytes: u64 = 0
+        if v.opt_field("languages")? is .Some(lgc) {
+            if lgc.kind()? == .Object {
+                other_bytes = lgc.opt_u64("totalSize")? ?? 0
+            }
+        }
+        metas.push(RepoMeta {
+            name: canon,
+            owner: owner_login,
+            owner_type,
+            description: v.opt_str("description")?,
+            stars: v.opt_u64("stargazerCount")? ?? 0,
+            forks: v.opt_u64("forkCount")? ?? 0,
+            created_at: v.opt_str("createdAt")? ?? "",
+            pushed_at: v.opt_str("pushedAt")? ?? "",
+            archived: v.opt_bool("isArchived")? ?? false,
+            license,
+            primary_language,
+            other_bytes,
+            branch,
+            oid,
+        })
+    }
+    (metas, unavailable)
+}
+
+/// Parses the `--jq`-filtered `git/trees/{oid}?recursive=1` JSON output into a `TreeEntry`.
+pub fn parse_tree_response(stdout: [u8]) -> TreeEntry {
+    parse_tree_response_inner(stdout) catch {
+        std.json.Bad { .. } => TreeEntry {
+            status: "error",
+            files: [],
+            ignored: 0,
+            oversized: .None,
+            error: .Some("invalid json"),
+        }
+    }
+}
+
+priv fn parse_tree_response_inner(stdout: [u8]) -> TreeEntry fails { std.json.Bad } {
+    let p = std.json.Pull.new(stdout)
+    p.enter_object()?
+    let truncated = false
+    let kept: Vec<TreeFile> = []
+    let ignored: u64 = 0
+    let oversized: u64 = 0
+    loop {
+        let .Some(fk) = p.next_field_key()? else { break }
+        if std.json.key_eq(fk, "truncated") {
+            if p.peek_kind()? == .Bool {
+                truncated = p.read_bool()?
+            } else {
+                p.skip_value()?
+            }
+        } else if std.json.key_eq(fk, "src") {
+            if p.peek_kind()? != .Array {
+                p.skip_value()?
+            } else {
+                p.enter_array()?
+                loop {
+                    let .Some(_) = p.next_elem_kind()? else { break }
+                    p.enter_array()?
+                    let fp = ""
+                    let fp_ok = false
+                    let sz: u64 = 0
+                    let sha = ""
+                    let ei: u64 = 0
+                    loop {
+                        let .Some(ek) = p.next_elem_kind()? else { break }
+                        if ei == 0 && ek == .Str {
+                            fp = p.read_str()?
+                            fp_ok = true
+                        } else if ei == 1 && ek == .Number {
+                            sz = p.read_u64()?
+                        } else if ei == 2 && ek == .Str {
+                            sha = p.read_str()?
+                        } else {
+                            p.skip_value()?
+                        }
+                        ei += 1
+                    }
+                    if !fp_ok || !is_valid_oid(sha) {
+                        continue
+                    }
+                    if classify_path(fp) is .None {
+                        ignored += 1
+                        continue
+                    }
+                    if sz > MAX_BLOB_BYTES {
+                        oversized += 1
+                        continue
+                    }
+                    kept.push(TreeFile { path: fp, size: sz, oid: sha })
+                }
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    if truncated {
+        return TreeEntry { status: "truncated", files: [], ignored: 0, oversized: .None, error: .None }
+    }
+    TreeEntry { status: "ok", files: kept, ignored, oversized: .Some(oversized), error: .None }
+}
+
+/// Parses `[first_starred_at, last_starred_at, length]` from the stargazers API.
+pub fn parse_star_page(stdout: str) -> Option<StarPage> {
+    parse_star_page_inner(stdout) catch { std.json.Bad { .. } => .None }
+}
+
+priv fn parse_star_page_inner(stdout: str) -> Option<StarPage> fails { std.json.Bad } {
+    let raw = std.bytes.of_str(stdout)
+    let p = std.json.Pull.new(raw)
+    p.enter_array()?
+    let first: Option<str> = .None
+    let last: Option<str> = .None
+    let count: u64 = 0
+    let idx: u64 = 0
+    loop {
+        let .Some(k) = p.next_elem_kind()? else { break }
+        if idx == 0 && k == .Str {
+            first = .Some(p.read_str()?)
+        } else if idx == 1 && k == .Str {
+            last = .Some(p.read_str()?)
+        } else if idx == 2 && k == .Number {
+            count = p.read_u64()?
+        } else {
+            p.skip_value()?
+        }
+        idx += 1
+    }
+    if idx != 3 || count == 0 {
+        return .None
+    }
+    let .Some(f) = first else { return .None }
+    if f.is_empty() {
+        return .None
+    }
+    let last_clean: Option<str> = match last {
+        .Some(l) => if l.is_empty() { .None } else { .Some(l) }
+        .None => .None
+    }
+    .Some(StarPage { first: f, last: last_clean, count })
+}
+
+/// Parses and sorts non-draft release entries `[{tag, at}, ...]` ascending by `at`.
+pub fn parse_releases_response(stdout: str) -> Vec<core.ReleaseEntry> {
+    parse_releases_inner(stdout) catch { std.json.Bad { .. } => [] }
+}
+
+priv fn parse_releases_inner(stdout: str) -> Vec<core.ReleaseEntry> fails { std.json.Bad } {
+    let raw = std.bytes.of_str(stdout)
+    let p = std.json.Pull.new(raw)
+    p.enter_array()?
+    let out: Vec<core.ReleaseEntry> = []
+    loop {
+        let .Some(k) = p.next_elem_kind()? else { break }
+        if k != .Object {
+            p.skip_value()?
+            continue
+        }
+        p.enter_object()?
+        let tag = ""
+        let at = ""
+        loop {
+            let .Some(fk) = p.next_field_key()? else { break }
+            let is_tag = std.json.key_eq(fk, "tag")
+            let is_at = !is_tag && std.json.key_eq(fk, "at")
+            if is_tag && p.peek_kind()? == .Str {
+                tag = p.read_str()?
+            } else if is_at && p.peek_kind()? == .Str {
+                at = p.read_str()?
+            } else {
+                p.skip_value()?
+            }
+        }
+        if !tag.is_empty() && !at.is_empty() {
+            out.push(core.ReleaseEntry { tag, at })
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a.at, b.at) }
+    out
+}

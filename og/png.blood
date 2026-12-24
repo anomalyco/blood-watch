@@ -1,0 +1,167 @@
+namespace og
+
+/// Encode a tightly packed 8-bit RGB buffer (`width * height * 3` bytes) as a PNG image.
+pub fn encode_rgb_png(width: u32, height: u32, rgb: [u8]) -> Vec<u8> fails { Error } {
+    encode_rgb_png_opts(width, height, rgb, true, 6)?
+}
+
+priv fn encode_rgb_png_opts(
+    width: u32,
+    height: u32,
+    rgb: [u8],
+    adaptive: bool,
+    level: u8,
+) -> Vec<u8> fails { Error } {
+    if width == 0 || height == 0 {
+        fail .Encode("png dimensions must be non-zero")
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w > 0x7fff_ffff || h > 0x7fff_ffff {
+        fail .Encode("png dimensions exceed maximum")
+    }
+    let stride = w * 3
+    if h > std.u64.MAX / (stride + 1) {
+        fail .Encode("png dimensions overflow buffer size")
+    }
+    let expected = stride * h
+    if rgb.len() != expected {
+        fail .Encode("rgb buffer length does not match width * height * 3")
+    }
+
+    let filtered = png_filter_rows(rgb, stride, h, adaptive)
+    let idat = std.compress.deflate.deflate_zlib_level(filtered.view_of(), level)
+    if idat.len() > std.u32.MAX.to_u64() {
+        fail .Encode("compressed png data exceeds chunk limit")
+    }
+
+    let out = Vec.with_capacity_u8(8 + 25 + 12 + idat.len() + 12)
+    let sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    out.push_bytes(sig)
+
+    let ihdr = Vec.with_capacity_u8(13)
+    ihdr.push_u32_be(width)
+    ihdr.push_u32_be(height)
+    ihdr.push_byte(8)
+    ihdr.push_byte(2)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    let ihdr_tag: [u8; 4] = ['I', 'H', 'D', 'R']
+    png_write_chunk(mut out, ihdr_tag, ihdr.view_of())
+
+    let idat_tag: [u8; 4] = ['I', 'D', 'A', 'T']
+    png_write_chunk(mut out, idat_tag, idat.view_of())
+
+    let iend_tag: [u8; 4] = ['I', 'E', 'N', 'D']
+    let empty: [u8; 0] = []
+    png_write_chunk(mut out, iend_tag, empty)
+    out
+}
+
+priv fn png_write_chunk(mut out: Vec<u8>, tag: [u8], data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(tag)
+    out.push_bytes(data)
+    let crc = std.hash.crc32_from(std.hash.crc32(tag), data)
+    out.push_u32_be(crc)
+}
+
+@overflow(wrap)
+priv fn png_sub_byte(a: u8, b: u8) -> u8 {
+    a - b
+}
+
+priv fn png_signed_abs(b: u8) -> u64 {
+    if b < 128 { b.to_u64() } else { 256 - b.to_u64() }
+}
+
+priv fn png_paeth(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = if p >= ai { p - ai } else { ai - p }
+    let pb = if p >= bi { p - bi } else { bi - p }
+    let pc = if p >= ci { p - ci } else { ci - p }
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+priv fn png_filter_rows(rgb: [u8], stride: u64, height: u64, adaptive: bool) -> Vec<u8> {
+    let out = Vec.with_capacity_u8((stride + 1) * height)
+    if !adaptive {
+        for y in 0..height {
+            out.push_byte(0)
+            let row_off = y * stride
+            out.push_bytes(rgb[row_off..row_off + stride])
+        }
+        return out
+    }
+
+    let sub_buf = Vec.zeroed_u8(stride)
+    let up_buf = Vec.zeroed_u8(stride)
+    let paeth_buf = Vec.zeroed_u8(stride)
+
+    for y in 0..height {
+        let row_off = y * stride
+        let has_prev = y > 0
+        let prev_off = if has_prev { (y - 1) * stride } else { 0 }
+
+        let score_none: u64 = 0
+        let score_sub: u64 = 0
+        let score_up: u64 = 0
+        let score_paeth: u64 = 0
+
+        for i in 0..stride {
+            let x = rgb[row_off + i]
+            let a: u8 = if i >= 3 { rgb[row_off + i - 3] } else { 0 }
+            let b: u8 = if has_prev { rgb[prev_off + i] } else { 0 }
+            let c: u8 = if has_prev && i >= 3 { rgb[prev_off + i - 3] } else { 0 }
+
+            let fs = png_sub_byte(x, a)
+            let fu = png_sub_byte(x, b)
+            let fp = png_sub_byte(x, png_paeth(a, b, c))
+
+            sub_buf[i] = fs
+            up_buf[i] = fu
+            paeth_buf[i] = fp
+
+            score_none += png_signed_abs(x)
+            score_sub += png_signed_abs(fs)
+            score_up += png_signed_abs(fu)
+            score_paeth += png_signed_abs(fp)
+        }
+
+        let best_kind: u8 = 0
+        let best_score = score_none
+        if score_sub < best_score {
+            best_kind = 1
+            best_score = score_sub
+        }
+        if score_up < best_score {
+            best_kind = 2
+            best_score = score_up
+        }
+        if score_paeth < best_score {
+            best_kind = 4
+        }
+
+        out.push_byte(best_kind)
+        if best_kind == 0 {
+            out.push_bytes(rgb[row_off..row_off + stride])
+        } else if best_kind == 1 {
+            out.push_bytes(sub_buf.view_of())
+        } else if best_kind == 2 {
+            out.push_bytes(up_buf.view_of())
+        } else {
+            out.push_bytes(paeth_buf.view_of())
+        }
+    }
+    out
+}

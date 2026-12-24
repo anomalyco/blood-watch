@@ -1,0 +1,310 @@
+namespace core
+
+/// Initial number of repository rows rendered before pagination.
+pub const INITIAL_LIMIT: u64 = 50
+
+/// Number of additional repository rows appended per "show more" click.
+pub const PAGE_SIZE: u64 = 100
+
+/// GitHub tree URL pinned to the counted commit.
+pub fn repo_url(name: str, commit: str) -> str {
+    "https://github.com/$name/tree/$commit"
+}
+
+/// Display label for a line-count metric.
+pub fn metric_label(m: Metric) -> str {
+    match m {
+        .Lines => "All lines"
+        .CodeLines => "Code"
+    }
+}
+
+/// Display label for a file kind.
+pub fn kind_label(k: FileKind) -> str {
+    match k {
+        .Source => "Source"
+        .Test => "Tests"
+        .Generated => "Generated"
+        .Vendor => "Vendored"
+    }
+}
+
+/// Display label for a group filter.
+pub fn group_label(g: GroupFilter) -> str {
+    match g {
+        .All => "All"
+        .Community => "Community"
+        .Anomaly => "Anomaly"
+        .Core => "Core"
+        .Other => "Other"
+    }
+}
+
+/// Display label for a sort order.
+pub fn sort_label(s: Sort) -> str {
+    match s {
+        .Lines => "Lines"
+        .Stars => "Stars"
+        .Newest => "Newest"
+        .Updated => "Updated"
+    }
+}
+
+/// Ordered `(key, label)` pairs for the metric tablist.
+pub fn metric_options() -> Vec<(str, str)> {
+    [("lines", "All lines"), ("codeLines", "Code")]
+}
+
+/// Ordered `(key, label)` pairs for the repository owner tablist.
+pub fn group_options() -> Vec<(str, str)> {
+    [("all", "All"), ("community", "Community"), ("anomaly", "Anomaly")]
+}
+
+/// Ordered `(key, label)` pairs for the sort selector.
+pub fn sort_options() -> Vec<(str, str)> {
+    [("lines", "Lines"), ("stars", "Stars"), ("newest", "Newest"), ("updated", "Updated")]
+}
+
+/// Ordered `(key, label)` pairs for the breakdown mode tablist.
+pub fn mode_options() -> Vec<(str, str)> {
+    [("owner", "By owner"), ("kind", "By kind")]
+}
+
+/// All file kinds in display order.
+pub fn all_kinds() -> Vec<FileKind> {
+    [.Source, .Test, .Generated, .Vendor]
+}
+
+/// Reads the selected line metric from `Totals`.
+pub fn Totals.metric(t: Totals, m: Metric) -> u64 {
+    match m {
+        .Lines => t.lines
+        .CodeLines => t.code_lines
+    }
+}
+
+/// Reads the selected line metric from `GroupTotals`.
+pub fn GroupTotals.metric(g: GroupTotals, m: Metric) -> u64 {
+    match m {
+        .Lines => g.lines
+        .CodeLines => g.code_lines
+    }
+}
+
+/// Reads the selected line metric from `KindTotals`.
+pub fn KindTotals.metric(k: KindTotals, m: Metric) -> u64 {
+    match m {
+        .Lines => k.lines
+        .CodeLines => k.code_lines
+    }
+}
+
+/// Looks up one file kind in `Kinds`.
+pub fn Kinds.get(k: Kinds, kind: FileKind) -> KindTotals {
+    match kind {
+        .Source => k.source
+        .Test => k.r#test
+        .Generated => k.generated
+        .Vendor => k.vendor
+    }
+}
+
+/// Reads the selected line metric from `ClientPoint`.
+pub fn ClientPoint.metric(p: ClientPoint, m: Metric) -> u64 {
+    match m {
+        .Lines => p.lines
+        .CodeLines => p.code_lines
+    }
+}
+
+/// Reads the selected line metric from `Row`.
+pub fn Row.metric(r: Row, m: Metric) -> u64 {
+    match m {
+        .Lines => r.lines
+        .CodeLines => r.code_lines
+    }
+}
+
+/// Reads the selected line metric from `MaxCounts`.
+pub fn MaxCounts.metric(mc: MaxCounts, m: Metric) -> u64 {
+    match m {
+        .Lines => mc.lines
+        .CodeLines => mc.code_lines
+    }
+}
+
+/// Returns the `owner` prefix of an `owner/repo` name.
+pub fn owner_of(full_name: str) -> str {
+    let slash = full_name.find("/") ?? full_name.len()
+    full_name[0..slash].clone()
+}
+
+priv fn round_pct(part: u64, total: u64) -> str {
+    let v = std.f64.round(100.0 * part.to_f64() / total.to_f64()).to_u64()
+    "$v%"
+}
+
+/// Computes the concise inline note for a repository row (vendor, shared, generated, or low Blood share).
+pub fn note(r: RepoEntry, org: str) -> str {
+    if r.lines > 0 {
+        let total = r.lines.to_f64()
+        if r.vendor_lines.to_f64() / total >= 0.4 {
+            return "${round_pct(r.vendor_lines, r.lines)} vendor"
+        }
+        if r.group == .Community && r.shared_with_anomaly.to_f64() / total >= 0.4 {
+            if r.shared_with is .Some(sw) && !sw.is_empty() {
+                // A peer can be a sibling project. Only name an Anomaly match here.
+                let peer = if !org.is_empty() && owner_of(sw) == org { sw.clone() } else { "Anomaly" }
+                return "${round_pct(r.shared_with_anomaly, r.lines)} shared with $peer"
+            }
+        }
+        if r.generated_lines.to_f64() / total >= 0.5 {
+            return "${round_pct(r.generated_lines, r.lines)} generated"
+        }
+    }
+    if r.blood_share < 0.25 {
+        if r.other_language is .Some(lang) && !lang.is_empty() {
+            let pct = if r.blood_share < 0.01 {
+                "<1"
+            } else {
+                "${std.f64.round(r.blood_share * 100.0).to_u64()}"
+            }
+            return "$pct% Blood · $lang"
+        }
+    }
+    ""
+}
+
+/// Projects a full `RepoEntry` into a compact client `Row`.
+pub fn row_data(r: RepoEntry, org: str) -> Row {
+    let contained: Vec<FileKind> = []
+    let non_source = r.test_lines.saturating_add(r.generated_lines).saturating_add(r.vendor_lines)
+    if r.lines > non_source { contained.push(.Source) }
+    if r.test_lines > 0 { contained.push(.Test) }
+    if r.generated_lines > 0 { contained.push(.Generated) }
+    if r.vendor_lines > 0 { contained.push(.Vendor) }
+    Row {
+        name: r.name.clone(),
+        group: r.group,
+        description: r.description.clone(),
+        commit: r.commit.clone(),
+        files: r.files,
+        lines: r.lines,
+        code_lines: r.code_lines,
+        stars: r.stars,
+        created_at: r.created_at.clone(),
+        pushed_at: r.pushed_at.clone(),
+        mostly: r.blood_share >= 0.5,
+        contains: contained,
+        note: note(r, org),
+    }
+}
+
+/// Builds the compact `Data` payload shared by SSR and the WASM client.
+pub fn client_data(s: Snapshot, history: HistoryFile) -> Data {
+    let points: Vec<ClientPoint> = Vec.with_capacity(history.points.len())
+    for p in history.points {
+        points.push(ClientPoint {
+            date: p.date.clone(),
+            repos: p.repos,
+            lines: p.lines,
+            code_lines: p.code_lines,
+            community_lines: p.community_lines,
+            community_code_lines: p.community_code_lines,
+        })
+    }
+    let org = owner_of(s.core.name)
+    let repos: Vec<Row> = Vec.with_capacity(s.repos.len())
+    let max_lines: u64 = 1
+    let max_code: u64 = 1
+    for r in s.repos {
+        if r.lines > max_lines { max_lines = r.lines }
+        if r.code_lines > max_code { max_code = r.code_lines }
+        repos.push(row_data(r, org))
+    }
+    let release = s.core.releases.get_cloned(0)
+    Data {
+        groups: s.groups.clone(),
+        kinds: s.kinds.clone(),
+        repo_creation: s.repo_creation.clone(),
+        star_history: s.star_history.clone(),
+        date: s.date.clone(),
+        totals: s.totals.clone(),
+        points,
+        repos,
+        max: MaxCounts { lines: max_lines, code_lines: max_code },
+        core: s.core.name.clone(),
+        release,
+        launch: s.coverage.launch_epoch.clone(),
+    }
+}
+
+priv fn matches_group(filter: GroupFilter, group: RepoGroup) -> bool {
+    match filter {
+        .All => true
+        .Other => group == .Anomaly
+        .Anomaly => group != .Community
+        .Core => group == .Core
+        .Community => group == .Community
+    }
+}
+
+priv fn cmp_u64_desc(a: u64, b: u64) -> Ordering {
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}
+
+priv fn cmp_str_desc(a: str, b: str) -> Ordering {
+    match std.text.cmp(a, b) {
+        .Less => .Greater
+        .Greater => .Less
+        .Equal => .Equal
+    }
+}
+
+priv fn cmp_rows(a: Row, b: Row, sort: Sort, metric: Metric) -> Ordering {
+    if sort == .Stars && a.stars != b.stars {
+        return cmp_u64_desc(a.stars, b.stars)
+    }
+    if sort == .Newest && a.created_at != b.created_at {
+        return cmp_str_desc(a.created_at, b.created_at)
+    }
+    if sort == .Updated && a.pushed_at != b.pushed_at {
+        return cmp_str_desc(a.pushed_at, b.pushed_at)
+    }
+    let am = a.metric(metric)
+    let bm = b.metric(metric)
+    if am != bm {
+        return cmp_u64_desc(am, bm)
+    }
+    std.text.cmp(a.name, b.name)
+}
+
+/// Returns sorted indices into `repos` matching `f` and ordered by `f.sort` / `metric`.
+pub fn select_indices(repos: [Row], f: Filters, metric: Metric) -> Vec<u64> {
+    let query = std.text.lower(f.q.trim())
+    let has_query = !query.is_empty()
+    let out: Vec<u64> = []
+    for i in 0..repos.len() {
+        let r = repos[i]
+        if !matches_group(f.group, r.group) { continue }
+        if f.kind is .Some(k) && !r.contains.contains(k) { continue }
+        if f.blood && !r.mostly { continue }
+        if has_query {
+            let hay = std.text.lower("${r.name} ${r.description}")
+            if !hay.contains(query) { continue }
+        }
+        out.push(i)
+    }
+    out.sort_by { a, b => cmp_rows(repos[a], repos[b], f.sort, metric) }
+    out
+}
+
+/// Returns cloned, sorted repository rows matching `f` and ordered by `f.sort` / `metric`.
+pub fn select(repos: [Row], f: Filters, metric: Metric) -> Vec<Row> {
+    let idxs = select_indices(repos, f, metric)
+    let out: Vec<Row> = Vec.with_capacity(idxs.len())
+    for i in idxs {
+        out.push(repos[i].clone())
+    }
+    out
+}

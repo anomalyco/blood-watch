@@ -1,0 +1,648 @@
+namespace core
+
+priv fn make_repo(
+    name: str,
+    group: RepoGroup,
+    lines: u64,
+    code_lines: u64,
+    stars: u64,
+    blood_share: f64,
+    desc: str,
+) -> RepoEntry {
+    RepoEntry {
+        name: name.clone(),
+        group,
+        owner: owner_of(name),
+        owner_type: "User",
+        description: desc.clone(),
+        commit: "0123456789abcdef0123456789abcdef01234567",
+        branch: "main",
+        files: 10,
+        lines,
+        code_lines,
+        test_lines: lines / 5,
+        vendor_lines: 0,
+        generated_lines: 0,
+        shared_lines: 0,
+        shared_with_anomaly: 0,
+        shared_with: .None,
+        blood_bytes: 1_000,
+        other_bytes: 100,
+        blood_share,
+        other_language: .Some("Rust"),
+        stars,
+        forks: 1,
+        created_at: "2026-12-15T00:00:00Z",
+        pushed_at: "2026-12-20T00:00:00Z",
+        archived: false,
+        license: .Some("MIT"),
+    }
+}
+
+priv fn make_snapshot(repo_count: u64) -> Snapshot {
+    let repos: Vec<RepoEntry> = []
+    let core_r = make_repo("anomalyco/blood", .Core, 50_000, 42_000, 500, 0.959, "Fast language")
+    repos.push(core_r)
+    let anom_r = make_repo("anomalyco/tool", .Anomaly, 10_000, 8_500, 120, 0.8, "Internal tool")
+    repos.push(anom_r)
+    let gen_r = make_repo("alice/genlib", .Community, 8_000, 7_000, 40, 0.2, "Generated bindings")
+    gen_r.generated_lines = 5_000
+    gen_r.created_at = "2025-11-01T00:00:00Z"
+    gen_r.pushed_at = "2026-12-23T12:00:00Z"
+    repos.push(gen_r)
+    let i: u64 = 3
+    while i < repo_count {
+        let r = make_repo("user$i/pkg$i", .Community, 1_000 + i, 800 + i, i % 50, 0.9, "Package $i")
+        repos.push(r)
+        i += 1
+    }
+    let total_lines: u64 = 100_000
+    let total_code: u64 = 85_000
+    Snapshot {
+        schema_version: 1,
+        date: "2026-12-24",
+        captured_at: "2026-12-24T06:15:22Z",
+        totals: Totals {
+            repos: repos.len(),
+            owners: 40,
+            community_owners: 39,
+            files: 500,
+            lines: total_lines,
+            code_lines: total_code,
+            gross_files: 520,
+            gross_lines: 105_000,
+            gross_code_lines: 89_000,
+            duplicate_files: 20,
+            duplicate_lines: 5_000,
+            pre_launch_repos: 1,
+            new_repos_since_launch: repos.len() - 1,
+            blood_first_repos: repos.len() - 1,
+            core_stars: 500,
+            core_forks: 25,
+        },
+        groups: Groups {
+            core: GroupTotals { repos: 1, files: 200, lines: 50_000, code_lines: 42_000 },
+            anomaly: GroupTotals { repos: 1, files: 50, lines: 10_000, code_lines: 8_500 },
+            community: GroupTotals { repos: repos.len() - 2, files: 250, lines: 40_000, code_lines: 34_500 },
+        },
+        kinds: Kinds {
+            source: KindTotals { files: 300, lines: 70_000, code_lines: 60_000 },
+            r#test: KindTotals { files: 150, lines: 20_000, code_lines: 17_000 },
+            generated: KindTotals { files: 30, lines: 8_000, code_lines: 6_500 },
+            vendor: KindTotals { files: 20, lines: 2_000, code_lines: 1_500 },
+        },
+        core: CoreInfo {
+            name: "anomalyco/blood",
+            commit: "0123456789abcdef0123456789abcdef01234567",
+            stars: 500,
+            forks: 25,
+            lines: 50_000,
+            code_lines: 42_000,
+            files: 200,
+            areas: [
+                CoreArea { name: "compiler", files: 120, lines: 30_000, code_lines: 25_000 },
+                CoreArea { name: "std", files: 80, lines: 20_000, code_lines: 17_000 },
+            ],
+            releases: [
+                ReleaseEntry { tag: "v0.0.22", at: "2026-12-23T12:00:00Z" },
+            ],
+        },
+        coverage: Coverage {
+            launch_epoch: "2026-12-22",
+            max_blob_bytes: 16_777_216,
+            ignored_cache_files: 12,
+            oversized_files: 0,
+            excluded_truncated_repos: 1,
+            excluded_error_repos: 0,
+        },
+        repo_creation: [
+            DailyRepoCreation { date: "2026-12-22", created: 10, cumulative: 10, partial: false },
+            DailyRepoCreation { date: "2026-12-23", created: 25, cumulative: 35, partial: false },
+            DailyRepoCreation { date: "2026-12-24", created: 5, cumulative: 40, partial: true },
+        ],
+        star_history: [
+            StarPoint { at: "2026-12-22T01:00:00Z", stars: 100 },
+            StarPoint { at: "2026-12-23T01:00:00Z", stars: 300 },
+            StarPoint { at: "2026-12-24T01:00:00Z", stars: 500 },
+        ],
+        repos,
+    }
+}
+
+priv fn make_history(s: Snapshot, days: u64) -> HistoryFile {
+    let pts: Vec<HistoryPoint> = []
+    for i in 0..days {
+        let ago = days - i - 1
+        let d = add_days_iso(s.date, -(ago.to_i64()))
+        pts.push(HistoryPoint {
+            date: d.clone(),
+            captured_at: "${d}T06:15:22Z",
+            repos: s.totals.repos.saturating_sub(ago),
+            owners: s.totals.owners,
+            files: s.totals.files,
+            lines: s.totals.lines - ago * 1_000,
+            code_lines: s.totals.code_lines - ago * 900,
+            gross_lines: s.totals.gross_lines,
+            duplicate_lines: s.totals.duplicate_lines,
+            core_lines: s.groups.core.lines,
+            anomaly_lines: s.groups.anomaly.lines,
+            community_lines: s.groups.community.lines - ago * 1_000,
+            core_code_lines: s.groups.core.code_lines,
+            anomaly_code_lines: s.groups.anomaly.code_lines,
+            community_code_lines: s.groups.community.code_lines - ago * 900,
+            source_lines: s.kinds.source.lines,
+            test_lines: s.kinds.r#test.lines,
+            generated_lines: s.kinds.generated.lines,
+            vendor_lines: s.kinds.vendor.lines,
+            core_stars: s.totals.core_stars,
+            core_forks: s.totals.core_forks,
+        })
+    }
+    HistoryFile { schema_version: 1, updated_at: s.captured_at.clone(), points: pts }
+}
+
+priv fn read_u16_le(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() | (b[at + 1].to_u64() << 8)
+}
+
+priv fn read_u32_le(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() |
+        (b[at + 1].to_u64() << 8) |
+        (b[at + 2].to_u64() << 16) |
+        (b[at + 3].to_u64() << 24)
+}
+
+priv fn skip_str(b: [u8], mut pos: u64) -> str {
+    assert pos + 4 <= b.len()
+    let n = read_u32_le(b, pos)
+    pos += 4
+    assert pos + n <= b.len()
+    let s = std.text.from_utf8_lossy(b[pos..(pos + n)])
+    pos += n
+    s
+}
+
+priv fn skip_node(b: [u8], mut pos: u64) {
+    assert pos < b.len()
+    let tag_kind = b[pos]
+    pos += 1
+    if tag_kind == NODE_TEXT {
+        let _ = skip_str(b, mut pos)
+        return
+    }
+    assert tag_kind == NODE_ELEM
+    let _ = skip_str(b, mut pos)
+    assert pos + 2 <= b.len()
+    let ac = read_u16_le(b, pos)
+    pos += 2
+    for _ in 0..ac {
+        let _ = skip_str(b, mut pos)
+        let _ = skip_str(b, mut pos)
+    }
+    assert pos + 4 <= b.len()
+    let cc = read_u32_le(b, pos)
+    pos += 4
+    for _ in 0..cc {
+        skip_node(b, mut pos)
+    }
+}
+
+/// Decodes and validates an entire binary `Tape`, returning the list of opcodes seen.
+priv fn decode_tape_ops(t: Tape) -> Vec<u8> {
+    let b = t.bytes.view_of()
+    assert b.len() >= 1
+    let pos: u64 = 1
+    let ops: Vec<u8> = []
+    while pos < b.len() {
+        let op = b[pos]
+        pos += 1
+        ops.push(op)
+        if op == OP_REPLACE_CHILDREN || op == OP_APPEND_CHILDREN {
+            let _ = skip_str(b, mut pos)
+            assert pos + 4 <= b.len()
+            let n = read_u32_le(b, pos)
+            pos += 4
+            for _ in 0..n { skip_node(b, mut pos) }
+        } else if op == OP_REPLACE_WITH {
+            let _ = skip_str(b, mut pos)
+            skip_node(b, mut pos)
+        } else if op == OP_SET_TEXT || op == OP_SET_VALUE {
+            let _ = skip_str(b, mut pos)
+            let _ = skip_str(b, mut pos)
+        } else if op == OP_SET_ATTR || op == OP_SET_STYLE {
+            let _ = skip_str(b, mut pos)
+            let _ = skip_str(b, mut pos)
+            let _ = skip_str(b, mut pos)
+        } else if op == OP_TOGGLE_CLASS {
+            let _ = skip_str(b, mut pos)
+            let _ = skip_str(b, mut pos)
+            assert pos < b.len()
+            pos += 1
+        } else if op == OP_SET_OPEN || op == OP_FOCUS {
+            let _ = skip_str(b, mut pos)
+            assert pos < b.len()
+            pos += 1
+        } else if op == OP_SET_SEARCH || op == OP_BLUR {
+            let _ = skip_str(b, mut pos)
+        } else if op == OP_FOCUS_ROW_LINK {
+            assert pos + 4 <= b.len()
+            pos += 4
+        } else if op == OP_SCROLL_IF_OFFSCREEN {
+            let _ = skip_str(b, mut pos)
+            assert pos + 4 <= b.len()
+            pos += 4
+        } else {
+            assert false
+        }
+    }
+    assert pos == b.len()
+    ops
+}
+
+priv fn extract_attr_values(html: str, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    let len = html.len()
+    while pos < len {
+        let hit = html.find_from(prefix, pos) ?? len
+        if hit == len { break }
+        let start = hit + prefix.len()
+        let end = html.find_from("\"", start) ?? len
+        if end < len {
+            out.push(html[start..end].clone())
+        }
+        pos = end + 1
+    }
+    out
+}
+
+test "html escaping, safe_url, void tags, and json_script_escape" {
+    let attack = "</script><img src=x onerror=alert(1)> \"'&\u{2028}\u{2029}"
+    assert escape(attack) == "&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt; &quot;&#39;&amp;\u{2028}\u{2029}"
+
+    let j = json_script_escape(std.json.encode(attack))
+    assert !j.contains("<")
+    assert !j.contains(">")
+    assert !j.contains("&")
+    assert !j.contains("\u{2028}")
+    assert !j.contains("\u{2029}")
+    assert j.contains("\\u003c/script\\u003e")
+    assert j.contains("\\u2028\\u2029")
+    assert std.json.decode<str>(j)? == attack
+
+    assert safe_url("https://example.org/a") == "https://example.org/a"
+    assert safe_url("http://localhost:8080/") == "http://localhost:8080/"
+    assert safe_url("mailto:hi@example.org") == "mailto:hi@example.org"
+    assert safe_url("/data/repos.csv") == "/data/repos.csv"
+    assert safe_url("/") == "/"
+    assert safe_url("#methodology") == "#methodology"
+    assert safe_url("//evil.example/x") == "about:invalid"
+    assert safe_url("/\\evil.example") == "about:invalid"
+    assert safe_url("/a\\b") == "about:invalid"
+    assert safe_url("javascript:alert(1)") == "about:invalid"
+    assert safe_url("data:text/html,hi") == "about:invalid"
+    assert safe_url("relative/path") == "about:invalid"
+    assert safe_url("") == "about:invalid"
+    assert safe_url("https://example.org/\nx") == "about:invalid"
+
+    let bad_link = h("a", [attr("href", "javascript:alert(1)")], [txt("x")])
+    assert markup(bad_link) == "<a href=\"about:invalid\">x</a>"
+    assert markup(h("input", [attr("type", "search")], [])) == "<input type=\"search\">"
+    assert markup(h("br", [], [])) == "<br>"
+    assert raw_trusted("<b>ok</b>").as_str() == "<b>ok</b>"
+}
+
+test "csv_cell formula injection and quoting" {
+    let prefixes: Vec<str> = ["=", "+", "-", "@", "\t", "\r"]
+    for p in prefixes {
+        let cell = csv_cell("${p}x")
+        let stripped = if cell.starts_with("\"") { cell[1..cell.len()].clone() } else { cell }
+        assert stripped.starts_with("'$p")
+    }
+    assert csv_cell("a,\"b\"\r\nc") == "\"a,\"\"b\"\"\r\nc\""
+    assert csv_cell("=FORMULA(\"text\",2)") == "\"'=FORMULA(\"\"text\"\",2)\""
+    assert csv_cell("") == ""
+    assert csv_cell("MIT") == "MIT"
+}
+
+test "metadata lengths at digit and grouping boundaries" {
+    let s = make_snapshot(5)
+    let cases: Vec<u64> = [0, 1, 999, 1_000, 10_000_123, 999_999_999, 1_000_000_000_000, 9_007_199_254_740_991]
+    for lines in cases {
+        s.totals.lines = lines
+        s.totals.repos = (lines + 99) / 100
+        let m = meta(s)
+        assert m.description.len() >= 140 && m.description.len() <= 160
+        assert m.og_title.len() <= 40
+        assert TITLE.len() <= 60
+    }
+}
+
+test "note edge cases and select filters" {
+    let r = make_repo("bob/proj", .Community, 100, 90, 5, 1.0, "")
+    r.shared_lines = 90
+    r.shared_with_anomaly = 0
+    assert note(r, "anomalyco") == ""
+    r.vendor_lines = 87
+    assert note(r, "anomalyco") == "87% vendor"
+    r.vendor_lines = 0
+    r.shared_with_anomaly = 45
+    r.shared_with = .Some("anomalyco/blood")
+    assert note(r, "anomalyco") == "45% shared with anomalyco/blood"
+    r.shared_with = .Some("other/fork")
+    assert note(r, "anomalyco") == "45% shared with Anomaly"
+    r.shared_with_anomaly = 0
+    r.generated_lines = 50
+    assert note(r, "anomalyco") == "50% generated"
+    r.lines = 0
+    r.blood_share = 0.004
+    r.other_language = .Some("C")
+    assert note(r, "anomalyco") == "<1% Blood · C"
+
+    let s = make_snapshot(6)
+    let d = client_data(s, make_history(s, 1))
+    let first_name = d.repos[0].name.clone()
+    let f = Filters { group: .Anomaly, sort: .Stars, blood: true }
+    let filtered = select(d.repos.view_of(), f, .CodeLines)
+    assert filtered.len() == 2
+    assert filtered[0].stars >= filtered[1].stars
+    for row_item in filtered {
+        assert row_item.mostly && row_item.group != .Community
+    }
+    assert d.repos[0].name == first_name
+
+    let other = select(d.repos.view_of(), Filters { group: .Other }, .Lines)
+    assert other.len() == 1 && other[0].name == "anomalyco/tool"
+    let core_only = select(d.repos.view_of(), Filters { group: .Core }, .Lines)
+    assert core_only.len() == 1 && core_only[0].name == "anomalyco/blood"
+
+    // Unicode-aware search matches accented capitals in both directions.
+    d.repos[0].description = "Éclair parser and Über lexer"
+    assert select(d.repos.view_of(), Filters { q: "éclair" }, .Lines).len() == 1
+    assert select(d.repos.view_of(), Filters { q: "ÜBER" }, .Lines).len() == 1
+}
+
+test "day one index, escaping, IDs, targets, and 10-day deltas" {
+    let s = make_snapshot(60)
+    let attack = "</script><img src=x onerror=alert(1)> \"'&\u{2028}\u{2029}"
+    s.repos[0].description = attack
+    s.repos[0].license = .Some("=FORMULA(\"text\",2)")
+    let site = parse_site_url("https://example.org/")?
+    let h1 = make_history(s, 1)
+    let html = render_index(s, h1, site, "body{}", "/assets/boot.0123456789.js", "/assets/app.0123456789.wasm")
+
+    assert html.contains("data-chart=\"repos\"")
+    assert html.contains("class=\"bar partial\"")
+    assert !html.contains("id=\"change\"")
+    assert !html.contains("<img src=x")
+    assert html.contains("&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt; &quot;&#39;&amp;")
+    assert html.contains("rel=\"canonical\" href=\"https://example.org/\"")
+    assert html.contains("<script type=\"module\" src=\"/assets/boot.0123456789.js\" data-wasm=\"/assets/app.0123456789.wasm\"></script>")
+    assert html.contains("mask=\"url(#bs-watch-knockout)\"")
+    assert std.text.count(html, "role=\"tablist\"") == 4
+    assert std.text.count(html, "aria-selected=\"true\" tabindex=\"0\"") == 4
+
+    let tb_start = html.find("<tbody>")?
+    let tb_end = html.find("</tbody>")?
+    assert std.text.count(html[tb_start..tb_end], "<tr>") == 50
+
+    let ids = extract_attr_values(html, " id=\"")
+    let seen: Set<str> = Set.new()
+    let stamp_inks: u64 = 0
+    for id in ids {
+        assert seen.insert(id.clone())
+        if id.starts_with("bs-stamp-ink") { stamp_inks += 1 }
+    }
+    assert stamp_inks == 4
+    for target in extract_attr_values(html, " aria-controls=\"") { assert seen.contains(target) }
+    for target in extract_attr_values(html, " aria-labelledby=\"") { assert seen.contains(target) }
+    for target in extract_attr_values(html, " href=\"#") { assert seen.contains(target) }
+
+    let csv = render_csv(s)
+    assert csv.contains(",\"'=FORMULA(\"\"text\"\",2)\",")
+    assert std.text.count(csv, "\r\n") == s.repos.len() + 1
+
+    let d1 = client_data(s, h1)
+    let baseline = markup(graph(d1, series(d1, .Lines, .Lines)))
+    assert baseline.contains("Daily line tracking started")
+    assert baseline.contains("id=\"cursor\"")
+    assert !baseline.contains("L1000")
+
+    let h10 = make_history(s, 10)
+    let html10 = render_index(s, h10, site, "body{}", "/assets/boot.js", "/assets/app.wasm")
+    assert html10.contains("data-chart=\"lines\"")
+    assert html10.contains("class=\"trace community\"")
+    assert html10.contains("+1,000 lines · +1 repo")
+    let d10 = client_data(s, h10)
+    let code_plot = series(d10, .Lines, .CodeLines)
+    assert reading(code_plot, 9).value.contains("${fmt_u64(s.totals.code_lines)} code lines · +900")
+    assert code_plot.points[9].community == s.groups.community.code_lines
+    assert headline(d10, .CodeLines).change.contains("+900")
+    assert markup(composition(d10, .Kind, .CodeLines, Filters {})).contains(fmt_u64(s.kinds.r#test.code_lines))
+    assert markup(composition(d10, .Owner, .Lines, Filters {})).contains(fmt_u64(s.groups.core.lines))
+}
+
+test "hero fit at digit boundary and chart variants including empty" {
+    let s = make_snapshot(5)
+    let d = client_data(s, make_history(s, 1))
+    d.totals.lines = 100_000_000
+    d.totals.code_lines = 99_999_999
+    let h_html = markup(hero(d, ""))
+    let f_pos = h_html.find("--fit:")? + 6
+    let f_end = h_html.find_from("cqi", f_pos)?
+    let fit = std.num.parse_f64(h_html[f_pos..f_end])?
+    let hl_l = headline(d, .Lines)
+    let hl_c = headline(d, .CodeLines)
+    assert (hl_l.count.len().to_f64() * 0.545 - 0.21 * 2.0) * fit < 100.0
+    assert (hl_c.count.len().to_f64() * 0.545 - 0.21 * 2.0) * fit < 100.0
+    assert hl_l.change == ""
+
+    let d2 = client_data(s, make_history(s, 2))
+    let lp = series(d2, .Lines, .Lines)
+    assert lp.points[0].x == 0.0 && lp.points[1].x == 1.0
+    assert markup(growth_lead(d2, .Lines, .Lines)).contains("+1,000")
+    assert markup(growth_lead(d2, .Lines, .CodeLines)).contains("+900")
+    assert markup(graph(d2, series(d2, .Stars, .Lines))).contains("id=\"wash\"")
+    let rp = series(d2, .Repos, .Lines)
+    assert reading(rp, rp.points.len() - 1).value.contains("so far")
+    assert markup(graph(d2, rp)).contains("v0.0.22")
+
+    d2.repo_creation = []
+    d2.points = []
+    d2.star_history = []
+    let empty_r = series(d2, .Repos, .Lines)
+    assert reading(empty_r, 0).value == "No samples yet"
+    assert markup(growth_lead(d2, .Repos, .Lines)).contains("no creation dates yet.")
+    assert markup(graph(d2, series(d2, .Lines, .Lines))).contains("No daily line snapshots yet.")
+}
+
+test "rewrite_css, /watch base path, and headers SSOT" {
+    let css = "a{src:url(\"/fonts/a.woff2\");background:url(\"/print.svg\");mask:url(\"/footer-signature.svg\");x:url(\"//cdn/x\");y:url(#bs-ink)}"
+    let rw = rewrite_css(css, "/watch")
+    assert rw.contains("url(\"/watch/fonts/a.woff2\")")
+    assert rw.contains("url(\"/watch/print.svg\")")
+    assert rw.contains("url(\"/watch/footer-signature.svg\")")
+    assert rw.contains("url(\"//cdn/x\")")
+    assert rw.contains("url(#bs-ink)")
+    assert rewrite_css(rw, "/watch") == rw
+    assert rewrite_css(css, "") == css
+
+    let s = make_snapshot(4)
+    let site = parse_site_url("https://blood-lang.org/watch/")?
+    let html = render_index(s, make_history(s, 1), site, css, "/watch/assets/boot.js", "/watch/assets/app.wasm")
+    assert html.contains("href=\"/watch/\"")
+    assert html.contains("href=\"/watch/data/repos.csv\"")
+    assert html.contains("href=\"/watch/data/latest.json\"")
+    assert html.contains("href=\"/watch/data/history.json\"")
+    assert html.contains("href=\"/watch/llms.txt\"")
+    assert html.contains("href=\"/watch/fonts/openmono-kinky-400.woff2\"")
+    assert html.contains("rel=\"canonical\" href=\"https://blood-lang.org/watch/\"")
+    assert html.contains("url(\"/watch/print.svg\")")
+    assert render_missing(site, css).contains("<a href=\"/watch/\">Back to Blood Watch</a>")
+    let man = render_manifest(site)
+    assert man.contains("\"start_url\":\"/watch/\"")
+    assert man.contains("\"scope\":\"/watch/\"")
+    assert man.contains("\"src\":\"/watch/icon-192.png\"")
+    assert render_robots(site).contains("Sitemap: https://blood-lang.org/watch/sitemap.xml")
+    assert render_sitemap(s, site).contains("<loc>https://blood-lang.org/watch/</loc>")
+
+    let hf = render_headers_file()
+    assert hf.starts_with("/*\n")
+    let first_blank = hf.find("\n\n")?
+    assert !hf[0..first_blank].contains("Cache-Control")
+    assert hf.contains("/assets/*.wasm\n  Content-Type: application/wasm\n")
+    assert hf.contains("wasm-unsafe-eval")
+
+    let h_http = headers_for("/assets/app.123.wasm", 200, false)
+    let h_https = headers_for("/assets/app.123.wasm", 200, true)
+    assert h_https.len() == h_http.len() + 1
+    let h_404 = headers_for("/assets/missing.js", 404, false)
+    let has_reval = false
+    for kv in h_404 {
+        if kv.0 == "Cache-Control" && kv.1 == "public, max-age=0, must-revalidate" { has_reval = true }
+    }
+    assert has_reval
+}
+
+priv fn srgb_lin(c: u8) -> f64 {
+    let v = c.to_f64() / 255.0
+    if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+priv fn lum(r: u8, g: u8, b: u8) -> f64 {
+    0.2126 * srgb_lin(r) + 0.7152 * srgb_lin(g) + 0.0722 * srgb_lin(b)
+}
+
+test "WCAG contrast of palette tokens on ground and surface" {
+    let ground = lum(0x0a, 0x0a, 0x0a)
+    let surface = lum(0x14, 0x14, 0x14)
+    let text_inks: Vec<f64> = [
+        lum(0xf2, 0xf2, 0xf2),
+        lum(0xe6, 0xe6, 0xe6),
+        lum(0xa2, 0xa2, 0xa2),
+        lum(0x90, 0x90, 0x90),
+        lum(0xf4, 0x55, 0x6b),
+        lum(0xff, 0x5c, 0x72),
+        lum(0xd4, 0xd1, 0xcb),
+    ]
+    let bases: Vec<f64> = [ground, surface]
+    for base in bases {
+        for ink in text_inks {
+            assert (ink + 0.05) / (base + 0.05) >= 4.5
+        }
+        assert (lum(0xdc, 0x1f, 0x3a) + 0.05) / (base + 0.05) >= 3.0
+        assert (lum(0xf8, 0x34, 0x4f) + 0.05) / (base + 0.05) >= 3.0
+        assert (lum(0xf4, 0x55, 0x6b) + 0.05) / (base + 0.05) >= 5.5
+    }
+    assert (lum(0xf8, 0x34, 0x4f) + 0.05) / (ground + 0.05) >= 4.5
+}
+
+test "App state machine and binary Tape decoding" {
+    let s = make_snapshot(180)
+    let d = client_data(s, make_history(s, 1))
+    let json = std.json.encode(d)
+
+    // Clean init leaves prerendered DOM untouched.
+    let init0 = App.init(json, "", "")?
+    let app = init0.0
+    assert init0.1.is_empty()
+    assert app.rendered == 50
+    assert app.cursor_idx == 2
+
+    // Init with query params + #methodology hash.
+    let init1 = App.init(json, "?metric=code&kind=generated&blood=1&sort=stars&q=gen", "#methodology")?
+    let ops1 = decode_tape_ops(init1.1)
+    assert ops1.contains(OP_SET_OPEN)
+    assert ops1.contains(OP_SET_SEARCH)
+    assert init1.0.metric == .CodeLines
+    assert init1.0.mode == .Kind
+    assert init1.0.filters.blood
+    assert init1.0.filters.sort == .Stars
+
+    // Pagination appends rows and focuses first newly appended row.
+    let t_more = app.click(ClickEvent { id: "more" })
+    let ops_more = decode_tape_ops(t_more)
+    assert app.rendered == 150
+    assert ops_more.contains(OP_APPEND_CHILDREN)
+    assert ops_more.contains(OP_FOCUS_ROW_LINK)
+
+    // Search, sort, metric, mode, chart, choose_part, reset.
+    let _ = decode_tape_ops(app.input_query("genlib"))
+    assert app.rendered == 1
+    let _ = decode_tape_ops(app.change_sort("stars"))
+    assert app.filters.sort == .Stars
+    let _ = decode_tape_ops(app.click(ClickEvent { id: "metric-codeLines", parent_id: "metric", value: "codeLines" }))
+    assert app.metric == .CodeLines
+    let _ = decode_tape_ops(app.click(ClickEvent { id: "mode-kind", parent_id: "mode", value: "kind" }))
+    assert app.mode == .Kind
+    let t_part = app.click(ClickEvent { part: "generated" })
+    assert decode_tape_ops(t_part).contains(OP_SCROLL_IF_OFFSCREEN)
+    assert app.filters.kind is .Some(.Generated)
+    let _ = decode_tape_ops(app.click(ClickEvent { id: "mode-owner", parent_id: "mode", value: "owner" }))
+    let _ = decode_tape_ops(app.click(ClickEvent { part: "core" }))
+    assert app.filters.group == .Core
+    let _ = decode_tape_ops(app.click(ClickEvent { id: "reset" }))
+    assert app.filters == Filters {}
+    assert app.rendered == 50
+
+    // Chart switch + pointer scrub + no-op on same index + pointer_out.
+    let _ = decode_tape_ops(app.click(ClickEvent { id: "charts-stars", parent_id: "charts", value: "stars" }))
+    assert app.chart == .Stars
+    let t_p0 = app.handle_pointer(0.0)
+    assert !t_p0.is_empty() && app.cursor_idx == 0
+    let _ = decode_tape_ops(t_p0)
+    assert app.handle_pointer(0.01).is_empty()
+    let _ = decode_tape_ops(app.pointer_out())
+    assert app.cursor_idx == 2
+
+    // Keyboard: '/', Escape (clear vs blur), tab wrap, plot arrow, hashchange.
+    let t_slash = app.keydown(KeyEvent { key: "/" })
+    assert (t_slash.bytes[0] & FLAG_PREVENT_DEFAULT) != 0
+    assert decode_tape_ops(t_slash).contains(OP_FOCUS)
+
+    let _ = decode_tape_ops(app.input_query("abc"))
+    let t_esc1 = app.keydown(KeyEvent { key: "Escape", active_id: "query" })
+    assert (t_esc1.bytes[0] & FLAG_PREVENT_DEFAULT) != 0
+    assert app.filters.q == ""
+    let _ = decode_tape_ops(t_esc1)
+    let t_esc2 = app.keydown(KeyEvent { key: "Escape", active_id: "query" })
+    assert decode_tape_ops(t_esc2).contains(OP_BLUR)
+
+    let t_wrap = app.keydown(KeyEvent { key: "ArrowRight", active_id: "group-anomaly", active_parent_id: "group", active_value: "anomaly", in_choices: true })
+    assert (t_wrap.bytes[0] & FLAG_PREVENT_DEFAULT) != 0
+    assert app.filters.group == .All
+    let _ = decode_tape_ops(t_wrap)
+
+    let t_left = app.keydown(KeyEvent { key: "ArrowLeft", active_id: "plot" })
+    assert (t_left.bytes[0] & FLAG_PREVENT_DEFAULT) != 0
+    assert app.cursor_idx == 1
+    let _ = decode_tape_ops(t_left)
+
+    let t_hash = app.handle_event(EV_HASHCHANGE, "#methodology")
+    assert decode_tape_ops(t_hash).contains(OP_SET_OPEN)
+
+    // Empty plot pointer_out does not trap.
+    app.plot.points = []
+    assert app.pointer_out().is_empty()
+    assert app.handle_pointer(0.5).is_empty()
+}

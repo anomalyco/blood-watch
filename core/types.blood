@@ -1,0 +1,501 @@
+namespace core
+
+/// Ownership group of a tracked repository.
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum RepoGroup {
+    Core
+    Anomaly
+    Community
+}
+
+/// Returns the lowercase wire name of a repository group.
+pub fn RepoGroup.as_str(g: RepoGroup) -> str {
+    match g {
+        .Core => "core"
+        .Anomaly => "anomaly"
+        .Community => "community"
+    }
+}
+
+/// Classification of a tracked `.blood` file.
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum FileKind {
+    Source
+    Test
+    Generated
+    Vendor
+}
+
+/// Returns the lowercase wire name of a file kind.
+pub fn FileKind.as_str(k: FileKind) -> str {
+    match k {
+        .Source => "source"
+        .Test => "test"
+        .Generated => "generated"
+        .Vendor => "vendor"
+    }
+}
+
+/// Aggregated deduplicated counts for one repository group.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GroupTotals {
+    pub repos: u64
+    pub files: u64
+    pub lines: u64
+    pub code_lines: u64
+}
+
+/// Deduplicated counts keyed by repository group.
+@derive(Eq, std.Json)
+pub struct Groups {
+    pub core: GroupTotals
+    pub anomaly: GroupTotals
+    pub community: GroupTotals
+}
+
+/// Aggregated deduplicated counts for one file kind.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct KindTotals {
+    pub files: u64
+    pub lines: u64
+    pub code_lines: u64
+}
+
+/// Deduplicated counts keyed by file kind.
+@derive(Eq, std.Json)
+pub struct Kinds {
+    pub source: KindTotals
+    @std.Json(rename: "test")
+    pub r#test: KindTotals
+    pub generated: KindTotals
+    pub vendor: KindTotals
+}
+
+/// One repository entry in a snapshot.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RepoEntry {
+    pub name: str
+    pub group: RepoGroup
+    pub owner: str
+    pub owner_type: str
+    pub description: str
+    pub commit: str
+    pub branch: str
+    pub files: u64
+    pub lines: u64
+    pub code_lines: u64
+    pub test_lines: u64
+    pub vendor_lines: u64
+    pub generated_lines: u64
+    pub shared_lines: u64
+    pub shared_with_anomaly: u64
+    pub shared_with: Option<str>
+    pub blood_bytes: u64
+    pub other_bytes: u64
+    pub blood_share: f64
+    pub other_language: Option<str>
+    pub stars: u64
+    pub forks: u64
+    pub created_at: str
+    pub pushed_at: str
+    pub archived: bool
+    pub license: Option<str>
+}
+
+/// Daily count of newly created repositories since launch.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DailyRepoCreation {
+    pub date: str
+    pub created: u64
+    pub cumulative: u64
+    pub partial: bool
+}
+
+/// One sampled point in the core repository's star history.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct StarPoint {
+    pub at: str
+    pub stars: u64
+}
+
+/// One published release of the core repository.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ReleaseEntry {
+    pub tag: str
+    pub at: str
+}
+
+/// Line counts for one top-level area of the core repository.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CoreArea {
+    pub name: str
+    pub files: u64
+    pub lines: u64
+    pub code_lines: u64
+}
+
+/// Top-level ecosystem totals in a snapshot.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Totals {
+    pub repos: u64
+    pub owners: u64
+    pub community_owners: u64
+    pub files: u64
+    pub lines: u64
+    pub code_lines: u64
+    pub gross_files: u64
+    pub gross_lines: u64
+    pub gross_code_lines: u64
+    pub duplicate_files: u64
+    pub duplicate_lines: u64
+    pub pre_launch_repos: u64
+    pub new_repos_since_launch: u64
+    pub blood_first_repos: u64
+    pub core_stars: u64
+    pub core_forks: u64
+}
+
+/// Summary of the core repository and its areas and releases.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CoreInfo {
+    pub name: str
+    pub commit: str
+    pub stars: u64
+    pub forks: u64
+    pub lines: u64
+    pub code_lines: u64
+    pub files: u64
+    pub areas: Vec<CoreArea>
+    pub releases: Vec<ReleaseEntry>
+}
+
+/// Collection scope and exclusion counters for a snapshot.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Coverage {
+    pub launch_epoch: str
+    pub max_blob_bytes: u64
+    pub ignored_cache_files: u64
+    pub oversized_files: u64
+    pub excluded_truncated_repos: u64
+    pub excluded_error_repos: u64
+}
+
+/// Full ecosystem snapshot (`data/latest.json`).
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Snapshot {
+    pub schema_version: u64
+    pub date: str
+    pub captured_at: str
+    pub totals: Totals
+    pub groups: Groups
+    pub kinds: Kinds
+    pub core: CoreInfo
+    pub coverage: Coverage
+    pub repo_creation: Vec<DailyRepoCreation>
+    pub star_history: Vec<StarPoint>
+    pub repos: Vec<RepoEntry>
+}
+
+/// One daily summary point in `data/history.json` and `data/snapshots/YYYY-MM-DD.json`.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct HistoryPoint {
+    pub date: str
+    pub captured_at: str
+    pub repos: u64
+    pub owners: u64
+    pub files: u64
+    pub lines: u64
+    pub code_lines: u64
+    pub gross_lines: u64
+    pub duplicate_lines: u64
+    pub core_lines: u64
+    pub anomaly_lines: u64
+    pub community_lines: u64
+    pub core_code_lines: u64
+    pub anomaly_code_lines: u64
+    pub community_code_lines: u64
+    pub source_lines: u64
+    pub test_lines: u64
+    pub generated_lines: u64
+    pub vendor_lines: u64
+    pub core_stars: u64
+    pub core_forks: u64
+}
+
+/// Historical time series file (`data/history.json`).
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct HistoryFile {
+    pub schema_version: u64
+    pub updated_at: str = ""
+    pub points: Vec<HistoryPoint>
+}
+
+/// Active line-count metric.
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum Metric {
+    Lines
+    CodeLines
+}
+
+/// Returns the wire name of a metric (`"lines"` or `"codeLines"`).
+pub fn Metric.as_str(m: Metric) -> str {
+    match m {
+        .Lines => "lines"
+        .CodeLines => "codeLines"
+    }
+}
+
+/// Repository table sort order.
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Sort {
+    Lines
+    Stars
+    Newest
+    Updated
+}
+
+/// Returns the lowercase wire name of a sort order.
+pub fn Sort.as_str(s: Sort) -> str {
+    match s {
+        .Lines => "lines"
+        .Stars => "stars"
+        .Newest => "newest"
+        .Updated => "updated"
+    }
+}
+
+/// Repository table group filter.
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum GroupFilter {
+    All
+    Community
+    Anomaly
+    Core
+    Other
+}
+
+/// Returns the lowercase wire name of a group filter.
+pub fn GroupFilter.as_str(g: GroupFilter) -> str {
+    match g {
+        .All => "all"
+        .Community => "community"
+        .Anomaly => "anomaly"
+        .Core => "core"
+        .Other => "other"
+    }
+}
+
+/// Breakdown composition mode.
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Mode {
+    Owner
+    Kind
+}
+
+/// Returns the lowercase wire name of a composition mode.
+pub fn Mode.as_str(m: Mode) -> str {
+    match m {
+        .Owner => "owner"
+        .Kind => "kind"
+    }
+}
+
+/// Active growth chart tab.
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Chart {
+    Repos
+    Stars
+    Lines
+}
+
+/// Returns the lowercase wire name of a chart tab.
+pub fn Chart.as_str(c: Chart) -> str {
+    match c {
+        .Repos => "repos"
+        .Stars => "stars"
+        .Lines => "lines"
+    }
+}
+
+/// Active repository table filter state.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Filters {
+    pub q: str = ""
+    pub group: GroupFilter = .All
+    pub kind: Option<FileKind> = .None
+    pub blood: bool = false
+    pub sort: Sort = .Lines
+}
+
+/// Compact repository row shared between SSR and the WASM client.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Row {
+    pub name: str
+    pub group: RepoGroup
+    pub description: str
+    pub commit: str
+    pub files: u64
+    pub lines: u64
+    pub code_lines: u64
+    pub stars: u64
+    pub created_at: str
+    pub pushed_at: str
+    pub mostly: bool
+    pub contains: Vec<FileKind>
+    pub note: str
+}
+
+/// Compact daily history point embedded in the client payload.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ClientPoint {
+    pub date: str
+    pub repos: u64
+    pub lines: u64
+    pub code_lines: u64
+    pub community_lines: u64
+    pub community_code_lines: u64
+}
+
+/// Maximum per-repository line counts for scaling inline bars.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MaxCounts {
+    pub lines: u64
+    pub code_lines: u64
+}
+
+/// Compact payload embedded in `#bw-data` for both SSR and WASM rendering.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Data {
+    pub groups: Groups
+    pub kinds: Kinds
+    pub repo_creation: Vec<DailyRepoCreation>
+    pub star_history: Vec<StarPoint>
+    pub date: str
+    pub totals: Totals
+    pub points: Vec<ClientPoint>
+    pub repos: Vec<Row>
+    pub max: MaxCounts
+    pub core: str
+    @std.Json(omit_empty: true)
+    pub release: Option<ReleaseEntry> = .None
+    pub launch: str
+}
+
+/// Normalized canonical site URL split into origin and optional base path prefix.
+@derive(Eq, std.Show)
+pub struct SiteUrl {
+    pub full: str
+    pub origin: str
+    pub base: str
+}
+
+/// Parses an `http://` or `https://` site URL with an optional base path prefix.
+///
+/// Accepts a single optional trailing slash (stripped from `base` and `full`).
+/// Rejects non-http(s) schemes, empty hosts, userinfo, whitespace/control bytes,
+/// backslashes, query strings, fragments, `.` or `..` segments, empty path segments,
+/// and base-path segment bytes outside RFC 3986 unreserved `[A-Za-z0-9._~-]`.
+pub fn parse_site_url(raw: str) -> SiteUrl fails { std.Malformed } {
+    let scheme_end: u64 = if raw.starts_with("https://") {
+        8
+    } else if raw.starts_with("http://") {
+        7
+    } else {
+        fail std.Malformed { at: 0 }
+    }
+
+    let len = raw.len()
+    for i in 0..len {
+        let b = raw.byte(i)
+        if b <= ' ' || b == 127 || b == '?' || b == '#' || b == '\\' {
+            fail std.Malformed { at: i }
+        }
+    }
+
+    let slash = raw.find_from("/", scheme_end) ?? len
+    if slash == scheme_end {
+        fail std.Malformed { at: scheme_end }
+    }
+    for i in scheme_end..slash {
+        if raw.byte(i) == '@' {
+            fail std.Malformed { at: i }
+        }
+    }
+
+    let origin = raw[0..slash].clone()
+    if slash == len || slash + 1 == len {
+        return SiteUrl { full: origin.clone(), origin, base: "" }
+    }
+
+    let end = if raw.byte(len - 1) == '/' { len - 1 } else { len }
+    let seg_start = slash + 1
+    while seg_start <= end {
+        let seg_end = raw.find_from("/", seg_start) ?? end
+        let stop = if seg_end > end { end } else { seg_end }
+        let seg_len = stop - seg_start
+        if seg_len == 0 {
+            fail std.Malformed { at: seg_start }
+        }
+        let seg = raw[seg_start..stop]
+        if seg == "." || seg == ".." {
+            fail std.Malformed { at: seg_start }
+        }
+        for i in seg_start..stop {
+            if !is_base_segment_byte(raw.byte(i)) {
+                fail std.Malformed { at: i }
+            }
+        }
+        if stop == end {
+            break
+        }
+        seg_start = stop + 1
+    }
+
+    let base = raw[slash..end].clone()
+    let full = "$origin$base"
+    SiteUrl { full, origin, base }
+}
+
+/// Returns `true` for RFC 3986 unreserved bytes (`[A-Za-z0-9._~-]`) allowed in base-path segments.
+pub fn is_base_segment_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') ||
+        (b >= 'a' && b <= 'z') ||
+        (b >= '0' && b <= '9') ||
+        b == '.' || b == '_' || b == '~' || b == '-'
+}
+
+/// Joins a site-root-relative path (such as `"/data/repos.csv"` or `"/"`) onto `u.base`.
+pub fn SiteUrl.path(u: SiteUrl, rel: str) -> str {
+    if rel.starts_with("/") {
+        if u.base.is_empty() { rel.clone() } else { "${u.base}$rel" }
+    } else if u.base.is_empty() {
+        "/$rel"
+    } else {
+        "${u.base}/$rel"
+    }
+}

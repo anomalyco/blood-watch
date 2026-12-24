@@ -1,0 +1,744 @@
+namespace core
+
+/// Binary DOM tape opcodes (v1). All strings are `u32`-LE length-prefixed UTF-8.
+pub const OP_REPLACE_CHILDREN: u8 = 1
+pub const OP_APPEND_CHILDREN: u8 = 2
+pub const OP_REPLACE_WITH: u8 = 3
+pub const OP_SET_TEXT: u8 = 4
+pub const OP_SET_ATTR: u8 = 5
+pub const OP_SET_STYLE: u8 = 6
+pub const OP_TOGGLE_CLASS: u8 = 7
+pub const OP_SET_VALUE: u8 = 8
+pub const OP_SET_OPEN: u8 = 9
+pub const OP_SET_SEARCH: u8 = 10
+pub const OP_FOCUS: u8 = 11
+pub const OP_FOCUS_ROW_LINK: u8 = 12
+pub const OP_BLUR: u8 = 13
+pub const OP_SCROLL_IF_OFFSCREEN: u8 = 14
+
+/// `OP_FOCUS` bit flags.
+pub const FOCUS_PREVENT_SCROLL: u8 = 1
+pub const FOCUS_SELECT: u8 = 2
+
+/// Event kinds accepted by `App.handle_event`.
+pub const EV_CLICK: u32 = 1
+pub const EV_INPUT_QUERY: u32 = 2
+pub const EV_CHANGE_SORT: u32 = 3
+pub const EV_POINTER_OUT: u32 = 4
+pub const EV_KEYDOWN: u32 = 5
+pub const EV_HASHCHANGE: u32 = 6
+
+/// Pure interactive client state machine (compiled to `wasm32` and tested natively).
+pub struct App {
+    pub data: Data
+    pub filters: Filters
+    pub metric: Metric
+    pub mode: Mode
+    pub chart: Chart
+    pub plot: Plot
+    pub limit: u64
+    pub rendered: u64
+    pub cursor_idx: u64
+    pub base: str
+}
+
+priv fn op_replace_children(mut t: Tape, sel: str, children: [Child]) {
+    t.push_u8(OP_REPLACE_CHILDREN)
+    t.push_str(sel)
+    t.push_u32(children.len().to_u32())
+    for c in children {
+        write_child(mut t, c)
+    }
+}
+
+priv fn op_replace_nodes(mut t: Tape, sel: str, nodes: [Node]) {
+    t.push_u8(OP_REPLACE_CHILDREN)
+    t.push_str(sel)
+    t.push_u32(nodes.len().to_u32())
+    for n in nodes {
+        write_node(mut t, n)
+    }
+}
+
+priv fn op_append_nodes(mut t: Tape, sel: str, nodes: [Node]) {
+    t.push_u8(OP_APPEND_CHILDREN)
+    t.push_str(sel)
+    t.push_u32(nodes.len().to_u32())
+    for n in nodes {
+        write_node(mut t, n)
+    }
+}
+
+priv fn op_replace_with(mut t: Tape, sel: str, node: Node) {
+    t.push_u8(OP_REPLACE_WITH)
+    t.push_str(sel)
+    write_node(mut t, node)
+}
+
+priv fn op_set_text(mut t: Tape, sel: str, text: str) {
+    t.push_u8(OP_SET_TEXT)
+    t.push_str(sel)
+    t.push_str(text)
+}
+
+priv fn op_set_attr(mut t: Tape, sel: str, name: str, value: str) {
+    t.push_u8(OP_SET_ATTR)
+    t.push_str(sel)
+    t.push_str(name)
+    t.push_str(value)
+}
+
+priv fn op_set_style(mut t: Tape, sel: str, prop: str, value: str) {
+    t.push_u8(OP_SET_STYLE)
+    t.push_str(sel)
+    t.push_str(prop)
+    t.push_str(value)
+}
+
+priv fn op_toggle_class(mut t: Tape, sel: str, cls: str, on: bool) {
+    t.push_u8(OP_TOGGLE_CLASS)
+    t.push_str(sel)
+    t.push_str(cls)
+    t.push_u8(if on { 1 } else { 0 })
+}
+
+priv fn op_set_value(mut t: Tape, sel: str, value: str) {
+    t.push_u8(OP_SET_VALUE)
+    t.push_str(sel)
+    t.push_str(value)
+}
+
+priv fn op_set_open(mut t: Tape, sel: str, on: bool) {
+    t.push_u8(OP_SET_OPEN)
+    t.push_str(sel)
+    t.push_u8(if on { 1 } else { 0 })
+}
+
+priv fn op_set_search(mut t: Tape, search: str) {
+    t.push_u8(OP_SET_SEARCH)
+    t.push_str(search)
+}
+
+priv fn op_focus(mut t: Tape, sel: str, flags: u8) {
+    t.push_u8(OP_FOCUS)
+    t.push_str(sel)
+    t.push_u8(flags)
+}
+
+priv fn op_focus_row_link(mut t: Tape, idx: u64) {
+    t.push_u8(OP_FOCUS_ROW_LINK)
+    t.push_u32(idx.to_u32())
+}
+
+priv fn op_blur(mut t: Tape, sel: str) {
+    t.push_u8(OP_BLUR)
+    t.push_str(sel)
+}
+
+priv fn op_scroll_if_offscreen(mut t: Tape, sel: str, margin: u32) {
+    t.push_u8(OP_SCROLL_IF_OFFSCREEN)
+    t.push_str(sel)
+    t.push_u32(margin)
+}
+
+priv fn parse_metric(s: str) -> Option<Metric> {
+    match s {
+        "lines" => .Some(.Lines)
+        "codeLines" => .Some(.CodeLines)
+        _ => .None
+    }
+}
+
+priv fn parse_mode(s: str) -> Option<Mode> {
+    match s {
+        "owner" => .Some(.Owner)
+        "kind" => .Some(.Kind)
+        _ => .None
+    }
+}
+
+priv fn parse_chart(s: str) -> Option<Chart> {
+    match s {
+        "repos" => .Some(.Repos)
+        "stars" => .Some(.Stars)
+        "lines" => .Some(.Lines)
+        _ => .None
+    }
+}
+
+priv fn parse_group(s: str) -> Option<GroupFilter> {
+    match s {
+        "all" => .Some(.All)
+        "community" => .Some(.Community)
+        "anomaly" => .Some(.Anomaly)
+        "core" => .Some(.Core)
+        "other" => .Some(.Other)
+        _ => .None
+    }
+}
+
+priv fn parse_kind(s: str) -> Option<FileKind> {
+    match s {
+        "source" => .Some(.Source)
+        "test" => .Some(.Test)
+        "generated" => .Some(.Generated)
+        "vendor" => .Some(.Vendor)
+        _ => .None
+    }
+}
+
+priv fn parse_sort(s: str) -> Option<Sort> {
+    match s {
+        "lines" => .Some(.Lines)
+        "stars" => .Some(.Stars)
+        "newest" => .Some(.Newest)
+        "updated" => .Some(.Updated)
+        _ => .None
+    }
+}
+
+priv fn query_get(pairs: [(str, str)], key: str) -> Option<str> {
+    for p in pairs {
+        if p.0 == key {
+            return .Some(p.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn tab_keys(app: App, id: str) -> Vec<str> {
+    match id {
+        "metric" => ["lines", "codeLines"]
+        "mode" => ["owner", "kind"]
+        "group" => ["all", "community", "anomaly"]
+        "charts" => {
+            if initial_chart(app.data) == .Lines {
+                ["lines", "repos", "stars"]
+            } else {
+                ["repos", "stars", "lines"]
+            }
+        }
+        _ => []
+    }
+}
+
+priv fn tab_panel(id: str) -> str {
+    match id {
+        "metric" => "#headline"
+        "mode" => "#composition"
+        "charts" => "#graph"
+        "group" => "#results"
+        _ => ""
+    }
+}
+
+priv fn activate(app: App, mut t: Tape, id: str, selected: str) {
+    let keys = tab_keys(app, id)
+    let panel = tab_panel(id)
+    for key in keys {
+        let active = key == selected
+        let btn_id = "$id-$key"
+        let sel = "#$btn_id"
+        op_set_attr(mut t, sel, "aria-selected", if active { "true" } else { "false" })
+        op_set_attr(mut t, sel, "tabindex", if active { "0" } else { "-1" })
+        if active && !panel.is_empty() {
+            op_set_attr(mut t, panel, "aria-labelledby", btn_id)
+        }
+    }
+}
+
+priv fn sync_url(app: App, mut t: Tape) {
+    let pairs: Vec<(str, str)> = []
+    if app.metric != .Lines { pairs.push(("metric", "code")) }
+    if app.filters.group != .All { pairs.push(("group", app.filters.group.as_str())) }
+    if app.filters.kind is .Some(k) { pairs.push(("kind", k.as_str())) }
+    if app.filters.blood { pairs.push(("blood", "1")) }
+    if app.filters.sort != .Lines { pairs.push(("sort", app.filters.sort.as_str())) }
+    if !app.filters.q.is_empty() { pairs.push(("q", app.filters.q.clone())) }
+    let encoded = encode_query(pairs.view_of())
+    let search = if encoded.is_empty() { "" } else { "?$encoded" }
+    op_set_search(mut t, search)
+}
+
+priv fn refresh_rows(mut app: App, mut t: Tape, append: bool) {
+    let idxs = select_indices(app.data.repos.view_of(), app.filters, app.metric)
+    let total_matched = idxs.len()
+    let first: u64 = if append { app.rendered } else { 0 }
+    if !append {
+        let hdr: Vec<Node> = [headers(app.metric, app.filters.sort)]
+        op_replace_nodes(mut t, "thead", hdr.view_of())
+        op_toggle_class(mut t, "table", "show-stars", app.filters.sort == .Stars)
+        app.limit = INITIAL_LIMIT
+    }
+    let end = std.num.min(app.limit, total_matched)
+    let start = std.num.min(first, end)
+    let visible: Vec<Node> = Vec.with_capacity(end - start)
+    for i in start..end {
+        visible.push(row(app.data.repos[idxs[i]], app.data, app.metric, app.filters.sort))
+    }
+    if append {
+        op_append_nodes(mut t, "tbody", visible.view_of())
+    } else {
+        op_replace_nodes(mut t, "tbody", visible.view_of())
+    }
+    app.rendered = end
+    op_set_text(mut t, "#count", count_label(total_matched, app.data.repos.len()))
+    let page = pagination(app.rendered, total_matched)
+    op_replace_nodes(mut t, "#pagination", page.view_of())
+    if append {
+        op_focus_row_link(mut t, first)
+    }
+    sync_url(app, mut t)
+}
+
+priv fn refresh_filters(mut app: App, mut t: Tape) {
+    let group_tab = if app.filters.group == .Core || app.filters.group == .Other {
+        "anomaly"
+    } else {
+        app.filters.group.as_str()
+    }
+    activate(app, mut t, "group", group_tab)
+    op_set_attr(mut t, "#blood", "aria-pressed", if app.filters.blood { "true" } else { "false" })
+    let extra = more_filters(app.data, app.filters)
+    op_replace_nodes(mut t, "#extra", extra.view_of())
+    op_set_value(mut t, "#query", app.filters.q)
+    op_set_value(mut t, "#sort", app.filters.sort.as_str())
+    let part_keys: Vec<str> = if app.mode == .Owner {
+        ["community", "core", "other"]
+    } else {
+        ["source", "test", "generated", "vendor"]
+    }
+    let active_part = if app.mode == .Owner {
+        app.filters.group.as_str()
+    } else {
+        match app.filters.kind {
+            .Some(k) => k.as_str()
+            .None => ""
+        }
+    }
+    for key in part_keys {
+        let pressed = if key == active_part { "true" } else { "false" }
+        op_set_attr(mut t, "#composition [data-part=\"$key\"]", "aria-pressed", pressed)
+    }
+    refresh_rows(mut app, mut t, false)
+}
+
+priv fn apply_sort(mut app: App, mut t: Tape, key: Sort) {
+    app.filters.sort = key
+    op_set_value(mut t, "#sort", key.as_str())
+    refresh_rows(mut app, mut t, false)
+}
+
+priv fn refresh_composition(app: App, mut t: Tape) {
+    activate(app, mut t, "mode", app.mode.as_str())
+    op_replace_with(mut t, "#breakdown-lead", breakdown_lead(app.data, app.mode, app.metric))
+    op_replace_with(mut t, "#composition", composition(app.data, app.mode, app.metric, app.filters))
+}
+
+priv fn refresh_chart(mut app: App, mut t: Tape) {
+    activate(app, mut t, "charts", app.chart.as_str())
+    app.plot = series(app.data, app.chart, app.metric)
+    app.cursor_idx = if app.plot.points.is_empty() { 0 } else { app.plot.points.len() - 1 }
+    op_replace_with(mut t, "#growth-lead", growth_lead(app.data, app.chart, app.metric))
+    op_replace_with(mut t, "#graph", graph(app.data, app.plot))
+}
+
+priv fn refresh_metric(mut app: App, mut t: Tape) {
+    activate(app, mut t, "metric", app.metric.as_str())
+    let hl = headline(app.data, app.metric)
+    let ds = digits(hl.count)
+    op_replace_children(mut t, "#hero-count", ds.view_of())
+    op_set_text(mut t, "#community", hl.community)
+    if !hl.change.is_empty() {
+        op_set_text(mut t, "#change", hl.change)
+    }
+    op_set_text(mut t, "#scope", hl.scope)
+    op_set_text(mut t, "#sort option:first-child", line_label(app.metric))
+    refresh_composition(app, mut t)
+    if app.chart == .Lines {
+        refresh_chart(mut app, mut t)
+    }
+    refresh_filters(mut app, mut t)
+}
+
+priv fn choose_part(mut app: App, mut t: Tape, key: str) {
+    if app.mode == .Owner {
+        let .Some(g) = parse_group(key) else { return }
+        app.filters.group = if app.filters.group == g { .All } else { g }
+    } else {
+        let .Some(k) = parse_kind(key) else { return }
+        let same = app.filters.kind is .Some(cur) && cur == k
+        app.filters.kind = if same { .None } else { .Some(k) }
+    }
+    refresh_filters(mut app, mut t)
+    op_scroll_if_offscreen(mut t, "#repositories", 260)
+}
+
+priv fn activate_tab_value(mut app: App, mut t: Tape, parent_id: str, value: str) -> bool {
+    match parent_id {
+        "metric" => {
+            let .Some(m) = parse_metric(value) else { return false }
+            app.metric = m
+            refresh_metric(mut app, mut t)
+            true
+        }
+        "mode" => {
+            let .Some(m) = parse_mode(value) else { return false }
+            app.mode = m
+            refresh_composition(app, mut t)
+            true
+        }
+        "charts" => {
+            let .Some(c) = parse_chart(value) else { return false }
+            app.chart = c
+            refresh_chart(mut app, mut t)
+            true
+        }
+        "group" => {
+            let .Some(g) = parse_group(value) else { return false }
+            app.filters.group = g
+            refresh_filters(mut app, mut t)
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn scrub(mut app: App, mut t: Tape, index: i64) {
+    let n = app.plot.points.len()
+    if n == 0 {
+        return
+    }
+    let last = (n - 1).to_i64()
+    let clamped = if index < 0 { 0 } else if index > last { last } else { index }
+    let i = clamped.to_u64()
+    app.cursor_idx = i
+    let p = app.plot.points[i]
+    op_set_style(mut t, "#cursor", "left", "${fmt_num(100.0 * p.x)}%")
+    op_set_style(mut t, "#cursor", "--y", "${fmt_num(100.0 * p.y)}%")
+    op_set_style(mut t, "#cursor", "--y2", "${fmt_num(100.0 * p.y2)}%")
+    op_set_attr(mut t, "#plot", "aria-valuenow", "$i")
+    op_set_attr(mut t, "#plot", "aria-valuetext", spoken(app.plot, i))
+    let r = reading(app.plot, i)
+    op_set_text(mut t, "#when", r.time)
+    op_set_text(mut t, "#value", r.value)
+    op_set_text(mut t, "#detail", r.detail)
+}
+
+/// Initializes `App` from the embedded `#bw-data` JSON, `location.search`, and `location.hash`.
+///
+/// Leaves the prerendered DOM untouched when `search` has no query parameters.
+pub fn App.init(data_json: str, search: str, hash: str) -> (App, Tape) fails { std.json.Bad } {
+    let data = std.json.decode<Data>(data_json)?
+    let params = parse_query(search)
+    let q = query_get(params.view_of(), "q") ?? ""
+    let group: GroupFilter = match query_get(params.view_of(), "group") {
+        .Some(v) => parse_group(v) ?? .All
+        .None => .All
+    }
+    let kind: Option<FileKind> = match query_get(params.view_of(), "kind") {
+        .Some(v) => parse_kind(v)
+        .None => .None
+    }
+    let blood = (query_get(params.view_of(), "blood") ?? "") == "1"
+    let sort: Sort = match query_get(params.view_of(), "sort") {
+        .Some(v) => parse_sort(v) ?? .Lines
+        .None => .Lines
+    }
+    let metric: Metric = if (query_get(params.view_of(), "metric") ?? "") == "code" {
+        .CodeLines
+    } else {
+        .Lines
+    }
+    let mode: Mode = if kind is .Some(_) { .Kind } else { .Owner }
+    let chart = initial_chart(data)
+    let plot = series(data, chart, metric)
+    let cursor_idx = if plot.points.is_empty() { 0 } else { plot.points.len() - 1 }
+    let rendered = std.num.min(INITIAL_LIMIT, data.repos.len())
+    let app = App {
+        data,
+        filters: Filters { q, group, kind, blood, sort },
+        metric,
+        mode,
+        chart,
+        plot,
+        limit: INITIAL_LIMIT,
+        rendered,
+        cursor_idx,
+        base: "",
+    }
+    let t = Tape.new()
+    if hash == "#methodology" {
+        op_set_open(mut t, "#methodology", true)
+    }
+    if !params.is_empty() {
+        refresh_metric(mut app, mut t)
+    }
+    (app, t)
+}
+
+/// Initializes `App` from a `search\0hash\0data_json` payload.
+pub fn App.init_payload(payload: str) -> (App, Tape) fails { std.json.Bad } {
+    let len = payload.len()
+    let z1 = find_nul(payload, 0)
+    let z2 = if z1 < len { find_nul(payload, z1 + 1) } else { len }
+    if z2 >= len {
+        return App.init(payload, "", "")?
+    }
+    App.init(payload[(z2 + 1)..len], payload[0..z1], payload[(z1 + 1)..z2])?
+}
+
+/// Structured click event on a `button` or `[data-part]` element.
+@derive(Eq)
+pub struct ClickEvent {
+    pub id: str = ""
+    pub parent_id: str = ""
+    pub value: str = ""
+    pub part: str = ""
+    pub sort: str = ""
+}
+
+/// Structured `keydown` event dispatched from `document`.
+@derive(Eq)
+pub struct KeyEvent {
+    pub key: str
+    pub active_id: str = ""
+    pub active_parent_id: str = ""
+    pub active_value: str = ""
+    pub in_choices: bool = false
+    pub has_mod: bool = false
+}
+
+/// Handles a click on a `button` or `[data-part]` element.
+pub fn App.click(mut app: App, ev: ClickEvent) -> Tape {
+    let t = Tape.new()
+    if !ev.part.is_empty() {
+        choose_part(mut app, mut t, ev.part)
+        return t
+    }
+    if !ev.sort.is_empty() {
+        if parse_sort(ev.sort) is .Some(col) {
+            apply_sort(mut app, mut t, col)
+            op_focus(mut t, "[data-sort=\"${col.as_str()}\"]", FOCUS_PREVENT_SCROLL)
+        }
+        return t
+    }
+    if !ev.value.is_empty() {
+        if activate_tab_value(mut app, mut t, ev.parent_id, ev.value) {
+            return t
+        }
+    }
+    match ev.id {
+        "blood" => { app.filters.blood = !app.filters.blood }
+        "clear-owner" => { app.filters.group = .All }
+        "clear-kind" => { app.filters.kind = .None }
+        "reset" => { app.filters = Filters {} }
+        "more" => {
+            app.limit = app.limit.saturating_add(PAGE_SIZE)
+            refresh_rows(mut app, mut t, true)
+            return t
+        }
+        _ => { return t }
+    }
+    refresh_filters(mut app, mut t)
+    if ev.id != "blood" {
+        op_focus(mut t, "#query", 0)
+    }
+    t
+}
+
+/// Handles an `input` event on `#query`.
+pub fn App.input_query(mut app: App, value: str) -> Tape {
+    let t = Tape.new()
+    app.filters.q = value.clone()
+    refresh_rows(mut app, mut t, false)
+    t
+}
+
+/// Handles a `change` event on `#sort`.
+pub fn App.change_sort(mut app: App, value: str) -> Tape {
+    let t = Tape.new()
+    if parse_sort(value) is .Some(s) {
+        apply_sort(mut app, mut t, s)
+    }
+    t
+}
+
+/// Handles a normalized pointer `x` coordinate (`(clientX - rect.left) / rect.width`) over `#plot`.
+pub fn App.handle_pointer(mut app: App, x: f64) -> Tape {
+    let t = Tape.new()
+    let n = app.plot.points.len()
+    if n == 0 || std.f64.is_nan(x) {
+        return t
+    }
+    let best: u64 = 0
+    let best_dist = std.f64.abs(app.plot.points[0].x - x)
+    for i in 1..n {
+        let dist = std.f64.abs(app.plot.points[i].x - x)
+        if dist <= best_dist {
+            best = i
+            best_dist = dist
+        }
+    }
+    if best != app.cursor_idx {
+        scrub(mut app, mut t, best.to_i64())
+    }
+    t
+}
+
+/// Handles mouse `pointerout` on `#plot`, snapping the cursor back to the latest sample.
+pub fn App.pointer_out(mut app: App) -> Tape {
+    let t = Tape.new()
+    let n = app.plot.points.len()
+    if n > 0 {
+        scrub(mut app, mut t, (n - 1).to_i64())
+    }
+    t
+}
+
+/// Handles a `keydown` event on `document`.
+pub fn App.keydown(mut app: App, ev: KeyEvent) -> Tape {
+    let t = Tape.new()
+    if ev.has_mod {
+        return t
+    }
+    if ev.key == "Escape" && (ev.active_id == "query" || !app.filters.q.is_empty()) {
+        t.set_prevent_default()
+        if app.filters.q.is_empty() {
+            op_blur(mut t, "#query")
+            return t
+        }
+        app.filters.q = ""
+        op_set_value(mut t, "#query", "")
+        refresh_rows(mut app, mut t, false)
+        return t
+    }
+    if ev.active_id == "query" || ev.active_id == "sort" {
+        return t
+    }
+    if ev.key == "/" {
+        t.set_prevent_default()
+        op_focus(mut t, "#query", FOCUS_SELECT)
+        return t
+    }
+    let step: i64 = if ev.key == "ArrowRight" || ev.key == "ArrowUp" {
+        1
+    } else if ev.key == "ArrowLeft" || ev.key == "ArrowDown" {
+        -1
+    } else {
+        0
+    }
+    let is_nav = step != 0 || ev.key == "Home" || ev.key == "End"
+    if !is_nav {
+        return t
+    }
+    if ev.active_id == "plot" {
+        t.set_prevent_default()
+        let n = app.plot.points.len()
+        if n == 0 {
+            return t
+        }
+        let target = if step != 0 {
+            app.cursor_idx.to_i64() + step
+        } else if ev.key == "Home" {
+            0
+        } else {
+            (n - 1).to_i64()
+        }
+        scrub(mut app, mut t, target)
+    } else if ev.in_choices {
+        let keys = tab_keys(app, ev.active_parent_id)
+        let n = keys.len()
+        if n == 0 {
+            return t
+        }
+        t.set_prevent_default()
+        let cur: u64 = 0
+        for i in 0..n {
+            if keys[i] == ev.active_value {
+                cur = i
+                break
+            }
+        }
+        let next_i: u64 = if ev.key == "Home" {
+            0
+        } else if ev.key == "End" {
+            n - 1
+        } else {
+            let ni = n.to_i64()
+            ((cur.to_i64() + step + ni) % ni).to_u64()
+        }
+        let next_val = keys[next_i].clone()
+        op_focus(mut t, "#${ev.active_parent_id}-$next_val", 0)
+        let _ = activate_tab_value(mut app, mut t, ev.active_parent_id, next_val)
+    }
+    t
+}
+
+/// Handles a `hashchange` event, opening `#methodology` when targeted.
+pub fn App.hashchange(app: App, hash: str) -> Tape {
+    let _ = app.rendered
+    let t = Tape.new()
+    if hash == "#methodology" {
+        op_set_open(mut t, "#methodology", true)
+    }
+    t
+}
+
+priv fn find_nul(s: str, from: u64) -> u64 {
+    let len = s.len()
+    for i in from..len {
+        if s.byte(i) == 0 {
+            return i
+        }
+    }
+    len
+}
+
+priv fn split_nul(s: str, count: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(count)
+    let len = s.len()
+    let pos: u64 = 0
+    for _ in 0..count {
+        if pos > len {
+            out.push("")
+        } else {
+            let end = find_nul(s, pos)
+            out.push(s[pos..end].clone())
+            pos = end + 1
+        }
+    }
+    out
+}
+
+/// Dispatches a numeric event `kind` with a UTF-8 (`\0`-delimited) `payload`.
+pub fn App.handle_event(mut app: App, kind: u32, payload: str) -> Tape {
+    match kind {
+        1 => {
+            let fs = split_nul(payload, 5)
+            app.click(ClickEvent {
+                id: fs[0].clone(),
+                parent_id: fs[1].clone(),
+                value: fs[2].clone(),
+                part: fs[3].clone(),
+                sort: fs[4].clone(),
+            })
+        }
+        2 => app.input_query(payload)
+        3 => app.change_sort(payload)
+        4 => app.pointer_out()
+        5 => {
+            let fs = split_nul(payload, 6)
+            app.keydown(KeyEvent {
+                key: fs[0].clone(),
+                active_id: fs[1].clone(),
+                active_parent_id: fs[2].clone(),
+                active_value: fs[3].clone(),
+                in_choices: fs[4] == "1",
+                has_mod: fs[5] == "1",
+            })
+        }
+        6 => app.hashchange(payload)
+        _ => Tape.new()
+    }
+}

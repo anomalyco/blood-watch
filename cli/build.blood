@@ -1,0 +1,486 @@
+namespace cli
+
+/// Default canonical site URL used by `build` and `verify`.
+pub const DEFAULT_SITE_URL: str = "https://blood-watch.kit-langton.workers.dev"
+
+/// Default path to the compiled browser WASM module.
+pub const DEFAULT_WASM_PATH: str = ".local/app.wasm"
+
+/// Errors returned by `build`, `og`, `verify`, `serve`, `update`, and `main`.
+@derive(Eq, std.Show)
+pub enum CliError {
+    Usage { msg: str }
+    Fail { msg: str }
+}
+
+/// Human-readable error message for CLI stderr output.
+pub fn CliError.message(e: CliError) -> str {
+    match e {
+        .Usage { msg } => msg.clone()
+        .Fail { msg } => msg.clone()
+    }
+}
+
+priv fn cli_io_err(action: str, e: std.sys.IoError) -> CliError {
+    if e.path.is_empty() {
+        .Fail { msg: "$action: ${e.kind.message()}" }
+    } else {
+        .Fail { msg: "$action (${e.path}): ${e.kind.message()}" }
+    }
+}
+
+priv fn cli_println(line: str) needs { std.sys.Stdio } fails { CliError } {
+    let buf = std.bytes.Bytes.with_capacity(line.len() + 1)
+    buf.push_str(line)
+    buf.push_byte('\n')
+    std.sys.Stdio.write_out(buf.view_of()) catch {
+        e => fail cli_io_err("stdout", e)
+    }
+}
+
+priv fn cli_split_flag(arg: str) -> (str, Option<str>) {
+    if !arg.starts_with("--") {
+        return (arg.clone(), .None)
+    }
+    let eq = arg.find("=") ?? arg.len()
+    if eq == arg.len() {
+        (arg.clone(), .None)
+    } else {
+        (arg[0..eq].clone(), .Some(arg[eq + 1..arg.len()].clone()))
+    }
+}
+
+priv fn cli_take_value(args: [str], mut i: u64, flag: str, inline: Option<str>) -> str fails { CliError } {
+    if inline is .Some(v) {
+        return v.clone()
+    }
+    if i + 1 >= args.len() {
+        fail .Usage { msg: "missing value for $flag" }
+    }
+    i += 1
+    args[i].clone()
+}
+
+priv fn cli_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    n
+}
+
+priv fn trim_trailing_slashes(p: str) -> str {
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == '/' {
+        end -= 1
+    }
+    p[0..end].clone()
+}
+
+priv fn with_trailing_slash(p: str) -> str {
+    let clean = trim_trailing_slashes(p)
+    if clean == "/" { "/" } else { "$clean/" }
+}
+
+/// Returns `true` when `dist_dir` is separate from `root`, `data_dir`, and all source directories.
+///
+/// All three inputs should be resolved, normalized absolute paths. `dist_dir` may live inside
+/// `root` (such as `root/dist`), but may not equal or contain `root`, and may neither contain
+/// nor sit inside `data_dir` or any tracked source/asset directory.
+pub fn is_safe_dist_dir(root: str, data_dir: str, dist_dir: str) -> bool {
+    let r = trim_trailing_slashes(root)
+    let d = trim_trailing_slashes(data_dir)
+    let out = trim_trailing_slashes(dist_dir)
+    if r.is_empty() || out.is_empty() {
+        return false
+    }
+    let out_sep = with_trailing_slash(out)
+    let protected: Vec<str> = [
+        r.clone(),
+        d,
+        std.path.join(r, "core"),
+        std.path.join(r, "og"),
+        std.path.join(r, "web"),
+        std.path.join(r, "cli"),
+        std.path.join(r, "assets"),
+        std.path.join(r, "static"),
+        std.path.join(r, "data"),
+    ]
+    for dir in protected {
+        let clean = trim_trailing_slashes(dir)
+        let dir_sep = with_trailing_slash(clean)
+        if dir_sep.starts_with(out_sep) {
+            return false
+        }
+        if clean != r && out_sep.starts_with(dir_sep) {
+            return false
+        }
+    }
+    true
+}
+
+/// Creates `path` and sets mode `0755` so generated site directories are world-readable.
+priv fn ensure_public_dir(path: str) needs { std.sys.Fs } fails { CliError } {
+    std.sys.Fs.make_dir_all(path) catch {
+        e => fail cli_io_err("mkdir", e)
+    }
+    // Fs.make_dir_all / Fs.write may apply restrictive modes (e.g. 0600 on files); normalize explicitly.
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        e => fail cli_io_err("open dir", e)
+    }
+    let res = try std.sys.set_file_mode(fd, 0o755)
+    std.sys.Fs.close_quiet(move fd)
+    if res is .Err(e) {
+        fail cli_io_err("chmod dir", e)
+    }
+}
+
+/// Writes `bytes` to `path` with mode `0644` (Blood 0.0.22 `Fs.write` creates `0600` files).
+pub fn write_public_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { CliError } {
+    let os_path = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(os_path, .Truncate, 0o644) catch {
+        e => fail cli_io_err("open", e)
+    }
+    let w = try std.sys.Fs.write_all(fd, bytes)
+    if w is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail cli_io_err("write", e)
+    }
+    let m = try std.sys.set_file_mode(fd, 0o644)
+    if m is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail cli_io_err("chmod", e)
+    }
+    std.sys.Fs.close(move fd) catch {
+        e => fail cli_io_err("close", e)
+    }
+}
+
+priv fn write_public_text(path: str, text: str) needs { std.sys.Fs } fails { CliError } {
+    let bytes = std.bytes.of_str(text)
+    write_public_file(path, bytes)?
+}
+
+priv fn sha256_hex10(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let hex = core.hex_lower(digest)
+    hex[0..10].clone()
+}
+
+priv fn static_allowlist() -> Vec<str> {
+    let out: Vec<str> = [
+        "favicon.ico",
+        "favicon.svg",
+        "apple-touch-icon.png",
+        "icon-192.png",
+        "icon-512.png",
+        "footer-signature.svg",
+    ]
+    for name in core.fonts() {
+        out.push("fonts/$name.woff2")
+    }
+    out.push("fonts/anton-OFL.txt")
+    out.push("fonts/OpenMono-OFL.txt")
+    out
+}
+
+/// Options controlling `build_site`.
+pub struct BuildOpts {
+    pub root_dir: str
+    pub data_dir: str
+    pub dist_dir: str
+    pub site_url: str
+    pub wasm_path: str
+    pub skip_og: bool
+    pub build_wasm: bool
+    pub show_help: bool
+}
+
+/// Summary returned after a successful `build_site` run.
+pub struct BuildReport {
+    pub date: str
+    pub repos: u64
+    pub boot_rel: str
+    pub wasm_rel: str
+}
+
+/// Usage text for `blood-watch build`.
+pub fn build_usage() -> str {
+    "usage: blood-watch build [options]\n\nOptions:\n  --data-dir DIR   Snapshot input directory (env: DATA_DIR, default: data)\n  --dist-dir DIR   Output directory (env: DIST_DIR, default: dist)\n  --site-url URL   Canonical site URL, optional subpath (env: SITE_URL)\n  --wasm PATH      Compiled browser WASM path (env: WASM_PATH, default: .local/app.wasm)\n  --skip-og        Skip rendering dist/og.png (env: SKIP_OG=1)\n  --build-wasm     Rebuild the WASM bundle with `blood build` before bundling\n  -h, --help       Show this help\n"
+}
+
+/// Parses `blood-watch build` arguments on top of environment defaults.
+pub fn parse_build_args(args: [str], defaults: BuildOpts) -> BuildOpts fails { CliError } {
+    let opts = BuildOpts {
+        root_dir: defaults.root_dir.clone(),
+        data_dir: defaults.data_dir.clone(),
+        dist_dir: defaults.dist_dir.clone(),
+        site_url: defaults.site_url.clone(),
+        wasm_path: defaults.wasm_path.clone(),
+        skip_og: defaults.skip_og,
+        build_wasm: defaults.build_wasm,
+        show_help: false,
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let pair = cli_split_flag(args[i])
+        let flag = pair.0
+        let inline = pair.1
+        if flag == "-h" || flag == "--help" {
+            opts.show_help = true
+            return opts
+        } else if flag == "--data-dir" {
+            opts.data_dir = cli_take_value(args, mut i, flag, inline)?
+        } else if flag == "--dist-dir" {
+            opts.dist_dir = cli_take_value(args, mut i, flag, inline)?
+        } else if flag == "--site-url" {
+            opts.site_url = cli_take_value(args, mut i, flag, inline)?
+        } else if flag == "--wasm" {
+            opts.wasm_path = cli_take_value(args, mut i, flag, inline)?
+        } else if flag == "--skip-og" {
+            if inline.is_some() {
+                fail .Usage { msg: "--skip-og does not take a value" }
+            }
+            opts.skip_og = true
+        } else if flag == "--build-wasm" {
+            if inline.is_some() {
+                fail .Usage { msg: "--build-wasm does not take a value" }
+            }
+            opts.build_wasm = true
+        } else {
+            fail .Usage { msg: "unknown build argument: ${args[i]}" }
+        }
+        i += 1
+    }
+    opts
+}
+
+priv fn compile_wasm(root: str, wasm_path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CliError } {
+    let parent = std.path.parent(wasm_path) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            e => fail cli_io_err("mkdir wasm parent", e)
+        }
+    }
+    let blood_bin = std.sys.Env.var_non_empty("BLOOD") ?? "blood"
+    let cmd = std.sys.command(blood_bin)
+    std.sys.in_dir(mut cmd, root)
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, "web.open")
+    std.sys.arg(mut cmd, "--target")
+    std.sys.arg(mut cmd, "wasm32-unknown-unknown")
+    std.sys.arg(mut cmd, "--emit")
+    std.sys.arg(mut cmd, "cdylib")
+    std.sys.arg(mut cmd, "--release")
+    std.sys.arg(mut cmd, "--opt")
+    std.sys.arg(mut cmd, "s")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, wasm_path)
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail .Fail { msg: "failed to run `$blood_bin build web.open` for $wasm_path: ${e.kind.message()}" }
+    }
+    let code = exit_code(out.status)
+    if code != 0 {
+        let detail = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() }
+        fail .Fail { msg: "`$blood_bin build web.open` exited with status $code: $detail" }
+    }
+}
+
+/// Renders the 1200x630 Open Graph PNG for `snap` using TrueType fonts in `fonts_dir`.
+pub fn render_og_for_snapshot(snap: core.Snapshot, fonts_dir: str, out_path: str) needs { std.sys.Fs } fails { CliError } {
+    let anton = std.sys.Fs.read(std.path.join(fonts_dir, "anton.ttf")) catch {
+        e => fail cli_io_err("read font", e)
+    }
+    let kinky = std.sys.Fs.read(std.path.join(fonts_dir, "openmono-kinky-400.ttf")) catch {
+        e => fail cli_io_err("read font", e)
+    }
+    let brand = std.sys.Fs.read(std.path.join(fonts_dir, "openmono-brand-700.ttf")) catch {
+        e => fail cli_io_err("read font", e)
+    }
+    let input = og.CardInput {
+        date: snap.date.clone(),
+        lines: snap.totals.lines,
+        repos: snap.totals.repos,
+        owners: snap.totals.owners,
+        community_lines: snap.groups.community.lines,
+    }
+    let fonts = og.Fonts { anton, kinky, brand }
+    let png = og.render_png(input, fonts) catch {
+        e => fail .Fail { msg: "failed to render og.png: ${e.message()}" }
+    }
+    let parent = std.path.parent(out_path) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            e => fail cli_io_err("mkdir", e)
+        }
+    }
+    write_public_file(out_path, png)?
+}
+
+priv fn resolve_from_root(root: str, p: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let joined = if p.starts_with("/") { p.clone() } else { std.path.join(root, p) }
+    std.sys.Fs.resolve(joined) catch {
+        e => fail cli_io_err("resolve path", e)
+    }
+}
+
+/// Builds the complete static Blood Watch site into `opts.dist_dir`.
+pub fn build_site(opts: BuildOpts) -> BuildReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CliError } {
+    let site = core.parse_site_url(opts.site_url) catch {
+        std.Malformed { .. } => fail .Fail { msg: "invalid SITE_URL: ${opts.site_url}" }
+    }
+
+    let root = std.sys.Fs.resolve(opts.root_dir) catch {
+        e => fail cli_io_err("resolve root", e)
+    }
+    let data = resolve_from_root(root, opts.data_dir)?
+    let dist = resolve_from_root(root, opts.dist_dir)?
+    let wasm_path = resolve_from_root(root, opts.wasm_path)?
+
+    if !is_safe_dist_dir(root, data, dist) {
+        fail .Fail { msg: "DIST_DIR must be separate from source and data directories: $dist" }
+    }
+
+    let latest_path = std.path.join(data, "latest.json")
+    let history_path = std.path.join(data, "history.json")
+    let latest_bytes = std.sys.Fs.read(latest_path) catch {
+        e => fail cli_io_err("read", e)
+    }
+    let history_bytes = std.sys.Fs.read(history_path) catch {
+        e => fail cli_io_err("read", e)
+    }
+    let latest_text = std.text.from_utf8_slice(latest_bytes) catch {
+        std.Malformed { .. } => fail .Fail { msg: "invalid UTF-8 in $latest_path" }
+    }
+    let history_text = std.text.from_utf8_slice(history_bytes) catch {
+        std.Malformed { .. } => fail .Fail { msg: "invalid UTF-8 in $history_path" }
+    }
+    let snap = std.json.decode<core.Snapshot>(latest_text) catch {
+        e => fail .Fail { msg: "invalid JSON in $latest_path: ${e.format()}" }
+    }
+    let hist = std.json.decode<core.HistoryFile>(history_text) catch {
+        e => fail .Fail { msg: "invalid JSON in $history_path: ${e.format()}" }
+    }
+
+    if hist.points.is_empty() {
+        fail .Fail { msg: "history.json must contain at least one point" }
+    }
+    let last = hist.points[hist.points.len() - 1]
+    if last.date != snap.date {
+        fail .Fail { msg: "history.json last date (${last.date}) does not match latest.json (${snap.date})" }
+    }
+    if last.lines != snap.totals.lines {
+        fail .Fail { msg: "history.json last lines (${last.lines}) does not match latest.json (${snap.totals.lines})" }
+    }
+
+    let m = core.meta(snap)
+    let desc_chars = cli_char_count(m.description)
+    if desc_chars < 140 || desc_chars > 160 {
+        fail .Fail { msg: "meta description must be 140..=160 chars (got $desc_chars)" }
+    }
+    let title_chars = cli_char_count(core.TITLE)
+    if title_chars > 60 {
+        fail .Fail { msg: "page title must be <= 60 chars (got $title_chars)" }
+    }
+    let og_title_chars = cli_char_count(m.og_title)
+    if og_title_chars > 40 {
+        fail .Fail { msg: "og:title must be <= 40 chars (got $og_title_chars)" }
+    }
+
+    let wasm_exists = std.sys.Fs.exists(wasm_path) catch {
+        e => fail cli_io_err("stat", e)
+    }
+    if opts.build_wasm || !wasm_exists {
+        compile_wasm(root, wasm_path)?
+    }
+
+    let boot_bytes = std.sys.Fs.read(std.path.join(root, "web/boot.js")) catch {
+        e => fail cli_io_err("read", e)
+    }
+    let wasm_bytes = std.sys.Fs.read(wasm_path) catch {
+        e => fail cli_io_err("read", e)
+    }
+    let boot_hash = sha256_hex10(boot_bytes)
+    let wasm_hash = sha256_hex10(wasm_bytes)
+    let boot_rel = "assets/boot.$boot_hash.js"
+    let wasm_rel = "assets/app.$wasm_hash.wasm"
+    let boot_src = site.path("/$boot_rel")
+    let wasm_src = site.path("/$wasm_rel")
+
+    let css_path = std.path.join(root, "assets/styles.css")
+    let css_raw = std.sys.Fs.read_text(css_path) catch {
+        std.sys.IoError { .. } => fail .Fail { msg: "failed to read $css_path" }
+        std.Malformed { .. } => fail .Fail { msg: "invalid UTF-8 in $css_path" }
+    }
+    let css = core.rewrite_css(css_raw, site.base)
+
+    let index_html = core.render_index(snap, hist, site, css, boot_src, wasm_src)
+    let missing_html = core.render_missing(site, css)
+    let docs = core.render_docs(snap, site)
+
+    std.sys.Fs.remove_tree(dist) catch {
+        e => fail cli_io_err("remove dist", e)
+    }
+    ensure_public_dir(dist)?
+    ensure_public_dir(std.path.join(dist, "assets"))?
+    ensure_public_dir(std.path.join(dist, "data"))?
+    ensure_public_dir(std.path.join(dist, "fonts"))?
+
+    write_public_file(std.path.join(dist, boot_rel), boot_bytes)?
+    write_public_file(std.path.join(dist, wasm_rel), wasm_bytes)?
+    write_public_text(std.path.join(dist, "print.svg"), core.render_print_tile())?
+    write_public_text(std.path.join(dist, "_headers"), core.render_headers_file())?
+    write_public_text(std.path.join(dist, "index.html"), index_html)?
+    write_public_text(std.path.join(dist, "404.html"), missing_html)?
+    write_public_file(std.path.join(dist, "data/latest.json"), latest_bytes)?
+    write_public_file(std.path.join(dist, "data/history.json"), history_bytes)?
+    write_public_text(std.path.join(dist, "data/repos.csv"), core.render_csv(snap))?
+    write_public_text(std.path.join(dist, "llms.txt"), docs.0)?
+    write_public_text(std.path.join(dist, "llms-full.txt"), docs.1)?
+    write_public_text(std.path.join(dist, "site.webmanifest"), core.render_manifest(site))?
+    write_public_text(std.path.join(dist, "robots.txt"), core.render_robots(site))?
+    write_public_text(std.path.join(dist, "sitemap.xml"), core.render_sitemap(snap, site))?
+
+    let static_dir = std.path.join(root, "static")
+    for rel in static_allowlist() {
+        let src = std.path.join(static_dir, rel)
+        let bytes = std.sys.Fs.read(src) catch {
+            e => fail cli_io_err("read static", e)
+        }
+        write_public_file(std.path.join(dist, rel), bytes)?
+    }
+
+    if !opts.skip_og {
+        render_og_for_snapshot(snap, std.path.join(root, "assets/fonts"), std.path.join(dist, "og.png"))?
+    }
+
+    BuildReport {
+        date: snap.date.clone(),
+        repos: snap.repos.len(),
+        boot_rel,
+        wasm_rel,
+    }
+}
+
+/// Runs the `blood-watch build` subcommand.
+pub fn run_build(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { CliError } {
+    let skip_env = std.sys.Env.var_non_empty("SKIP_OG") ?? ""
+    let defaults = BuildOpts {
+        root_dir: ".",
+        data_dir: std.sys.Env.var_non_empty("DATA_DIR") ?? "data",
+        dist_dir: std.sys.Env.var_non_empty("DIST_DIR") ?? "dist",
+        site_url: std.sys.Env.var_non_empty("SITE_URL") ?? DEFAULT_SITE_URL,
+        wasm_path: std.sys.Env.var_non_empty("WASM_PATH") ?? DEFAULT_WASM_PATH,
+        skip_og: skip_env == "1",
+        build_wasm: false,
+        show_help: false,
+    }
+    let opts = parse_build_args(args, defaults)?
+    if opts.show_help {
+        let usage = std.bytes.of_str(build_usage())
+        std.sys.Stdio.write_out(usage) catch { e => fail cli_io_err("stdout", e) }
+        return
+    }
+    let rep = build_site(opts)?
+    cli_println("Built Blood Watch: ${rep.date}, ${rep.repos} repos, ${rep.boot_rel}, ${rep.wasm_rel}")?
+}

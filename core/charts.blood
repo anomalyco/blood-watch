@@ -1,0 +1,520 @@
+namespace core
+
+priv const ONE_DAY_MS: i64 = 86_400_000
+
+/// One plotted sample point with normalized `[0, 1]` coordinates.
+pub struct PlotPoint {
+    pub at: str
+    pub value: u64
+    pub community: u64
+    pub cumulative: u64
+    pub partial: bool
+    pub x: f64
+    pub y: f64
+    pub y2: f64
+}
+
+/// Computed series geometry for a growth chart.
+pub struct Plot {
+    pub chart: Chart
+    pub metric: Metric
+    pub points: Vec<PlotPoint>
+    pub ceiling: f64
+    pub release: f64
+    pub start: i64
+    pub end: i64
+    pub baseline: bool
+}
+
+/// Formatted readout shown above the growth chart for one sample.
+@derive(Eq)
+pub struct Reading {
+    pub time: str
+    pub value: str
+    pub detail: str
+}
+
+priv struct Sample {
+    at: str
+    value: u64
+    community: u64
+    cumulative: u64
+    partial: bool
+}
+
+/// Display label for a growth chart tab.
+pub fn chart_label(c: Chart) -> str {
+    match c {
+        .Repos => "New repos"
+        .Stars => "Stars"
+        .Lines => "Lines"
+    }
+}
+
+/// Default chart tab: lines once multiple daily snapshots exist, otherwise new repos.
+pub fn initial_chart(d: Data) -> Chart {
+    if d.points.len() > 1 { .Lines } else { .Repos }
+}
+
+/// Ordered `(key, label)` pairs for the growth chart tablist.
+pub fn chart_options(d: Data) -> Vec<(str, str)> {
+    if initial_chart(d) == .Lines {
+        [("lines", "Lines"), ("repos", "New repos"), ("stars", "Stars")]
+    } else {
+        [("repos", "New repos"), ("stars", "Stars"), ("lines", "Lines")]
+    }
+}
+
+priv fn pct(n: f64) -> str {
+    "${fmt_trimmed(n * 100.0, 4)}%"
+}
+
+priv fn compact_tick(v: f64) -> str {
+    if v < 1_000.0 {
+        fmt_trimmed(v, 1)
+    } else {
+        compact_u64(std.f64.round(v).to_u64())
+    }
+}
+
+priv fn samples(d: Data, chart: Chart, metric: Metric) -> Vec<Sample> {
+    let out: Vec<Sample> = []
+    match chart {
+        .Lines => {
+            for p in d.points {
+                let comm = if metric == .Lines { p.community_lines } else { p.community_code_lines }
+                out.push(Sample {
+                    at: p.date.clone(),
+                    value: p.metric(metric),
+                    community: comm,
+                    cumulative: 0,
+                    partial: false,
+                })
+            }
+        }
+        .Stars => {
+            for p in d.star_history {
+                out.push(Sample {
+                    at: p.at.clone(),
+                    value: p.stars,
+                    community: 0,
+                    cumulative: 0,
+                    partial: false,
+                })
+            }
+        }
+        .Repos => {
+            for p in d.repo_creation {
+                out.push(Sample {
+                    at: p.date.clone(),
+                    value: p.created,
+                    community: 0,
+                    cumulative: p.cumulative,
+                    partial: p.partial,
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn norm_x(t: i64, start: i64, end: i64) -> f64 {
+    if end > start {
+        (t - start).to_f64() / (end - start).to_f64()
+    } else {
+        0.5
+    }
+}
+
+priv fn nice_factor(norm: f64) -> f64 {
+    let factors: Vec<f64> = [1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0]
+    for f in factors {
+        if norm <= f {
+            return f
+        }
+    }
+    10.0
+}
+
+/// Computes normalized plot geometry for `chart` and `metric`.
+///
+/// Days occupy complete bands on the histogram. Lines use elapsed UTC time,
+/// so a gap in collection does not compress several days into one.
+pub fn series(d: Data, chart: Chart, metric: Metric) -> Plot {
+    let data = samples(d, chart, metric)
+    let bars = chart == .Repos
+    let start_iso = if data.is_empty() { d.date.clone() } else { data[0].at.clone() }
+    let end_iso = if data.is_empty() { d.date.clone() } else { data[data.len() - 1].at.clone() }
+    let start = iso_to_epoch_ms(start_iso)
+    let end = iso_to_epoch_ms(end_iso) + (if bars { ONE_DAY_MS } else { 0 })
+    let release = if chart != .Lines && d.release is .Some(rel) {
+        norm_x(iso_to_epoch_ms(rel.at), start, end)
+    } else {
+        -1.0
+    }
+    let max_val: u64 = 1
+    for p in data {
+        if p.value > max_val { max_val = p.value }
+    }
+    let raw = max_val.to_f64() / 4.0
+    let magnitude = std.f64.pow(10.0, std.f64.floor(std.f64.log10(raw)))
+    let norm = raw / magnitude
+    let step = nice_factor(norm) * magnitude
+    let ceiling = std.f64.max(4.0, step * 4.0)
+    let baseline = !bars && data.len() == 1
+    let half_day: i64 = if bars { ONE_DAY_MS / 2 } else { 0 }
+    let points: Vec<PlotPoint> = Vec.with_capacity(data.len())
+    for p in data {
+        let px = norm_x(iso_to_epoch_ms(p.at) + half_day, start, end)
+        let py = if baseline { 0.5 } else { 1.0 - p.value.to_f64() / ceiling }
+        let py2 = 1.0 - p.community.to_f64() / ceiling
+        points.push(PlotPoint {
+            at: p.at.clone(),
+            value: p.value,
+            community: p.community,
+            cumulative: p.cumulative,
+            partial: p.partial,
+            x: px,
+            y: py,
+            y2: py2,
+        })
+    }
+    Plot { chart, metric, points, ceiling, release, start, end, baseline }
+}
+
+priv fn diff_i64(cur: u64, prev: u64) -> i64 {
+    if cur >= prev {
+        (cur - prev).to_i64()
+    } else {
+        -((prev - cur).to_i64())
+    }
+}
+
+/// Formats the readout triple for sample index `i` (or an empty-state readout when out of range).
+pub fn reading(s: Plot, i: u64) -> Reading {
+    if i >= s.points.len() {
+        return Reading { time: "", value: "No samples yet", detail: "" }
+    }
+    let p = s.points[i]
+    let time = fmt_day(p.at)
+    if s.chart == .Stars {
+        let hms = if p.at.len() >= 19 { p.at[11..19].clone() } else { "00:00:00" }
+        return Reading {
+            time: "$time, $hms UTC",
+            value: quantity(p.value, "star"),
+            detail: "",
+        }
+    }
+    if s.chart == .Repos {
+        let suffix = if p.partial { " so far" } else { "" }
+        return Reading {
+            time,
+            value: "${quantity(p.value, "new repo")}$suffix",
+            detail: "${quantity(p.cumulative, "repo")} since ${fmt_day(s.points[0].at)}",
+        }
+    }
+    let diff = if i == 0 {
+        ""
+    } else {
+        " · ${delta_i64(diff_i64(p.value, s.points[i - 1].value))}"
+    }
+    let unit = if s.metric == .Lines { "line" } else { "code line" }
+    Reading {
+        time,
+        value: "${quantity(p.value, unit)}$diff",
+        detail: "${share(p.community, p.value)} community",
+    }
+}
+
+/// Joins the non-empty parts of `reading(s, i)` for `aria-valuetext`.
+pub fn spoken(s: Plot, i: u64) -> str {
+    let r = reading(s, i)
+    let parts: Vec<str> = []
+    if !r.time.is_empty() { parts.push(r.time) }
+    if !r.value.is_empty() { parts.push(r.value) }
+    if !r.detail.is_empty() { parts.push(r.detail) }
+    std.text.join(parts, ", ")
+}
+
+priv fn caption(d: Data, s: Plot) -> str {
+    if s.chart == .Repos {
+        let n = d.totals.pre_launch_repos
+        let verb = if n == 1 { "contains" } else { "contain" }
+        return "${quantity(n, "older repo")} created before ${fmt_day(d.launch)} also $verb Blood."
+    }
+    if s.chart == .Stars {
+        return "sampled from the public timestamps of current GitHub stargazers."
+    }
+    if d.points.is_empty() {
+        return "No daily line snapshots yet."
+    }
+    if d.points.len() == 1 {
+        return "Daily line tracking started ${fmt_date(d.points[0].date)} UTC. The next snapshot will show the change."
+    }
+    "changes include newly discovered repos. the silver line tracks community contributions."
+}
+
+/// Renders the `#growth-lead` summary paragraph in the Growth rail.
+pub fn growth_lead(d: Data, chart: Chart, metric: Metric) -> Node {
+    if chart == .Repos {
+        if d.repo_creation.is_empty() {
+            return h("p", [attr("id", "growth-lead")], [txt("no creation dates yet.")])
+        }
+        let best_i: u64 = 0
+        for i in 1..d.repo_creation.len() {
+            if d.repo_creation[i].created > d.repo_creation[best_i].created {
+                best_i = i
+            }
+        }
+        let peak = d.repo_creation[best_i]
+        let noun = if peak.created == 1 { "repo" } else { "repos" }
+        let so_far = if peak.partial { " so far" } else { "" }
+        return h("p", [attr("id", "growth-lead")], [
+            el(stamp(fmt_u64(peak.created))),
+            txt(" new $noun on ${fmt_day(peak.date)} UTC"),
+            txt(so_far),
+            txt(", the peak. ${fmt_u64(d.totals.new_repos_since_launch)} since ${fmt_day(d.launch)}."),
+        ])
+    }
+    if chart == .Stars {
+        let link_attrs: Vec<Attr> = [attr("href", "https://github.com/${d.core}/stargazers")]
+        push_external(mut link_attrs)
+        return h("p", [attr("id", "growth-lead")], [
+            el(stamp(fmt_u64(d.totals.core_stars))),
+            txt(" stars on "),
+            el(h("a", move link_attrs, [txt(d.core), txt(" "), el(arrow_icon())])),
+            txt("."),
+        ])
+    }
+    let unit = if metric == .Lines { "lines" } else { "code lines" }
+    let cur = d.totals.metric(metric)
+    if d.points.len() >= 2 {
+        let prev = d.points[d.points.len() - 2]
+        let d_val = diff_i64(cur, prev.metric(metric))
+        h("p", [attr("id", "growth-lead")], [
+            el(stamp(delta_i64(d_val))),
+            txt(" $unit since ${fmt_day(prev.date)} UTC."),
+        ])
+    } else {
+        h("p", [attr("id", "growth-lead")], [
+            el(stamp(compact_u64(cur))),
+            txt(" $unit in the first snapshot."),
+        ])
+    }
+}
+
+priv fn svg_path(points: [PlotPoint], secondary: bool) -> str {
+    let out = ""
+    for i in 0..points.len() {
+        let p = points[i]
+        let yv = if secondary { p.y2 } else { p.y }
+        out.push(if i == 0 { "M" } else { "L" })
+        out.push(fmt_fixed(p.x * 1000.0, 3))
+        std.text.push_byte(mut out, ' ')
+        out.push(fmt_fixed(yv * 200.0, 3))
+    }
+    out
+}
+
+priv fn marks(s: Plot) -> Node {
+    if s.baseline {
+        return h("div", [attr("class", "axis")], [])
+    }
+    if s.chart == .Repos {
+        let span = if s.end > s.start { (s.end - s.start).to_f64() } else { ONE_DAY_MS.to_f64() }
+        let width = 0.68 * ONE_DAY_MS.to_f64() / span
+        let bars: Vec<Child> = Vec.with_capacity(s.points.len())
+        for p in s.points {
+            let cls = if p.partial { "bar partial" } else { "bar" }
+            let style = "left:${pct(p.x - width / 2.0)};height:${pct(1.0 - p.y)};width:${pct(width)}"
+            bars.push(el(h("div", [attr("class", cls), attr("style", style)], [])))
+        }
+        return h("div", [attr("class", "marks")], move bars)
+    }
+    let line = svg_path(s.points.view_of(), false)
+    let children: Vec<Child> = [
+        el(h("defs", [], [
+            el(h("pattern", [
+                attr("id", "wash"),
+                attr("width", "6"),
+                attr("height", "6"),
+                attr("patternUnits", "userSpaceOnUse"),
+            ], [
+                el(h("path", [attr("d", "M0 0h1.5v1.5H0zM3 3h1.5v1.5H3z")], [])),
+            ])),
+        ])),
+    ]
+    if !line.is_empty() {
+        children.push(el(h("path", [attr("d", "${line}L1000 200H0Z"), attr("fill", "url(#wash)")], [])))
+    }
+    if s.chart == .Lines {
+        children.push(el(h("path", [
+            attr("class", "trace community"),
+            attr("d", svg_path(s.points.view_of(), true)),
+            attr("fill", "none"),
+            attr("stroke-linejoin", "round"),
+            attr("vector-effect", "non-scaling-stroke"),
+        ], [])))
+    }
+    children.push(el(h("path", [
+        attr("class", "trace"),
+        attr("d", line),
+        attr("fill", "none"),
+        attr("stroke-linejoin", "round"),
+        attr("vector-effect", "non-scaling-stroke"),
+    ], [])))
+    h("svg", [
+        attr("class", "marks"),
+        attr("viewBox", "0 0 1000 200"),
+        attr("preserveAspectRatio", "none"),
+    ], move children)
+}
+
+priv fn ticks(s: Plot) -> Vec<Node> {
+    let n = s.points.len()
+    if n == 0 {
+        return []
+    }
+    let last = n - 1
+    let span_days = if s.end > s.start { ((s.end - s.start) / ONE_DAY_MS).to_u64() + 1 } else { 1 }
+    let count = std.num.min(6u64, std.num.min(span_days, n))
+    let first_yr = if s.points[0].at.len() >= 4 { s.points[0].at[0..4].clone() } else { "" }
+    let last_yr = if s.points[last].at.len() >= 4 { s.points[last].at[0..4].clone() } else { "" }
+    let across_years = first_yr != last_yr
+    let out: Vec<Node> = Vec.with_capacity(count)
+    for i in 0..count {
+        let fraction = if count == 1 { 0.5 } else { i.to_f64() / (count - 1).to_f64() }
+        let idx = std.f64.round(fraction * last.to_f64()).to_u64()
+        let p = s.points[idx]
+        let even = s.chart == .Stars && count > 1
+        let iso = if even {
+            let t_ms = s.start + std.f64.trunc(fraction * (s.end - s.start).to_f64()).to_i64()
+            epoch_secs_to_iso(std.i64.div_floor(t_ms, 1_000))
+        } else {
+            p.at.clone()
+        }
+        let x = if even { fraction } else { p.x }
+        let edge = i == 0 || i == count - 1
+        let mobile = edge || (!across_years && count >= 4 && i == count / 2)
+        let cls = if mobile { "tick" } else { "tick wide" }
+        let yr_suffix = if edge && across_years && iso.len() >= 4 { " ’${iso[2..4]}" } else { "" }
+        out.push(h("span", [attr("class", cls), attr("style", "left:${pct(x)}")], [
+            txt("${fmt_day(iso)}$yr_suffix"),
+        ]))
+    }
+    out
+}
+
+/// Renders the `#graph` tabpanel for `s`.
+pub fn graph(d: Data, s: Plot) -> Node {
+    let has_points = !s.points.is_empty()
+    let i: u64 = if has_points { s.points.len() - 1 } else { 0 }
+    let chart_str = s.chart.as_str()
+    let bars = s.chart == .Repos
+    let compare = s.chart == .Lines && has_points && i > 0
+    let label = if has_points { reading(s, i) } else { reading(s, 0) }
+
+    let graph_attrs: Vec<Attr> = [
+        attr("id", "graph"),
+        attr("role", "tabpanel"),
+        attr("aria-labelledby", "charts-$chart_str"),
+        attr("data-chart", chart_str),
+    ]
+    if s.baseline {
+        graph_attrs.push(attr("class", "baseline"))
+    }
+
+    let plot_attrs: Vec<Attr> = [attr("id", "plot")]
+    let plot_children: Vec<Child> = []
+    if has_points {
+        let p = s.points[i]
+        plot_attrs.push(attr("tabindex", "0"))
+        plot_attrs.push(attr("role", "slider"))
+        plot_attrs.push(attr("aria-label", "${chart_label(s.chart)} by date, UTC"))
+        plot_attrs.push(attr("aria-valuemin", "0"))
+        plot_attrs.push(attr("aria-valuemax", "$i"))
+        plot_attrs.push(attr("aria-valuenow", "$i"))
+        plot_attrs.push(attr("aria-valuetext", spoken(s, i)))
+
+        let field_children: Vec<Child> = []
+        if !s.baseline {
+            for r in 0..5u64 {
+                let val = s.ceiling * r.to_f64() / 4.0
+                field_children.push(el(h("div", [
+                    attr("class", "rule"),
+                    attr("style", "bottom:${r * 25}%"),
+                ], [el(h("span", [], [txt(compact_tick(val))]))])))
+            }
+        }
+        if s.release >= 0.0 && s.release <= 1.0 && d.release is .Some(rel) {
+            let rcls = if s.release > 0.65 { "release end" } else { "release" }
+            field_children.push(el(h("div", [
+                attr("class", rcls),
+                attr("style", "left:${pct(s.release)}"),
+            ], [el(h("span", [], [txt(rel.tag)]))])))
+        }
+        field_children.push(el(marks(s)))
+        for t in move ticks(s) {
+            field_children.push(el(move t))
+        }
+        let cursor_w = if bars {
+            let span = if s.end > s.start { (s.end - s.start).to_f64() } else { ONE_DAY_MS.to_f64() }
+            pct(ONE_DAY_MS.to_f64() / span)
+        } else {
+            "1px"
+        }
+        let cursor_children: Vec<Child> = []
+        if !bars {
+            cursor_children.push(el(h("i", [], [])))
+        }
+        if compare {
+            cursor_children.push(el(h("i", [attr("class", "peer")], [])))
+        }
+        field_children.push(el(h("div", [
+            attr("id", "cursor"),
+            attr("class", if bars { "band" } else { "cross" }),
+            attr("style", "left:${pct(p.x)};--y:${pct(p.y)};--y2:${pct(p.y2)};width:$cursor_w"),
+        ], move cursor_children)))
+        plot_children.push(el(h("div", [attr("class", "field"), attr("aria-hidden", "true")], move field_children)))
+    }
+
+    let notes: Vec<Child> = [
+        el(h("p", [attr("class", "caption")], [txt(caption(d, s))])),
+    ]
+    if has_points && i > 0 {
+        notes.push(el(h("span", [attr("class", "try-act")], [txt("drag or use ← → to scrub.")])))
+    }
+
+    h("div", move graph_attrs, [
+        el(h("div", [attr("class", "reading")], [
+            el(h("span", [attr("id", "when")], [txt(label.time)])),
+            el(h("span", [attr("id", "value"), attr("class", if compare { "key" } else { "" })], [txt(label.value)])),
+            el(h("span", [attr("id", "detail"), attr("class", if compare { "key second" } else { "" })], [txt(label.detail)])),
+        ])),
+        el(h("div", move plot_attrs, move plot_children)),
+        el(h("div", [attr("class", "chart-notes")], move notes)),
+    ])
+}
+
+/// Renders the `#growth` section, prefixing `/data/history.json` with `base`.
+pub fn growth_section(d: Data, base: str) -> Node {
+    let active = initial_chart(d)
+    let opts = chart_options(d)
+    let hist_href = "$base/data/history.json"
+    let plot = series(d, active, .Lines)
+    h("section", [
+        attr("class", "bs-band"),
+        attr("id", "growth"),
+        attr("aria-labelledby", "growth-title"),
+    ], [
+        el(h("div", [attr("class", "bs-rail")], [
+            el(h("h2", [attr("id", "growth-title")], [txt("Growth")])),
+            el(growth_lead(d, active, .Lines)),
+            el(h("a", [attr("href", hist_href)], [txt("history json "), el(arrow_icon())])),
+        ])),
+        el(h("div", [attr("class", "bs-body")], [
+            el(choices("charts", "Growth chart", active.as_str(), opts.view_of(), "graph")),
+            el(graph(d, plot)),
+        ])),
+    ])
+}
