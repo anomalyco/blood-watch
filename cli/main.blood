@@ -1,101 +1,69 @@
-namespace cli
+namespace cmd
 
-priv fn main_usage() -> str {
-    "usage: blood-watch <command> [args...]\n\nCommands:\n  collect   Collect public Blood repositories from GitHub into data/\n  build     Build the static site into dist/ (including og.png)\n  og        Render the 1200x630 Open Graph PNG from a snapshot JSON\n  verify    Verify dist/ files, hygiene, WASM imports, and data invariants\n  serve     Serve dist/ over local HTTP/1.1 with production headers\n  update    Run collect -> build -> verify (and optional deploy command)\n  help      Show this help\n"
+/// Render the 1200x630 Open Graph PNG from a snapshot JSON.
+@derive(cli.Command, Eq, std.Show)
+pub struct OgOpts {
+    /// Input snapshot JSON path
+    @cli.Command(positional: true, default: "data/latest.json", value_name: "LATEST_JSON")
+    pub input: str
+    /// Output PNG path
+    @cli.Command(positional: true, default: "dist/og.png", value_name: "OUT_PNG")
+    pub output: str
+    /// Directory containing TrueType fonts
+    @cli.Command(default: "assets/fonts", value_name: "DIR")
+    pub fonts_dir: str
 }
 
-priv fn og_usage() -> str {
-    "usage: blood-watch og [latest.json] [out.png] [--fonts-dir DIR]\n\nDefaults:\n  latest.json   data/latest.json\n  out.png       dist/og.png\n  --fonts-dir   assets/fonts\n"
+/// Run collect -> build -> verify (and optional deploy command).
+@derive(cli.Command, Eq, std.Show)
+pub struct UpdateOpts {
+    /// Skip running the deploy command after verify
+    pub skip_deploy: bool
+    /// Shell command to execute after verify
+    @cli.Command(env: "DEPLOY_CMD", value_name: "CMD")
+    pub deploy_cmd: Option<str>
+    /// Collector options forwarded to `collect`
+    pub collect: CollectOpts
 }
 
-priv fn update_usage() -> str {
-    "usage: blood-watch update [--skip-deploy] [--deploy-cmd CMD] [collect args...]\n\nRuns collect, build, and verify in sequence. If --deploy-cmd or DEPLOY_CMD is\nset and --skip-deploy is not passed, runs the command via `sh -c`.\n"
+/// Blood Watch collector, static site generator, verifier, and local server.
+@derive(cli.Command)
+@cli.Command(name: "blood-watch")
+pub enum Command {
+    /// Collect public Blood repositories from GitHub into data/
+    Collect(CollectOpts)
+    /// Build the static site into dist/ (including og.png)
+    Build(BuildArgs)
+    /// Render the 1200x630 Open Graph PNG from a snapshot JSON
+    Og(OgOpts)
+    /// Verify dist/ files, hygiene, WASM imports, and data invariants
+    Verify(VerifyOpts)
+    /// Serve dist/ over local HTTP/1.1 with production headers
+    Serve(ServeOpts)
+    /// Run collect -> build -> verify (and optional deploy command)
+    Update(UpdateOpts)
 }
 
-priv fn run_og(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
-    let fonts_dir = "assets/fonts"
-    let pos: Vec<str> = []
-    let i: u64 = 0
-    while i < args.len() {
-        let pair = cli_split_flag(args[i])
-        let flag = pair.0
-        let inline = pair.1
-        if flag == "-h" || flag == "--help" {
-            let usage = std.bytes.of_str(og_usage())
-            std.sys.Stdio.write_out(usage) catch { e => fail cli_io_err("stdout", e) }
-            return
-        } else if flag == "--fonts-dir" {
-            fonts_dir = cli_take_value(args, mut i, flag, inline)?
-        } else if flag.starts_with("-") {
-            fail .Usage { msg: "unknown og argument: ${args[i]}" }
-        } else {
-            pos.push(args[i].clone())
-        }
-        i += 1
-    }
-    if pos.len() > 2 {
-        fail .Usage { msg: "og accepts at most 2 positional arguments: [latest.json] [out.png]" }
-    }
-    let in_path = if pos.len() >= 1 { pos[0].clone() } else { "data/latest.json" }
-    let out_path = if pos.len() >= 2 { pos[1].clone() } else { "dist/og.png" }
-    let text = std.sys.Fs.read_text(in_path) catch {
-        std.sys.IoError { .. } => fail .Fail { msg: "failed to read $in_path" }
-        std.Malformed { .. } => fail .Fail { msg: "invalid UTF-8 in $in_path" }
-    }
-    let snap = std.json.decode<core.Snapshot>(text) catch {
-        e => fail .Fail { msg: "invalid JSON in $in_path: ${e.format()}" }
-    }
-    render_og_for_snapshot(snap, fonts_dir, out_path)?
-    cli_println("Rendered $out_path (${snap.date}, ${core.fmt_u64(snap.totals.lines)} lines)")?
+priv fn run_og(opts: OgOpts) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let snap = read_json<core.Snapshot>(opts.input)?
+    render_og_for_snapshot(snap, opts.fonts_dir, opts.output)?
+    cli_println("Rendered ${opts.output} (${snap.date}, ${core.fmt_u64(snap.totals.lines)} lines)")?
 }
 
-priv fn run_update(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { CliError } {
-    let skip_deploy = false
-    let deploy_cmd = std.sys.Env.var_non_empty("DEPLOY_CMD")
-    let collect_args: Vec<str> = []
-    let i: u64 = 0
-    while i < args.len() {
-        let pair = cli_split_flag(args[i])
-        let flag = pair.0
-        let inline = pair.1
-        if flag == "-h" || flag == "--help" {
-            let usage = std.bytes.of_str(update_usage())
-            std.sys.Stdio.write_out(usage) catch { e => fail cli_io_err("stdout", e) }
-            return
-        } else if flag == "--skip-deploy" {
-            if inline.is_some() {
-                fail .Usage { msg: "--skip-deploy does not take a value" }
-            }
-            skip_deploy = true
-        } else if flag == "--deploy-cmd" {
-            deploy_cmd = .Some(cli_take_value(args, mut i, flag, inline)?)
-        } else {
-            collect_args.push(args[i].clone())
-        }
-        i += 1
-    }
+priv fn run_update(opts: UpdateOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { CliError } {
+    run_collect(opts.collect)?
+    run_build(BuildArgs.from_env())?
+    run_verify(VerifyOpts.from_env())?
 
-    run_collect(collect_args) catch {
-        e => match e {
-            .Usage { msg } => fail .Usage { msg }
-            .Fail { msg } => fail .Fail { msg }
-        }
-    }
-    let empty: Vec<str> = []
-    run_build(empty)?
-    run_verify(empty)?
-
-    if !skip_deploy {
-        if deploy_cmd is .Some(raw_cmd) {
+    if !opts.skip_deploy {
+        if opts.deploy_cmd is .Some(raw_cmd) {
             if !raw_cmd.trim().is_empty() {
                 let cmd = std.sys.command("sh")
                 std.sys.arg(mut cmd, "-c")
                 std.sys.arg(mut cmd, raw_cmd)
                 cmd.stdout = .Inherit
                 cmd.stderr = .Inherit
-                let out = std.sys.Process.run_status(cmd) catch {
-                    e => fail cli_io_err("deploy", e)
-                }
+                let out = std.sys.Process.run_status(cmd) catch { e => fail cli_io_err("deploy", e) }
                 let code = exit_code(out.status)
                 if code != 0 {
                     fail .Fail { msg: "deploy command exited with status $code" }
@@ -105,41 +73,14 @@ priv fn run_update(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
     }
 }
 
-priv fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
-    if args.is_empty() {
-        std.sys.Stdio.eprintln(main_usage())
-        return 2
-    }
-    let sub = args[0]
-    if sub == "help" || sub == "-h" || sub == "--help" {
-        let usage = std.bytes.of_str(main_usage())
-        std.sys.Stdio.write_out(usage) catch {
-            std.sys.IoError { .. } => return 1
-        }
-        return 0
-    }
-    let rest = args[1..args.len()]
-    let res: Result<(), CliError> = if sub == "collect" {
-        try {
-            run_collect(rest) catch {
-                e => match e {
-                    .Usage { msg } => fail CliError.Usage { msg }
-                    .Fail { msg } => fail CliError.Fail { msg }
-                }
-            }
-        }
-    } else if sub == "build" {
-        try run_build(rest)
-    } else if sub == "og" {
-        try run_og(rest)
-    } else if sub == "verify" {
-        try run_verify(rest)
-    } else if sub == "serve" {
-        try run_serve(rest)
-    } else if sub == "update" {
-        try run_update(rest)
-    } else {
-        .Err(.Usage { msg: "unknown command: $sub" })
+priv fn dispatch(move cmd: Command) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let res: Result<(), CliError> = match cmd {
+        .Collect(opts) => try run_collect(opts)
+        .Build(args) => try run_build(args)
+        .Og(opts) => try run_og(opts)
+        .Verify(opts) => try run_verify(move opts)
+        .Serve(opts) => try run_serve(opts)
+        .Update(opts) => try run_update(opts)
     }
     match res {
         .Ok(_) => 0
@@ -159,13 +100,16 @@ pub fn main() -> u8 {
     provide {
         std.sys.SystemFs,
         std.sys.Net.Live,
+        std.sys.Poll.Live,
         std.sys.SystemProcess,
         std.sys.SystemEnv,
         std.sys.SystemStdio,
         std.sys.Clock.Live,
     } {
         std.sys.Process.ignore_sigpipe()
-        let args = std.os.args()
-        dispatch(args)
+        let parsed = cli.try_parse_env_as<Command>("blood-watch", "") catch {
+            u => return cli.report(move u)
+        }
+        dispatch(move parsed)
     }
 }

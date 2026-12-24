@@ -1,5 +1,9 @@
 Package {
     name: "og"
+    deps: [
+        Dep { name: "core", source: .Path { path: "../core" } }
+        Dep { name: "image", source: .Blood }
+    ]
     caps: []
     test_caps: [.Fs]
 }

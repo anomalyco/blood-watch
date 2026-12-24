@@ -161,16 +161,8 @@ priv fn make_history(s: Snapshot, days: u64) -> HistoryFile {
     HistoryFile { schema_version: 1, updated_at: s.captured_at.clone(), points: pts }
 }
 
-priv fn read_u16_le(b: [u8], at: u64) -> u64 {
-    b[at].to_u64() | (b[at + 1].to_u64() << 8)
-}
-
-priv fn read_u32_le(b: [u8], at: u64) -> u64 {
-    b[at].to_u64() |
-        (b[at + 1].to_u64() << 8) |
-        (b[at + 2].to_u64() << 16) |
-        (b[at + 3].to_u64() << 24)
-}
+priv fn read_u16_le(b: [u8], at: u64) -> u64 { std.bytes.load_u16_le(b, at).to_u64() }
+priv fn read_u32_le(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
 
 priv fn skip_str(b: [u8], mut pos: u64) -> str {
     assert pos + 4 <= b.len()
@@ -312,19 +304,6 @@ test "html escaping, safe_url, void tags, and json_script_escape" {
     assert raw_trusted("<b>ok</b>").as_str() == "<b>ok</b>"
 }
 
-test "csv_cell formula injection and quoting" {
-    let prefixes: Vec<str> = ["=", "+", "-", "@", "\t", "\r"]
-    for p in prefixes {
-        let cell = csv_cell("${p}x")
-        let stripped = if cell.starts_with("\"") { cell[1..cell.len()].clone() } else { cell }
-        assert stripped.starts_with("'$p")
-    }
-    assert csv_cell("a,\"b\"\r\nc") == "\"a,\"\"b\"\"\r\nc\""
-    assert csv_cell("=FORMULA(\"text\",2)") == "\"'=FORMULA(\"\"text\"\",2)\""
-    assert csv_cell("") == ""
-    assert csv_cell("MIT") == "MIT"
-}
-
 test "metadata lengths at digit and grouping boundaries" {
     let s = make_snapshot(5)
     let cases: Vec<u64> = [0, 1, 999, 1_000, 10_000_123, 999_999_999, 1_000_000_000_000, 9_007_199_254_740_991]
@@ -417,10 +396,6 @@ test "day one index, escaping, IDs, targets, and 10-day deltas" {
     for target in extract_attr_values(html, " aria-controls=\"") { assert seen.contains(target) }
     for target in extract_attr_values(html, " aria-labelledby=\"") { assert seen.contains(target) }
     for target in extract_attr_values(html, " href=\"#") { assert seen.contains(target) }
-
-    let csv = render_csv(s)
-    assert csv.contains(",\"'=FORMULA(\"\"text\"\",2)\",")
-    assert std.text.count(csv, "\r\n") == s.repos.len() + 1
 
     let d1 = client_data(s, h1)
     let baseline = markup(graph(d1, series(d1, .Lines, .Lines)))

@@ -940,7 +940,7 @@ priv fn raster_fill_lines(mut canvas: Canvas, lines: [LineSeg], color: Rgb) {
     let cb = color.b.to_f64()
     for iy in 0..bh {
         let row_off = iy * bw
-        let dst_row = (oy + iy) * canvas.w * 3 + ox * 3
+        let dst_row = (oy + iy) * canvas.w * 4 + ox * 4
         let acc = 0.0
         for ix in 0..bw {
             acc += accum[row_off + ix]
@@ -948,7 +948,7 @@ priv fn raster_fill_lines(mut canvas: Canvas, lines: [LineSeg], color: Rgb) {
             if cov <= 0.0 {
                 continue
             }
-            let p = dst_row + ix * 3
+            let p = dst_row + ix * 4
             if cov >= 1.0 {
                 canvas.data[p] = color.r
                 canvas.data[p + 1] = color.g

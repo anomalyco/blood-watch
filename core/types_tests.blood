@@ -142,7 +142,7 @@ test "fmt_fixed fmt_trimmed fmt_num fmt_share_num" {
     assert fmt_share_num(0.5) == "0.5"
 }
 
-test "dates quantity delta share ascii_lower hex_lower" {
+test "dates quantity delta share" {
     assert fmt_day("2026-12-24") == "Dec 24"
     assert fmt_day("2026-12-04T06:15:22Z") == "Dec 4"
     assert fmt_date("2026-12-24") == "Dec 24, 2026"
@@ -161,12 +161,6 @@ test "dates quantity delta share ascii_lower hex_lower" {
 
     assert share(0, 0) == "0.0%"
     assert share(22_163_344, 26_663_013) == "83.1%"
-
-    assert ascii_lower("Blood-Watch 2026 · Café") == "blood-watch 2026 · café"
-
-    let bytes: Vec<u8> = [0, 15, 16, 171, 255]
-    assert hex_lower(bytes.view_of()) == "000f10abff"
-    assert hex_lower([]) == ""
 }
 
 test "url form encoding and query parsing" {
@@ -201,8 +195,12 @@ test "iso epoch and add_days_iso" {
     assert iso_to_epoch_ms("2026-12-24T06:15:22.5Z") == 1_798_092_922_500
     assert iso_to_epoch_ms("2026-12-24T06:15:22.123456Z") == 1_798_092_922_123
     assert iso_to_epoch_ms("2026-12-24T08:15:22+02:00") == 1_798_092_922_000
+    assert iso_to_epoch_ms("2026-12-24T06:15:22") == 0
+    assert iso_to_epoch_ms("2026-12-24 06:15:22Z") == 0
 
     assert epoch_secs_to_iso(0) == "1970-01-01T00:00:00Z"
+    assert epoch_secs_to_iso(std.i64.MAX) == "2262-04-11T23:47:16Z"
+    assert epoch_secs_to_iso(std.i64.MIN) == "1677-09-21T00:12:44Z"
     assert epoch_secs_to_iso(-1) == "1969-12-31T23:59:59Z"
     assert epoch_secs_to_iso(1_798_092_922) == "2026-12-24T06:15:22Z"
     assert epoch_secs_to_iso(1_709_164_800) == "2024-02-29T00:00:00Z"

@@ -1,21 +1,4 @@
-namespace cli
-
-priv const MAX_HEADER_BYTES: u64 = 16 * 1024
-
-/// HTTP method subset handled by the static server.
-@derive(Copy, Eq, std.Show)
-pub enum HttpMethod {
-    Get
-    Head
-    Other
-}
-
-/// Parsed HTTP/1.x request line.
-@derive(Eq, std.Show)
-pub struct ParsedRequest {
-    pub method: HttpMethod
-    pub target: str
-}
+namespace cmd
 
 /// Outcome of resolving a raw HTTP request target against an optional base path.
 @derive(Eq, std.Show)
@@ -25,18 +8,21 @@ pub enum ResolvedRoute {
     NotFound
 }
 
-/// Options controlling `run_serve`.
+/// Serve `dist/` over local HTTP/1.1 with production headers.
+@derive(cli.Command, Eq, std.Show)
 pub struct ServeOpts {
+    /// Directory to serve
+    @cli.Command(env: "DIST_DIR", default: "dist", value_name: "DIR")
     pub dir: str
+    /// Bind IP address or localhost
+    @cli.Command(env: "HOST", default: "127.0.0.1", value_name: "HOST")
     pub host: str
+    /// Bind TCP port
+    @cli.Command(env: "PORT", default: "4173", value_name: "PORT")
     pub port: u16
+    /// Optional URL base path, e.g. /watch
+    @cli.Command(env: "BASE_PATH", default: "", value_name: "PATH")
     pub base: str
-    pub show_help: bool
-}
-
-/// Usage text for `blood-watch serve`.
-pub fn serve_usage() -> str {
-    "usage: blood-watch serve [options]\n\nOptions:\n  --dir DIR     Directory to serve (env: DIST_DIR, default: dist)\n  --host HOST   Bind IP address or localhost (env: HOST, default: 127.0.0.1)\n  --port PORT   Bind TCP port (env: PORT, default: 4173)\n  --base PATH   Optional URL base path, e.g. /watch (env: BASE_PATH)\n  -h, --help    Show this help\n"
 }
 
 /// Normalizes a `--base` prefix (`""` or `"/"` -> `""`, `"/watch/"` -> `"/watch"`).
@@ -65,155 +51,16 @@ pub fn normalize_base_path(raw: str) -> str fails { CliError } {
     clean
 }
 
-priv fn parse_port(raw: str) -> u16 fails { CliError } {
-    let n = std.num.parse_u64(raw) catch {
-        std.Malformed { .. } => fail .Usage { msg: "invalid port: $raw" }
-        std.Overflow { .. } => fail .Usage { msg: "invalid port: $raw" }
-    }
-    if n > 65535 {
-        fail .Usage { msg: "port out of range (0..=65535): $raw" }
-    }
-    n.to_u16()
-}
-
-/// Parses `blood-watch serve` arguments on top of environment defaults.
-pub fn parse_serve_args(args: [str], defaults: ServeOpts) -> ServeOpts fails { CliError } {
-    let opts = ServeOpts {
-        dir: defaults.dir.clone(),
-        host: defaults.host.clone(),
-        port: defaults.port,
-        base: defaults.base.clone(),
-        show_help: false,
-    }
-    let i: u64 = 0
-    while i < args.len() {
-        let pair = cli_split_flag(args[i])
-        let flag = pair.0
-        let inline = pair.1
-        if flag == "-h" || flag == "--help" {
-            opts.show_help = true
-            return opts
-        } else if flag == "--dir" {
-            opts.dir = cli_take_value(args, mut i, flag, inline)?
-        } else if flag == "--host" {
-            opts.host = cli_take_value(args, mut i, flag, inline)?
-        } else if flag == "--port" {
-            let v = cli_take_value(args, mut i, flag, inline)?
-            opts.port = parse_port(v)?
-        } else if flag == "--base" {
-            let v = cli_take_value(args, mut i, flag, inline)?
-            opts.base = normalize_base_path(v)?
-        } else {
-            fail .Usage { msg: "unknown serve argument: ${args[i]}" }
-        }
-        i += 1
-    }
-    opts
-}
-
-/// Returns the byte offset immediately after `\r\n\r\n` (or `\n\n`), if present.
-pub fn find_header_end(buf: [u8]) -> Option<u64> {
-    let len = buf.len()
-    let i: u64 = 0
-    while i < len {
-        if i + 3 < len && buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
-            return .Some(i + 4)
-        }
-        if i + 1 < len && buf[i] == '\n' && buf[i + 1] == '\n' {
-            return .Some(i + 2)
-        }
-        i += 1
-    }
-    .None
-}
-
-/// Parses the first line of an HTTP/1.x request buffer (`METHOD TARGET HTTP/1.x`).
-pub fn parse_request_line(buf: [u8]) -> Option<ParsedRequest> {
-    let len = buf.len()
-    let line_end: u64 = 0
-    while line_end < len && buf[line_end] != '\n' {
-        line_end += 1
-    }
-    if line_end == len {
-        return .None
-    }
-    let end = if line_end > 0 && buf[line_end - 1] == '\r' { line_end - 1 } else { line_end }
-    for i in 0..end {
-        let b = buf[i]
-        if b < ' ' || b == 127 {
-            return .None
-        }
-    }
-    let line = std.text.from_utf8_slice(buf[0..end]) catch {
-        std.Malformed { .. } => return .None
-    }
-    let sp1 = line.find(" ") ?? line.len()
-    if sp1 == 0 || sp1 >= line.len() {
-        return .None
-    }
-    let sp2 = line.find_from(" ", sp1 + 1) ?? line.len()
-    if sp2 == sp1 + 1 || sp2 >= line.len() {
-        return .None
-    }
-    let method_s = line[0..sp1]
-    let target = line[sp1 + 1..sp2].clone()
-    let version = line[sp2 + 1..line.len()]
-    if version != "HTTP/1.1" && version != "HTTP/1.0" {
-        return .None
-    }
-    let method: HttpMethod = if method_s == "GET" {
-        .Get
-    } else if method_s == "HEAD" {
-        .Head
-    } else {
-        .Other
-    }
-    .Some(ParsedRequest { method, target })
-}
-
-priv fn hex_nibble(b: u8) -> Option<u8> {
-    if b >= '0' && b <= '9' {
-        .Some(b - '0')
-    } else if b >= 'a' && b <= 'f' {
-        .Some(b - 'a' + 10)
-    } else if b >= 'A' && b <= 'F' {
-        .Some(b - 'A' + 10)
-    } else {
-        .None
-    }
-}
-
 /// Percent-decodes a URL path, rejecting malformed escapes, NUL bytes, and invalid UTF-8.
 pub fn percent_decode_path(raw: str) -> Option<str> {
-    let len = raw.len()
-    let out = std.bytes.Bytes.with_capacity(len)
-    let i: u64 = 0
-    while i < len {
-        let b = raw.byte(i)
-        if b == 0 {
-            return .None
-        }
-        if b == '%' {
-            if i + 2 >= len {
-                return .None
-            }
-            let .Some(hi) = hex_nibble(raw.byte(i + 1)) else { return .None }
-            let .Some(lo) = hex_nibble(raw.byte(i + 2)) else { return .None }
-            let byte = (hi << 4) | lo
-            if byte == 0 {
-                return .None
-            }
-            out.push_byte(byte)
-            i += 3
-        } else {
-            out.push_byte(b)
-            i += 1
-        }
-    }
-    let decoded = out.to_str() catch {
+    let out = std.text.with_capacity(raw.len())
+    std.enc.push_percent_decode(mut out, raw) catch {
         std.Malformed { .. } => return .None
     }
-    .Some(decoded)
+    if std.bytes.count_byte(out, 0) > 0 {
+        return .None
+    }
+    .Some(out)
 }
 
 /// Resolves a raw request target against a normalized `base` path into a safe relative file path.
@@ -234,11 +81,8 @@ pub fn resolve_request_target(target: str, base: str) -> ResolvedRoute {
     let .Some(decoded) = percent_decode_path(raw_path) else {
         return .NotFound
     }
-    for i in 0..decoded.len() {
-        let b = decoded.byte(i)
-        if b == 0 || b == '\\' {
-            return .NotFound
-        }
+    if std.bytes.count_byte(decoded, '\\') > 0 {
+        return .NotFound
     }
 
     let stripped = if base.is_empty() {
@@ -261,7 +105,7 @@ pub fn resolve_request_target(target: str, base: str) -> ResolvedRoute {
     }
     let body = stripped[1..body_end].clone()
     for seg in body.split("/") {
-        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with(".") {
+        if seg.is_empty() || seg.starts_with(".") {
             return .NotFound
         }
     }
@@ -277,202 +121,97 @@ pub fn resolve_request_target(target: str, base: str) -> ResolvedRoute {
 
 /// Returns the MIME `Content-Type` header value for a served relative file path.
 pub fn content_type_for(rel: str) -> str {
-    let ext = file_ext_lower(rel)
-    if ext == ".html" {
-        "text/html; charset=utf-8"
-    } else if ext == ".js" {
-        "text/javascript; charset=utf-8"
-    } else if ext == ".css" {
-        "text/css; charset=utf-8"
-    } else if ext == ".json" {
-        "application/json; charset=utf-8"
-    } else if ext == ".csv" {
-        "text/csv; charset=utf-8"
-    } else if ext == ".txt" || ext == ".md" {
-        "text/plain; charset=utf-8"
-    } else if ext == ".xml" {
-        "application/xml; charset=utf-8"
-    } else if ext == ".svg" {
-        "image/svg+xml"
-    } else if ext == ".webmanifest" {
-        "application/manifest+json; charset=utf-8"
-    } else if ext == ".wasm" {
-        "application/wasm"
-    } else if ext == ".woff2" {
-        "font/woff2"
-    } else if ext == ".png" {
-        "image/png"
-    } else if ext == ".ico" {
-        "image/x-icon"
+    let mime = std.mime.from_path(rel) ?? "application/octet-stream"
+    if mime == "text/markdown" {
+        return "text/plain; charset=utf-8"
+    }
+    if mime.starts_with("text/") || mime == "application/json" ||
+        mime == "application/xml" || mime == "application/manifest+json" {
+        "$mime; charset=utf-8"
     } else {
-        "application/octet-stream"
+        mime
     }
 }
 
-/// Formats an HTTP/1.1 response header block using `core.headers_for` as the single source of truth.
-pub fn format_response_head(
+/// Builds an `http.Response` with `core.headers_for` applied as the single source of truth.
+pub fn build_response(
     status: u16,
-    reason: str,
     url_path: str,
     content_type: str,
-    content_len: u64,
+    move body: Vec<u8>,
     extra: [(str, str)],
-) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(512)
-    out.push_str("HTTP/1.1 ")
-    out.push_u64(status.to_u64())
-    out.push_byte(' ')
-    out.push_str(reason)
-    out.push_str("\r\n")
-
-    let headers = core.headers_for(url_path, status, false)
-    let has_ct = false
-    for h in headers {
-        if core.ascii_lower(h.0) == "content-type" {
-            has_ct = true
-        }
-        out.push_str(h.0)
-        out.push_str(": ")
-        out.push_str(h.1)
-        out.push_str("\r\n")
+) -> http.Response {
+    let resp = if body.is_empty() && content_type.is_empty() {
+        http.Response.empty(status)
+    } else {
+        http.Response.bytes(status, move body).with_content_type(content_type)
     }
-    if !has_ct && !content_type.is_empty() {
-        out.push_str("Content-Type: ")
-        out.push_str(content_type)
-        out.push_str("\r\n")
+    for h in core.headers_for(url_path, status, false) {
+        resp = http.Response.with_header(move resp, h.0, h.1)
     }
     for h in extra {
-        out.push_str(h.0)
-        out.push_str(": ")
-        out.push_str(h.1)
-        out.push_str("\r\n")
+        resp = http.Response.with_header(move resp, h.0, h.1)
     }
-    out.push_str("Content-Length: ")
-    out.push_u64(content_len)
-    out.push_str("\r\nConnection: close\r\n\r\n")
-    std.bytes.Bytes.into_vec(move out)
+    resp
 }
 
 priv fn read_regular_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let st = std.sys.Fs.lstat(path) catch {
-        std.sys.IoError { .. } => return .None
-    }
-    if st.kind != .File {
-        return .None
-    }
-    let data = std.sys.Fs.read(path) catch {
-        std.sys.IoError { .. } => return .None
-    }
-    .Some(data)
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    if st.kind != .File { return .None }
+    (try std.sys.Fs.read(path)).ok()
 }
 
-priv fn send_response(
-    fd: std.os.Fd,
-    status: u16,
-    reason: str,
-    url_path: str,
-    content_type: str,
-    body: [u8],
-    send_body: bool,
-    extra: [(str, str)],
-) needs { std.sys.Net } {
-    let head = format_response_head(status, reason, url_path, content_type, body.len(), extra)
-    std.sys.Net.send(fd, head) catch {
-        std.sys.IoError { .. } => return
-    }
-    if send_body && !body.is_empty() {
-        std.sys.Net.send(fd, body) catch {
-            std.sys.IoError { .. } => return
-        }
-    }
-}
-
-priv fn send_not_found(fd: std.os.Fd, dir: str, send_body: bool) needs { std.sys.Fs, std.sys.Net } {
+priv fn not_found_response(dir: str) -> http.Response needs { std.sys.Fs } {
     let no_extra: Vec<(str, str)> = []
     if read_regular_file(std.path.join(dir, "404.html")) is .Some(page) {
-        send_response(fd, 404, "Not Found", "/404.html", "text/html; charset=utf-8", page, send_body, no_extra)
+        build_response(404, "/404.html", "text/html; charset=utf-8", move page, no_extra)
     } else {
         let msg = std.bytes.of_str("Not Found\n")
-        send_response(fd, 404, "Not Found", "/404.html", "text/plain; charset=utf-8", msg, send_body, no_extra)
+        build_response(404, "/404.html", "text/plain; charset=utf-8", move msg, no_extra)
     }
 }
 
-priv fn handle_connection(fd: std.os.Fd, dir: str, base: str) needs { std.sys.Fs, std.sys.Net } {
-    let buf = std.bytes.Bytes.with_capacity(1024)
-    let complete = false
-    while buf.len() < MAX_HEADER_BYTES {
-        let rem = MAX_HEADER_BYTES - buf.len()
-        let n = std.sys.Net.recv_upto(fd, mut buf, rem) catch {
-            std.sys.IoError { .. } => return
-        }
-        if n == 0 {
-            break
-        }
-        if find_header_end(buf.view_of()).is_some() {
-            complete = true
-            break
-        }
-    }
-    if buf.is_empty() {
-        return
-    }
-    let no_extra: Vec<(str, str)> = []
-    if !complete && buf.len() >= MAX_HEADER_BYTES {
-        let msg = std.bytes.of_str("Request Header Fields Too Large\n")
-        send_response(fd, 431, "Request Header Fields Too Large", "/", "text/plain; charset=utf-8", msg, true, no_extra)
-        return
-    }
-    let .Some(req) = parse_request_line(buf.view_of()) else {
-        let msg = std.bytes.of_str("Bad Request\n")
-        send_response(fd, 400, "Bad Request", "/", "text/plain; charset=utf-8", msg, true, no_extra)
-        return
-    }
-    if req.method == .Other {
+priv fn handle_static(req: http.Request, dir: str, base: str) -> http.Response needs { std.sys.Fs } {
+    let method = req.method()
+    if method != .Get && method != .Head {
         let allow: Vec<(str, str)> = [("Allow", "GET, HEAD")]
         let msg = std.bytes.of_str("Method Not Allowed\n")
-        send_response(fd, 405, "Method Not Allowed", "/", "text/plain; charset=utf-8", msg, true, allow)
-        return
+        return build_response(405, "/", "text/plain; charset=utf-8", move msg, allow)
     }
-    let send_body = req.method == .Get
-    match resolve_request_target(req.target, base) {
+    let off = req.head.target.off.to_u64()
+    let end = off + req.head.target.len.to_u64()
+    let target = std.text.from_utf8_slice(req.rx.view_range(off, end)) catch {
+        std.Malformed { .. } => return not_found_response(dir)
+    }
+    let no_extra: Vec<(str, str)> = []
+    match resolve_request_target(target, base) {
         .Redirect { location } => {
             let loc: Vec<(str, str)> = [("Location", location)]
             let empty: Vec<u8> = []
-            send_response(fd, 301, "Moved Permanently", "/", "", empty, false, loc)
+            build_response(301, "/", "", move empty, loc)
         }
         .File { rel, url_path } => {
-            let full = std.path.join(dir, rel)
-            if read_regular_file(full) is .Some(body) {
-                let ct = content_type_for(rel)
-                send_response(fd, 200, "OK", url_path, ct, body, send_body, no_extra)
+            if read_regular_file(std.path.join(dir, rel)) is .Some(body) {
+                build_response(200, url_path, content_type_for(rel), move body, no_extra)
             } else {
-                send_not_found(fd, dir, send_body)
+                not_found_response(dir)
             }
         }
-        .NotFound => send_not_found(fd, dir, send_body)
+        .NotFound => not_found_response(dir)
+    }
+}
+
+priv layer StaticSite(dir: str, base: str): http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(mut req: http.Request) -> http.Response {
+        handle_static(req, dir, base)
     }
 }
 
 /// Runs the `blood-watch serve` subcommand.
-pub fn run_serve(args: [str]) needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Stdio } fails { CliError } {
-    let env_port_raw = std.sys.Env.var_non_empty("PORT") ?? "4173"
-    let env_base_raw = std.sys.Env.var_non_empty("BASE_PATH") ?? ""
-    let defaults = ServeOpts {
-        dir: std.sys.Env.var_non_empty("DIST_DIR") ?? "dist",
-        host: std.sys.Env.var_non_empty("HOST") ?? "127.0.0.1",
-        port: parse_port(env_port_raw)?,
-        base: normalize_base_path(env_base_raw)?,
-        show_help: false,
-    }
-    let opts = parse_serve_args(args, defaults)?
-    if opts.show_help {
-        let usage = std.bytes.of_str(serve_usage())
-        std.sys.Stdio.write_out(usage) catch { e => fail cli_io_err("stdout", e) }
-        return
-    }
-    let dir_st = std.sys.Fs.lstat(opts.dir) catch {
-        e => fail cli_io_err("stat dir", e)
-    }
+pub fn run_serve(opts: ServeOpts) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { CliError } {
+    let base = normalize_base_path(opts.base)?
+    let dir_st = std.sys.Fs.lstat(opts.dir) catch { e => fail cli_io_err("stat dir", e) }
     if dir_st.kind != .Dir {
         fail .Fail { msg: "serve directory is not a directory: ${opts.dir}" }
     }
@@ -483,25 +222,13 @@ pub fn run_serve(args: [str]) needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 }) catch {
         e => fail cli_io_err("listen ${opts.host}:${opts.port}", e)
     }
-    let bound_port = std.sys.Net.local_port(listener) catch {
-        std.sys.IoError { .. } => opts.port
-    }
-    let banner = "Serving ${opts.dir} at http://${opts.host}:$bound_port${opts.base}/"
-    let banner_res = try cli_println(banner)
-    if banner_res is .Err(e) {
-        std.sys.Net.close_quiet(move listener)
-        fail e
-    }
-    let running = true
-    while running {
-        let acc = try std.sys.Net.accept(listener)
-        match acc {
-            .Ok(conn) => {
-                handle_connection(conn, opts.dir, opts.base)
-                std.sys.Net.close_quiet(move conn)
-            }
-            .Err(_) => continue
+    defer std.sys.Net.close_quiet(move listener)
+    let bound_port = std.sys.Net.local_port(listener) ?? opts.port
+    cli_println("Serving ${opts.dir} at http://${opts.host}:$bound_port$base/")?
+    provide { StaticSite(opts.dir.clone(), base) } {
+        http.serve_on(listener, http.ServeOptions {}, { _ => .Continue }) catch {
+            std.sys.IoError { kind, path, .. } => fail .Fail { msg: "serve ($path): ${kind.message()}" }
+            _ => fail .Fail { msg: "serve: route conflict" }
         }
     }
-    std.sys.Net.close_quiet(move listener)
 }

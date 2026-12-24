@@ -65,10 +65,10 @@ pub fn render_png(input: CardInput, fonts: Fonts) -> Vec<u8> fails { Error } {
     let date_px = std.f64.round_ties_even(22.0 * SCALE_F)
     draw_text_rs(mut canvas, kinky, kinky_bytes, date_px, right.to_f64() * SCALE_F, 100.0 * SCALE_F, date_label, MUTED)?
 
-    let count_str = format_commas(input.lines)
+    let count_str = core.fmt_u64(input.lines)
     draw_count(mut canvas, brand, brand_bytes, count_str, left, right - left, 280)?
 
-    let lead = "lines of Blood across ${format_commas(input.repos)} public repos and ${format_commas(input.owners)} accounts on GitHub."
+    let lead = "lines of Blood across ${core.fmt_u64(input.repos)} public repos and ${core.fmt_u64(input.owners)} accounts on GitHub."
     let max_lead_w = (right - left).to_f64() * SCALE_F
     let size: f64 = 27.0
     while size > 6.0 {
@@ -83,62 +83,57 @@ pub fn render_png(input: CardInput, fonts: Fonts) -> Vec<u8> fails { Error } {
 
     let denom: u64 = if input.lines == 0 { 1 } else { input.lines }
     let share = input.community_lines.to_f64() / denom.to_f64()
-    let label = "${format_percent_1(share)} COMMUNITY"
+    let label = "${core.share(input.community_lines, input.lines)} COMMUNITY"
     let bold_px = std.f64.round_ties_even(26.0 * SCALE_F)
     let label_w = text_length(brand, brand_bytes, bold_px, label)?
     let stamp_w = py_round_i64(label_w / SCALE_F) + 22
 
-    let rng_state: u64 = 7
-    draw_stamp(mut canvas, left, 513, left + stamp_w, 551, mut rng_state)
+    let rng = std.rand.seeded(7)
+    draw_stamp(mut canvas, left, 513, left + stamp_w, 551, mut rng)
     draw_text_ls(mut canvas, brand, brand_bytes, bold_px, (left + 11).to_f64() * SCALE_F, 541.0 * SCALE_F, label, BG)?
 
     draw_print_bar(mut canvas, left + stamp_w + 28, 521, right, 22, share)
 
-    let card = downsample_lanczos3_2x(canvas)
-    apply_paper_grain(mut card, mut rng_state)
-    encode_rgb_png_opts(CARD_W.to_u32(), CARD_H.to_u32(), card.view_of(), false, 6)?
+    let src = image.Image { w: canvas.w.to_u32(), h: canvas.h.to_u32(), pixels: canvas.data }
+    let card = image.resample(src, CARD_W.to_u32(), CARD_H.to_u32(), .Lanczos) catch {
+        e => fail .Encode("resample failed: ${std.text.show(e)}")
+    }
+    apply_paper_grain(mut card.pixels, mut rng)
+    image.png_encode(card) catch {
+        e => fail .Encode("png encode failed: ${std.text.show(e)}")
+    }
 }
 
 priv fn py_round_i64(x: f64) -> i64 {
     std.f64.round_ties_even(x).to_i64()
 }
 
-@overflow(wrap)
-priv fn splitmix64(mut state: u64) -> u64 {
-    state += 0x9e37_79b9_7f4a_7c15
-    let z = state
-    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
-    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
-    z ^ (z >> 31)
-}
-
 priv fn canvas_new(w: u64, h: u64, bg: Rgb) -> Canvas {
-    let n = w * h * 3
+    let n = w * h * 4
     let data = Vec.zeroed_u8(n)
     let i: u64 = 0
     while i < n {
         data[i] = bg.r
         data[i + 1] = bg.g
         data[i + 2] = bg.b
-        i += 3
+        data[i + 3] = 255
+        i += 4
     }
     Canvas { w, h, data }
 }
 
 priv fn canvas_fill_rect(mut canvas: Canvas, x0: i64, y0: i64, x1_inc: i64, y1_inc: i64, color: Rgb) {
-    let cw = canvas.w.to_i64()
-    let ch = canvas.h.to_i64()
-    let sx = if x0 < 0 { 0 } else { x0 }
-    let sy = if y0 < 0 { 0 } else { y0 }
-    let ex = if x1_inc + 1 > cw { cw } else { x1_inc + 1 }
-    let ey = if y1_inc + 1 > ch { ch } else { y1_inc + 1 }
+    let sx = std.num.max(x0, 0)
+    let sy = std.num.max(y0, 0)
+    let ex = std.num.min(x1_inc + 1, canvas.w.to_i64())
+    let ey = std.num.min(y1_inc + 1, canvas.h.to_i64())
     if ex <= sx || ey <= sy {
         return
     }
     for y in sy.to_u64()..ey.to_u64() {
-        let row = y * canvas.w * 3
+        let row = y * canvas.w * 4
         for x in sx.to_u64()..ex.to_u64() {
-            let p = row + x * 3
+            let p = row + x * 4
             canvas.data[p] = color.r
             canvas.data[p + 1] = color.g
             canvas.data[p + 2] = color.b
@@ -357,7 +352,7 @@ priv fn draw_text_rs(
     draw_text_ls(mut canvas, font, data, px, right_x - w, baseline_y, text, color)?
 }
 
-priv fn draw_stamp(mut canvas: Canvas, x0: i64, y0: i64, x1: i64, y1: i64, mut rng_state: u64) {
+priv fn draw_stamp(mut canvas: Canvas, x0: i64, y0: i64, x1: i64, y1: i64, mut rng: std.rand.Rng) {
     let corners: [(f64, f64); 4] = [
         (x0.to_f64(), y0.to_f64()),
         (x1.to_f64(), y0.to_f64()),
@@ -373,8 +368,8 @@ priv fn draw_stamp(mut canvas: Canvas, x0: i64, y0: i64, x1: i64, y1: i64, mut r
         let steps_f = steps.to_f64()
         for j in 0..steps {
             let t = j.to_f64() / steps_f
-            let jx = (splitmix64(mut rng_state) % 5).to_i64() - 2
-            let jy = (splitmix64(mut rng_state) % 5).to_i64() - 2
+            let jx = (rng.next() % 5).to_i64() - 2
+            let jy = (rng.next() % 5).to_i64() - 2
             outline.push(Pt {
                 x: (x + (u - x) * t) * SCALE_F + jx.to_f64(),
                 y: (y + (v - y) * t) * SCALE_F + jy.to_f64(),
@@ -431,219 +426,28 @@ priv fn draw_print_bar(
     }
 }
 
-priv fn lanczos3(x: f64) -> f64 {
-    let ax = std.f64.abs(x)
-    if ax < 1e-12 {
-        return 1.0
-    }
-    if ax >= 3.0 {
-        return 0.0
-    }
-    let px = std.f64.PI * ax
-    let px3 = px / 3.0
-    (std.f64.sin(px) / px) * (std.f64.sin(px3) / px3)
-}
-
-priv fn build_lanczos_2x_table(src_len: u64, dst_len: u64) -> (Vec<u64>, Vec<u64>, Vec<f64>) {
-    let kmax: u64 = 12
-    let starts = Vec.with_capacity<u64>(dst_len)
-    let counts = Vec.with_capacity<u64>(dst_len)
-    let weights = Vec.filled<f64>(dst_len * kmax, 0.0)
-    let src_i = src_len.to_i64()
-    for i in 0..dst_len {
-        let center = (i.to_f64() + 0.5) * 2.0
-        let xmin_raw = std.f64.floor(center - 6.0 + 0.5).to_i64()
-        let xmax_raw = std.f64.floor(center + 6.0 + 0.5).to_i64()
-        let xmin = if xmin_raw < 0 { 0 } else { xmin_raw }
-        let xmax = if xmax_raw > src_i { src_i } else { xmax_raw }
-        let count = (xmax - xmin).to_u64()
-        let sum = 0.0
-        let base = i * kmax
-        for k in 0..count {
-            let sx = (xmin + k.to_i64()).to_f64() + 0.5
-            let w = lanczos3((sx - center) * 0.5)
-            weights[base + k] = w
-            sum += w
-        }
-        if sum != 0.0 {
-            let inv = 1.0 / sum
-            for k in 0..count {
-                weights[base + k] *= inv
-            }
-        }
-        starts.push(xmin.to_u64())
-        counts.push(count)
-    }
-    (starts, counts, weights)
-}
-
-priv fn clamp_u8_f64(x: f64) -> u8 {
-    let r = std.f64.floor(x + 0.5)
-    if r <= 0.0 { 0 } else if r >= 255.0 { 255 } else { r.to_u8() }
-}
-
-priv fn downsample_lanczos3_2x(src: Canvas) -> Vec<u8> {
-    let kmax: u64 = 12
-    let sw = src.w
-    let sh = src.h
-    let dw = sw / 2
-    let dh = sh / 2
-
-    let (hx_start, hx_count, hx_w) = build_lanczos_2x_table(sw, dw)
-    let tmp = Vec.zeroed_u8(dw * sh * 3)
-    for y in 0..sh {
-        let srow = y * sw * 3
-        let drow = y * dw * 3
-        for x in 0..dw {
-            let start = hx_start[x]
-            let count = hx_count[x]
-            let wbase = x * kmax
-            let r = 0.0
-            let g = 0.0
-            let b = 0.0
-            for k in 0..count {
-                let w = hx_w[wbase + k]
-                let sp = srow + (start + k) * 3
-                r += src.data[sp].to_f64() * w
-                g += src.data[sp + 1].to_f64() * w
-                b += src.data[sp + 2].to_f64() * w
-            }
-            let dp = drow + x * 3
-            tmp[dp] = clamp_u8_f64(r)
-            tmp[dp + 1] = clamp_u8_f64(g)
-            tmp[dp + 2] = clamp_u8_f64(b)
-        }
-    }
-
-    let (vy_start, vy_count, vy_w) = build_lanczos_2x_table(sh, dh)
-    let dst = Vec.zeroed_u8(dw * dh * 3)
-    let stride = dw * 3
-    for y in 0..dh {
-        let start = vy_start[y]
-        let count = vy_count[y]
-        let wbase = y * kmax
-        let drow = y * stride
-        for x in 0..dw {
-            let x3 = x * 3
-            let r = 0.0
-            let g = 0.0
-            let b = 0.0
-            for k in 0..count {
-                let w = vy_w[wbase + k]
-                let sp = (start + k) * stride + x3
-                r += tmp[sp].to_f64() * w
-                g += tmp[sp + 1].to_f64() * w
-                b += tmp[sp + 2].to_f64() * w
-            }
-            let dp = drow + x3
-            dst[dp] = clamp_u8_f64(r)
-            dst[dp + 1] = clamp_u8_f64(g)
-            dst[dp + 2] = clamp_u8_f64(b)
-        }
-    }
-    dst
-}
-
-priv fn clamp_u8_i64(x: i64) -> u8 {
-    if x <= 0 { 0 } else if x >= 255 { 255 } else { x.to_u8() }
-}
-
-priv fn apply_paper_grain(mut rgb: Vec<u8>, mut rng_state: u64) {
-    let pixels = rgb.len() / 3
+priv fn apply_paper_grain(mut rgba: Vec<u8>, mut rng: std.rand.Rng) {
+    let pixels = rgba.len() / 4
     for i in 0..pixels {
-        let v = (splitmix64(mut rng_state) & 0xff).to_f64()
+        let v = (rng.next() & 0xff).to_f64()
         let delta = py_round_i64(2.0 + (v - 128.0) / 75.0) - 2
         if delta != 0 {
-            let p = i * 3
-            rgb[p] = clamp_u8_i64(rgb[p].to_i64() + delta)
-            rgb[p + 1] = clamp_u8_i64(rgb[p + 1].to_i64() + delta)
-            rgb[p + 2] = clamp_u8_i64(rgb[p + 2].to_i64() + delta)
+            let p = i * 4
+            rgba[p] = std.num.clamp(rgba[p].to_i64() + delta, 0, 255).to_u8()
+            rgba[p + 1] = std.num.clamp(rgba[p + 1].to_i64() + delta, 0, 255).to_u8()
+            rgba[p + 2] = std.num.clamp(rgba[p + 2].to_i64() + delta, 0, 255).to_u8()
         }
-    }
-}
-
-priv fn format_commas(n: u64) -> str {
-    let raw = "$n"
-    let len = raw.len()
-    if len <= 3 {
-        return raw
-    }
-    let out = Vec.with_capacity_u8(len + (len - 1) / 3)
-    for i in 0..len {
-        if i > 0 && (len - i) % 3 == 0 {
-            out.push_byte(',')
-        }
-        out.push_byte(raw.byte(i))
-    }
-    out.into_str() ?? raw
-}
-
-priv fn format_percent_1(share: f64) -> str {
-    let tenths = std.f64.round_ties_even(share * 1000.0)
-    if tenths <= 0.0 {
-        return "0.0%"
-    }
-    let t = std.f64.min(tenths, 1_000_000_000_000.0).to_u64()
-    let whole = t / 10
-    let frac = t % 10
-    "$whole.$frac%"
-}
-
-priv fn parse_digits(s: str, from: u64, count: u64) -> u32 fails { Error } {
-    let acc: u32 = 0
-    for i in 0..count {
-        let b = s.byte(from + i)
-        if b < '0' || b > '9' {
-            fail .InvalidDate("expected YYYY-MM-DD date")
-        }
-        acc = acc * 10 + (b - '0').to_u32()
-    }
-    acc
-}
-
-priv fn is_leap_year(y: u32) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
-}
-
-priv fn days_in_month(y: u32, m: u32) -> u32 {
-    match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
-        4 | 6 | 9 | 11 => 30
-        2 => if is_leap_year(y) { 29 } else { 28 }
-        _ => 0
-    }
-}
-
-priv fn month_abbrev(m: u32) -> str {
-    match m {
-        1 => "jan"
-        2 => "feb"
-        3 => "mar"
-        4 => "apr"
-        5 => "may"
-        6 => "jun"
-        7 => "jul"
-        8 => "aug"
-        9 => "sep"
-        10 => "oct"
-        11 => "nov"
-        _ => "dec"
     }
 }
 
 priv fn format_date_utc(date: str) -> str fails { Error } {
-    if date.len() != 10 || date.byte(4) != '-' || date.byte(7) != '-' {
-        fail .InvalidDate("expected YYYY-MM-DD date")
+    let d = std.time.parse_date(date) catch {
+        std.Malformed { .. } => fail .InvalidDate("expected YYYY-MM-DD date")
     }
-    let year = parse_digits(date, 0, 4)?
-    let month = parse_digits(date, 5, 2)?
-    let day = parse_digits(date, 8, 2)?
-    if year == 0 || month < 1 || month > 12 {
-        fail .InvalidDate("date month or year out of range")
+    if d.year < 1 {
+        fail .InvalidDate("date year out of range")
     }
-    let max_day = days_in_month(year, month)
-    if day < 1 || day > max_day {
-        fail .InvalidDate("date day out of range")
-    }
-    "${month_abbrev(month)} $day, $year utc"
+    let mon = std.text.ascii_lower_str(std.time.month_short(d.month))
+    let day: u8 = d.day
+    "$mon $day, ${d.year} utc"
 }

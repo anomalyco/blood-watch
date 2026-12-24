@@ -178,7 +178,7 @@ pub fn composition(d: Data, mode: Mode, metric: Metric, f: Filters) -> Node {
             let kt = d.kinds.get(k)
             out.push(CompPart {
                 key: k.as_str(),
-                label: ascii_lower(kind_label(k)),
+                label: std.text.ascii_lower_str(kind_label(k)),
                 amount: kt.metric(metric),
                 qty: kt.files,
             })
@@ -265,7 +265,7 @@ pub fn more_filters(d: Data, f: Filters) -> Vec<Node> {
         buttons.push(h("button", [attr("id", "clear-owner")], [txt("only $who ×")]))
     }
     if f.kind is .Some(k) {
-        buttons.push(h("button", [attr("id", "clear-kind")], [txt("contains ${ascii_lower(kind_label(k))} lines ×")]))
+        buttons.push(h("button", [attr("id", "clear-kind")], [txt("contains ${std.text.ascii_lower_str(kind_label(k))} lines ×")]))
     }
     buttons
 }
@@ -393,7 +393,7 @@ pub fn repos_section(d: Data, base: str) -> Node {
     let s_opts = sort_options()
     let opt_children: Vec<Child> = Vec.with_capacity(s_opts.len())
     for opt in s_opts {
-        opt_children.push(el(h("option", [attr("value", opt.0)], [txt(ascii_lower(opt.1))])))
+        opt_children.push(el(h("option", [attr("value", opt.0)], [txt(std.text.ascii_lower_str(opt.1))])))
     }
     let g_opts = group_options()
     let csv = "$base/data/repos.csv"

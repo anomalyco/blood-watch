@@ -1,4 +1,4 @@
-namespace cli
+namespace cmd
 
 priv fn mk_wasm_empty() -> Vec<u8> {
     [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
@@ -73,75 +73,94 @@ test "verify WASM section parser enforces header, framing, and zero imports" {
 }
 
 test "verify generic forbidden-pattern matcher and denylist" {
-    assert find_forbidden_pattern("/Users/alice/repo").is_some()
-    assert find_forbidden_pattern("path=\"/home/bob/app\"").is_some()
-    assert find_forbidden_pattern("see file:///etc/hosts").is_some()
-    assert find_forbidden_pattern("http://127.0.0.1:4173").is_some()
-    assert find_forbidden_pattern("http://localhost:8080/x").is_some()
-    assert find_forbidden_pattern("https://node.example.ts.net/").is_some()
-    assert find_forbidden_pattern("https://NODE.EXAMPLE.TS.NET").is_some()
-    assert find_forbidden_pattern("ghp_1234567890abcdefghij").is_some()
-    assert find_forbidden_pattern("github_pat_1234567890_abcdefghi").is_some()
-    assert find_forbidden_pattern("export CLOUDFLARE_API_TOKEN=x").is_some()
-    assert find_forbidden_pattern("id ses_abcdef123456 ok").is_some()
-    assert find_forbidden_pattern("id aut_abcdef123456 ok").is_some()
-    assert find_forbidden_pattern("cached in .local/cache").is_some()
+    let pats = VerifyPatterns.compile()?
+    assert pats.find_forbidden("/Users/alice/repo").is_some()
+    assert pats.find_forbidden("path=\"/home/bob/app\"").is_some()
+    assert pats.find_forbidden("see file:///etc/hosts").is_some()
+    assert pats.find_forbidden("http://127.0.0.1:4173").is_some()
+    assert pats.find_forbidden("http://localhost:8080/x").is_some()
+    assert pats.find_forbidden("https://node.example.ts.net/").is_some()
+    assert pats.find_forbidden("https://NODE.EXAMPLE.TS.NET").is_some()
+    assert pats.find_forbidden("ghp_1234567890abcdefghij").is_some()
+    assert pats.find_forbidden("github_pat_1234567890_abcdefghi").is_some()
+    assert pats.find_forbidden("export CLOUDFLARE_API_TOKEN=x").is_some()
+    assert pats.find_forbidden("id ses_abcdef123456 ok").is_some()
+    assert pats.find_forbidden("id aut_abcdef123456 ok").is_some()
+    assert pats.find_forbidden("cached in .local/cache").is_some()
 
     // Legitimate public strings must not false-positive.
-    assert find_forbidden_pattern("https://github.com/acme/home/blob/main/a.blood").is_none()
-    assert find_forbidden_pattern("https://github.com/acme/Users/readme").is_none()
-    assert find_forbidden_pattern("parse_releases_response").is_none()
-    assert find_forbidden_pattern("ses_short").is_none()
-    assert find_forbidden_pattern("xses_abcdef123456").is_none()
-    assert find_forbidden_pattern("example.ts.network").is_none()
-    assert find_forbidden_pattern("http://localhost/docs").is_none()
-    assert find_forbidden_pattern("ghp_tooshort").is_none()
+    assert pats.find_forbidden("https://github.com/acme/home/blob/main/a.blood").is_none()
+    assert pats.find_forbidden("https://github.com/acme/Users/readme").is_none()
+    assert pats.find_forbidden("parse_releases_response").is_none()
+    assert pats.find_forbidden("ses_short").is_none()
+    assert pats.find_forbidden("xses_abcdef123456").is_none()
+    assert pats.find_forbidden("example.ts.network").is_none()
+    assert pats.find_forbidden("http://localhost/docs").is_none()
+    assert pats.find_forbidden("ghp_tooshort").is_none()
 
     let rules = parse_denylist("# comment\n\n  Secret-Token  \ninternal.example\n")
     assert rules.len() == 2
     assert rules[0].0 == 3
     assert rules[1].0 == 4
-    assert find_denylist_hit(core.ascii_lower("has SECRET-TOKEN inside"), rules) == .Some(3)
-    assert find_denylist_hit(core.ascii_lower("clean public text"), rules).is_none()
+    assert find_denylist_hit(std.text.ascii_lower_str("has SECRET-TOKEN inside"), rules) == .Some(3)
+    assert find_denylist_hit(std.text.ascii_lower_str("clean public text"), rules).is_none()
 }
 
 test "verify HTML and JS checks" {
+    let pats = VerifyPatterns.compile()?
     let files = mk_set(["assets/boot.0123456789.js", "assets/app.abcdef0123.wasm"])
     let ok_html = "<html><head><link rel=\"preload\" href=\"/fonts/a.woff2\"></head><body><h1>1,234</h1><script type=\"module\" src=\"/assets/boot.0123456789.js\" data-wasm=\"/assets/app.abcdef0123.wasm\"></script><script type=\"application/json\">{\"x\":\"<div onclick=1>NaN</div>\"}</script></body></html>"
-    assert (try check_html(ok_html, "", 1234, files, true)).is_ok()
+    assert (try check_html(pats, ok_html, "", 1234, files, true)).is_ok()
 
     // Subpath /watch accepts /watch/... and rejects root /assets/...
     let ok_watch = "<html><head><link rel=\"stylesheet\" href=\"/watch/a.css\"></head><body>1,234<script type=\"module\" src=\"/watch/assets/boot.0123456789.js\" data-wasm=\"/watch/assets/app.abcdef0123.wasm\"></script></body></html>"
-    assert (try check_html(ok_watch, "/watch", 1234, files, true)).is_ok()
-    assert (try check_html(ok_html, "/watch", 1234, files, true)).is_err()
+    assert (try check_html(pats, ok_watch, "/watch", 1234, files, true)).is_ok()
+    assert (try check_html(pats, ok_html, "/watch", 1234, files, true)).is_err()
 
     // Missing headline.
-    assert (try check_html(ok_html, "", 9999, files, true)).is_err()
+    assert (try check_html(pats, ok_html, "", 9999, files, true)).is_err()
     // Data script with src.
-    assert (try check_html("1,234<script type=\"application/json\" src=\"/a.json\"></script>", "", 1234, files, false)).is_err()
+    assert (try check_html(pats, "1,234<script type=\"application/json\" src=\"/a.json\"></script>", "", 1234, files, false)).is_err()
     // Inline executable script.
-    assert (try check_html("1,234<script>alert(1)</script>", "", 1234, files, false)).is_err()
+    assert (try check_html(pats, "1,234<script>alert(1)</script>", "", 1234, files, false)).is_err()
     // Protocol-relative and external script/link.
-    assert (try check_html("1,234<script src=\"//cdn.example/a.js\"></script>", "", 1234, files, false)).is_err()
-    assert (try check_html("1,234<script src=\"https://cdn.example/a.js\"></script>", "", 1234, files, false)).is_err()
-    assert (try check_html("1,234<link rel=\"preload\" href=\"//cdn.example/a.woff2\">", "", 1234, files, false)).is_err()
+    assert (try check_html(pats, "1,234<script src=\"//cdn.example/a.js\"></script>", "", 1234, files, false)).is_err()
+    assert (try check_html(pats, "1,234<script src=\"https://cdn.example/a.js\"></script>", "", 1234, files, false)).is_err()
+    assert (try check_html(pats, "1,234<link rel=\"preload\" href=\"//cdn.example/a.woff2\">", "", 1234, files, false)).is_err()
     // Missing data-wasm target.
-    assert (try check_html("1,234<script src=\"/assets/boot.0123456789.js\" data-wasm=\"/assets/missing.wasm\"></script>", "", 1234, files, false)).is_err()
+    assert (try check_html(pats, "1,234<script src=\"/assets/boot.0123456789.js\" data-wasm=\"/assets/missing.wasm\"></script>", "", 1234, files, false)).is_err()
     // Inline event handler.
-    assert (try check_html("<div onclick=\"x()\">1,234</div>", "", 1234, files, false)).is_err()
+    assert (try check_html(pats, "<div onclick=\"x()\">1,234</div>", "", 1234, files, false)).is_err()
     // Rendered undefined / NaN.
-    assert (try check_html("<p>1,234</p><span> NaN </span>", "", 1234, files, false)).is_err()
-    assert (try check_html("<p data-x=\"undefined\">1,234</p>", "", 1234, files, false)).is_err()
+    assert (try check_html(pats, "<p>1,234</p><span> NaN </span>", "", 1234, files, false)).is_err()
+    assert (try check_html(pats, "<p data-x=\"undefined\">1,234</p>", "", 1234, files, false)).is_err()
 
     // JS sinks.
-    assert (try check_js("el.textContent = s; const my_innerHTML_flag = 1", "a.js")).is_ok()
-    assert (try check_js("el.innerHTML = s", "a.js")).is_err()
-    assert (try check_js("el.outerHTML = s", "a.js")).is_err()
-    assert (try check_js("document.write(s)", "a.js")).is_err()
-    assert (try check_js("el.insertAdjacentHTML('beforeend', s)", "a.js")).is_err()
+    assert (try check_js(pats, "el.textContent = s; const my_innerHTML_flag = 1", "a.js")).is_ok()
+    assert (try check_js(pats, "el.innerHTML = s", "a.js")).is_err()
+    assert (try check_js(pats, "el.outerHTML = s", "a.js")).is_err()
+    assert (try check_js(pats, "document.write(s)", "a.js")).is_err()
+    assert (try check_js(pats, "el.insertAdjacentHTML('beforeend', s)", "a.js")).is_err()
+}
+
+priv fn csv_cell(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    push_csv_cell(mut out, s, csv.Options.rfc4180())
+    out.to_str() ?? ""
 }
 
 test "verify CSV row count and formula-injection checks" {
+    let prefixes: Vec<str> = ["=", "+", "-", "@", "\t", "\r"]
+    for p in prefixes {
+        let cell = csv_cell("${p}x")
+        let stripped = if cell.starts_with("\"") { cell[1..cell.len()].clone() } else { cell }
+        assert stripped.starts_with("'$p")
+    }
+    assert csv_cell("a,\"b\"\r\nc") == "\"a,\"\"b\"\"\r\nc\""
+    assert csv_cell("=FORMULA(\"text\",2)") == "\"'=FORMULA(\"\"text\"\",2)\""
+    assert csv_cell("") == ""
+    assert csv_cell("MIT") == "MIT"
+
     assert (try check_csv("a,b\r\nfoo/bar,'=1+1\r\nbaz/qux,\"ok, 2\"\r\n", 2)).is_ok()
     assert (try check_csv("a,b\r\nfoo/bar,1\r\n", 2)).is_err()
     assert (try check_csv("a,b\r\n=cmd,1\r\n", 1)).is_err()
@@ -152,20 +171,6 @@ test "verify CSV row count and formula-injection checks" {
 }
 
 test "serve request parsing, traversal rejection, base path, and headers" {
-    let raw_get = std.bytes.of_str("GET /data/latest.json?v=1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
-    assert find_header_end(raw_get) == .Some(raw_get.len())
-    let p_get = parse_request_line(raw_get)
-    assert p_get == .Some(ParsedRequest { method: .Get, target: "/data/latest.json?v=1" })
-
-    let p_head = parse_request_line(std.bytes.of_str("HEAD / HTTP/1.0\r\n\r\n"))
-    assert p_head == .Some(ParsedRequest { method: .Head, target: "/" })
-
-    let p_post = parse_request_line(std.bytes.of_str("POST / HTTP/1.1\r\n\r\n"))
-    assert p_post == .Some(ParsedRequest { method: .Other, target: "/" })
-
-    assert parse_request_line(std.bytes.of_str("GET / HTTP/2.0\r\n\r\n")).is_none()
-    assert parse_request_line(std.bytes.of_str("BROKEN\r\n")).is_none()
-
     assert resolve_request_target("/", "") == .File { rel: "index.html", url_path: "/" }
     assert resolve_request_target("/data/latest.json?x=1", "") == .File { rel: "data/latest.json", url_path: "/data/latest.json" }
     assert resolve_request_target("/../README.md", "") == .NotFound
@@ -199,18 +204,58 @@ test "serve request parsing, traversal rejection, base path, and headers" {
     assert resolve_request_target("/watch/_headers", "/watch") == .NotFound
     assert resolve_request_target("/watch/%2e%2e/x", "/watch") == .NotFound
 
-    // Response headers: no duplicate Content-Type, no HSTS on HTTP, Allow on 405.
+    // Response headers: Content-Type via std.mime, no HSTS on HTTP, Allow on 405.
+    assert content_type_for("assets/app.abc.wasm") == "application/wasm"
+    assert content_type_for("index.html") == "text/html; charset=utf-8"
+    assert content_type_for("data/repos.csv") == "text/csv; charset=utf-8"
+    assert content_type_for("site.webmanifest") == "application/manifest+json; charset=utf-8"
+    assert content_type_for("fonts/anton.woff2") == "font/woff2"
+    assert content_type_for("README.md") == "text/plain; charset=utf-8"
     let no_extra: Vec<(str, str)> = []
-    let wasm_head_b = format_response_head(200, "OK", "/assets/app.abc.wasm", "application/wasm", 8, no_extra)
-    let wasm_head = std.text.from_utf8_lossy(wasm_head_b)
-    assert wasm_head.contains("Content-Type: application/wasm\r\n")
-    assert wasm_head.split("Content-Type:").len() == 2
-    assert !wasm_head.contains("Strict-Transport-Security")
+    let wasm_resp = build_response(200, "/assets/app.abc.wasm", "application/wasm", mk_wasm_empty(), no_extra)
+    assert wasm_resp.header("Content-Type") == .Some("application/wasm")
+    assert wasm_resp.header("Strict-Transport-Security").is_none()
 
     let allow: Vec<(str, str)> = [("Allow", "GET, HEAD")]
-    let h405 = std.text.from_utf8_lossy(format_response_head(405, "Method Not Allowed", "/", "text/plain; charset=utf-8", 0, allow))
-    assert h405.contains("Allow: GET, HEAD\r\n")
-    assert h405.contains("Cache-Control: public, max-age=0, must-revalidate\r\n")
+    let empty_body: Vec<u8> = []
+    let r405 = build_response(405, "/", "text/plain; charset=utf-8", move empty_body, allow)
+    assert r405.header("Allow") == .Some("GET, HEAD")
+    assert r405.header("Cache-Control") == .Some("public, max-age=0, must-revalidate")
+}
+
+test "derived CLI subcommand parsing" {
+    let b = cli.parse<Command>(["build", "--dist-dir=out", "--wasm", "a.wasm", "--skip-og"])?
+    assert b is .Build(_)
+    if b is .Build(ba) {
+        assert ba.dist_dir == "out" && ba.wasm_path == "a.wasm" && ba.skip_og && !ba.build_wasm
+    }
+    let s = cli.parse<Command>(["serve", "--port", "4795", "--base=/watch"])?
+    assert s is .Serve(_)
+    if s is .Serve(so) {
+        assert so.port == 4795 && so.base == "/watch" && so.host == "127.0.0.1"
+    }
+    let o = cli.parse<Command>(["og", "in.json", "out.png", "--fonts-dir", "f"])?
+    assert o is .Og(_)
+    if o is .Og(oo) {
+        assert oo.input == "in.json" && oo.output == "out.png" && oo.fonts_dir == "f"
+    }
+    let u = cli.parse<Command>(["update", "--skip-discovery", "--skip-deploy", "--deploy-cmd=echo ok"])?
+    assert u is .Update(_)
+    if u is .Update(uo) {
+        assert uo.skip_deploy && uo.deploy_cmd == .Some("echo ok") && uo.collect.skip_discovery
+    }
+    assert (try cli.parse<Command>(["serve", "--port", "99999"])).is_err()
+    assert (try cli.parse<Command>(["nope"])).is_err()
+
+    // Ensure @cli.Command attribute defaults stay in sync with DEFAULT_* and from_env().
+    provide { std.sys.Env.Test } {
+        let bd = cli.parse<BuildArgs>([])?
+        assert bd == BuildArgs.from_env()
+        assert bd.site_url == DEFAULT_SITE_URL && bd.wasm_path == DEFAULT_WASM_PATH
+        let vd = cli.parse<VerifyOpts>([])?
+        assert vd == VerifyOpts.from_env()
+        assert vd.site_url == DEFAULT_SITE_URL
+    }
 }
 
 test "build path-safety guard" {
@@ -269,6 +314,12 @@ test "build and verify subpath /watch in TempDir" {
         let dist_dir = std.path.join(base_dir, "dist-watch")
         let ok: Result<(), CliError> = try {
             let root = find_repo_root() catch { e => fail cli_io_err("root", e) }
+            let snap = read_json<core.Snapshot>(std.path.join(root, "data/latest.json"))?
+            snap.repos[0].license = .Some("=FORMULA(\"text\",2)")
+            let csv_s = std.text.from_utf8_lossy(render_csv(snap))
+            if !csv_s.contains(",\"'=FORMULA(\"\"text\"\",2)\",") || std.text.count(csv_s, "\r\n") != snap.repos.len() + 1 {
+                fail CliError.Fail { msg: "render_csv formula quoting or CRLF row count mismatch" }
+            }
             write_public_file(wasm_path, mk_wasm_empty())?
             let rep = build_site(BuildOpts {
                 root_dir: root,
@@ -278,7 +329,6 @@ test "build and verify subpath /watch in TempDir" {
                 wasm_path,
                 skip_og: true,
                 build_wasm: false,
-                show_help: false,
             })?
             write_public_file(std.path.join(dist_dir, "og.png"), mk_stub_og_png())?
             let idx_path = std.path.join(dist_dir, "index.html")
@@ -297,7 +347,6 @@ test "build and verify subpath /watch in TempDir" {
                 dist_dir,
                 site_url: "https://blood-lang.org/watch",
                 denylist_path: .None,
-                show_help: false,
             })?
         }
         tmp.close_quiet()

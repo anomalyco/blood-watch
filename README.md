@@ -2,14 +2,14 @@
 
 Blood Watch tracks public [Blood](https://blood-lang.org/) repositories on GitHub, deduplicating identical `.blood` files across repos and publishing daily snapshots, charts, CSV/JSON downloads, and an Open Graph card.
 
-The entire collector, static site generator, Open Graph PNG/TrueType renderer, verifier, local HTTP server, and interactive client are written in Blood (`0.0.22`) with zero external package dependencies—no npm, Python, TypeScript, or Worker JavaScript. The only non-Blood source files are `web/boot.js` (the minimal zero-logic DOM/SVG bridge browsers require to instantiate and drive a zero-import WebAssembly module) and `assets/styles.css` (CSS).
+The entire collector, static site generator, Open Graph PNG/TrueType renderer, verifier, local HTTP server, and interactive client are written in Blood (`0.0.22`) using only Blood's standard library and first-party `source: .Blood` packages (`image`, `csv`, `regex`, and `http`, pinned in `package.lock`)—no npm, Python, TypeScript, or Worker JavaScript. The `core/` and `web/` packages stay dependency-free for the browser module. The only non-Blood source files are `web/boot.js` (the minimal zero-logic DOM/SVG bridge browsers require to instantiate and drive a zero-import WebAssembly module) and `assets/styles.css` (CSS).
 
 ## Workspace layout
 
-- `core/` — snapshot/history types, formatting, HTML/SVG/CSV/metadata rendering, shared response headers (`_headers` SSOT), and interactive client state machine.
-- `og/` — pure-Blood TrueType rasterizer and 8-bit RGB PNG encoder that renders the `1200×630` social card (`dist/og.png`).
+- `core/` — snapshot/history types, formatting, HTML/SVG/metadata rendering, shared response headers (`_headers` SSOT), and interactive client state machine (zero package dependencies).
+- `og/` — pure-Blood TrueType rasterizer that renders the `1200×630` social card (`dist/og.png`), using `image` for Lanczos resampling and PNG encoding.
 - `web/` — `wasm32-unknown-unknown` client entry (`web/port.blood`, zero WASM imports) and minimal DOM/SVG bridge (`web/boot.js`).
-- `cli/` — the `blood-watch` binary (`collect`, `build`, `og`, `verify`, `serve`, `update`).
+- `cli/` — the `blood-watch` binary (package/namespace `cmd`, avoiding collision with `std`'s `cli` namespace): `collect`, `build` (including `data/repos.csv` via `csv`), `og`, `verify` (`regex`, `csv`), `serve` (`http`), and `update`.
 - `assets/` — stylesheet (`styles.css`) and TrueType fonts used for `og.png`.
 - `static/` — icons, `footer-signature.svg`, and self-hosted `.woff2` fonts with OFL licenses.
 - `data/` — `latest.json`, `history.json`, and daily `snapshots/YYYY-MM-DD.json`.
@@ -21,13 +21,13 @@ Requires `blood` `0.0.22` (plus Clang with `wasm32` target support and `wasm-ld`
 ```sh
 # Check, lint, and test the workspace
 blood check
-blood lint
+blood lint core og web cli
 blood test
 
 # Build the zero-import browser WASM module and the CLI binary
 mkdir -p .local
-blood build web.open --target wasm32-unknown-unknown --emit cdylib --release --opt s -o .local/app.wasm
-blood build cli.main --release -o .local/blood-watch
+blood build web.open --target wasm32-unknown-unknown --emit cdylib --release --opt z -o .local/app.wasm
+blood build cmd.main --release -o .local/blood-watch
 
 # Build dist/ (including dist/og.png), verify it, and serve locally
 ./.local/blood-watch build

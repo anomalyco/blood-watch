@@ -1,8 +1,5 @@
 namespace core
 
-priv const HEX_LOWER: str = "0123456789abcdef"
-priv const HEX_UPPER: str = "0123456789ABCDEF"
-
 /// Formats an unsigned integer with en-US thousands commas (e.g. `26,663,013`).
 pub fn fmt_u64(n: u64) -> str {
     let raw = ""
@@ -11,8 +8,7 @@ pub fn fmt_u64(n: u64) -> str {
     if len <= 3 {
         return raw
     }
-    let commas = (len - 1) / 3
-    let out = std.text.with_capacity(len + commas)
+    let out = std.text.with_capacity(len + (len - 1) / 3)
     let first = len % 3
     let lead = if first == 0 { 3 } else { first }
     for i in 0..len {
@@ -26,14 +22,12 @@ pub fn fmt_u64(n: u64) -> str {
 
 priv fn round_div_u64(n: u64, d: u64) -> u64 {
     let q = n / d
-    let r = n % d
-    if r >= d / 2 { q + 1 } else { q }
+    if n % d >= d / 2 { q + 1 } else { q }
 }
 
 priv fn fmt_compact_tenths(tenths: u64, suffix: str) -> str {
-    let whole = tenths / 10
+    let out = fmt_u64(tenths / 10)
     let frac = tenths % 10
-    let out = fmt_u64(whole)
     if frac != 0 {
         std.text.push_byte(mut out, '.')
         std.text.push_u64(mut out, frac)
@@ -44,23 +38,14 @@ priv fn fmt_compact_tenths(tenths: u64, suffix: str) -> str {
 
 /// Formats an unsigned integer like JS `Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 })`.
 pub fn compact_u64(n: u64) -> str {
-    if n < 1_000 {
-        return fmt_u64(n)
-    }
+    if n < 1_000 { return fmt_u64(n) }
     let k = round_div_u64(n, 100)
-    if k < 10_000 {
-        return fmt_compact_tenths(k, "K")
-    }
+    if k < 10_000 { return fmt_compact_tenths(k, "K") }
     let m = round_div_u64(n, 100_000)
-    if m < 10_000 {
-        return fmt_compact_tenths(m, "M")
-    }
+    if m < 10_000 { return fmt_compact_tenths(m, "M") }
     let b = round_div_u64(n, 100_000_000)
-    if b < 10_000 {
-        return fmt_compact_tenths(b, "B")
-    }
-    let t = round_div_u64(n, 100_000_000_000)
-    fmt_compact_tenths(t, "T")
+    if b < 10_000 { return fmt_compact_tenths(b, "B") }
+    fmt_compact_tenths(round_div_u64(n, 100_000_000_000), "T")
 }
 
 priv fn strip_neg_zero(move s: str) -> str {
@@ -85,7 +70,7 @@ pub fn fmt_fixed(x: f64, digits: u64) -> str {
 
 /// Formats `x` with at most `digits` decimal places, dropping trailing zeros and any trailing point.
 pub fn fmt_trimmed(x: f64, digits: u64) -> str {
-    let d: u8 = if digits > 18 { 18 } else { digits.to_u8() }
+    let d: u8 = std.num.min(digits, 18).to_u8()
     let v = if x == 0.0 { 0.0 } else { x }
     let out = ""
     std.text.push_f64_trimmed(mut out, v, d)
@@ -94,9 +79,7 @@ pub fn fmt_trimmed(x: f64, digits: u64) -> str {
 
 /// Formats `x` as its shortest clean decimal without trailing `.0` (e.g. `0.959`, `1`, `0`, `347.19`).
 pub fn fmt_num(x: f64) -> str {
-    if x == 0.0 {
-        return "0"
-    }
+    if x == 0.0 { return "0" }
     let out = ""
     std.text.push_f64_shortest_compact(mut out, x)
     strip_neg_zero(move out)
@@ -107,70 +90,30 @@ pub fn fmt_share_num(x: f64) -> str {
     fmt_trimmed(x, 3)
 }
 
-priv fn parse_digits(s: str, start: u64, count: u64) -> Option<u64> {
-    if start + count > s.len() {
+priv fn parse_date_prefix(iso: str) -> Option<std.time.Date> {
+    if iso.len() < 10 || !iso.is_char_boundary(10) {
         return .None
     }
-    let acc: u64 = 0
-    for i in start..(start + count) {
-        let b = s.byte(i)
-        if b < '0' || b > '9' {
-            return .None
-        }
-        acc = acc * 10 + (b - '0').to_u64()
-    }
-    .Some(acc)
-}
-
-priv fn parse_ymd(iso: str) -> Option<(i64, i64, i64)> {
-    if iso.len() < 10 || iso.byte(4) != '-' || iso.byte(7) != '-' {
-        return .None
-    }
-    let .Some(y) = parse_digits(iso, 0, 4) else { return .None }
-    let .Some(m) = parse_digits(iso, 5, 2) else { return .None }
-    let .Some(d) = parse_digits(iso, 8, 2) else { return .None }
-    if m < 1 || m > 12 || d < 1 || d > 31 {
-        return .None
-    }
-    .Some((y.to_i64(), m.to_i64(), d.to_i64()))
-}
-
-priv fn month_short(m: i64) -> str {
-    match m {
-        1 => "Jan"
-        2 => "Feb"
-        3 => "Mar"
-        4 => "Apr"
-        5 => "May"
-        6 => "Jun"
-        7 => "Jul"
-        8 => "Aug"
-        9 => "Sep"
-        10 => "Oct"
-        11 => "Nov"
-        _ => "Dec"
-    }
+    (try std.time.parse_date(iso[0..10])).ok()
 }
 
 /// Formats a UTC ISO date or timestamp as `"Dec 24"` (no leading zero on the day).
 pub fn fmt_day(iso: str) -> str {
-    let .Some(ymd) = parse_ymd(iso) else { return iso.clone() }
-    "${month_short(ymd.1)} ${ymd.2}"
+    let .Some(d) = parse_date_prefix(iso) else { return iso.clone() }
+    let day: u8 = d.day
+    "${std.time.month_short(d.month)} $day"
 }
 
 /// Formats a UTC ISO date or timestamp as `"Dec 24, 2026"`.
 pub fn fmt_date(iso: str) -> str {
-    let .Some(ymd) = parse_ymd(iso) else { return iso.clone() }
-    "${month_short(ymd.1)} ${ymd.2}, ${iso[0..4]}"
+    let .Some(d) = parse_date_prefix(iso) else { return iso.clone() }
+    let day: u8 = d.day
+    "${std.time.month_short(d.month)} $day, ${iso[0..4]}"
 }
 
 /// Formats a count with a singular or `s`-pluralized unit (e.g. `"1 repo"`, `"924 repos"`).
 pub fn quantity(n: u64, unit: str) -> str {
-    if n == 1 {
-        "${fmt_u64(n)} $unit"
-    } else {
-        "${fmt_u64(n)} ${unit}s"
-    }
+    if n == 1 { "${fmt_u64(n)} $unit" } else { "${fmt_u64(n)} ${unit}s" }
 }
 
 /// Formats a signed delta using a Unicode minus (`−`, U+2212), `+`, or `"0"`.
@@ -186,118 +129,43 @@ pub fn delta_i64(n: i64) -> str {
 
 /// Formats `n / total` as a one-decimal percentage (e.g. `"83.1%"`, `"0.0%"` when `total == 0`).
 pub fn share(n: u64, total: u64) -> str {
-    if total == 0 {
-        return "0.0%"
-    }
+    if total == 0 { return "0.0%" }
     "${fmt_fixed(100.0 * n.to_f64() / total.to_f64(), 1)}%"
-}
-
-/// Lowercases ASCII letters `A`–`Z` while leaving all other UTF-8 bytes unchanged.
-pub fn ascii_lower(s: str) -> str {
-    let len = s.len()
-    let out = std.bytes.Bytes.with_capacity(len)
-    for i in 0..len {
-        let b = s.byte(i)
-        if b >= 'A' && b <= 'Z' {
-            out.push_byte(b + 32)
-        } else {
-            out.push_byte(b)
-        }
-    }
-    out.to_str() catch { std.Malformed { .. } => s.clone() }
-}
-
-priv fn is_form_unreserved(b: u8) -> bool {
-    (b >= 'A' && b <= 'Z') ||
-        (b >= 'a' && b <= 'z') ||
-        (b >= '0' && b <= '9') ||
-        b == '*' || b == '-' || b == '.' || b == '_'
-}
-
-priv fn hex_val(b: u8) -> Option<u8> {
-    if b >= '0' && b <= '9' {
-        .Some(b - '0')
-    } else if b >= 'a' && b <= 'f' {
-        .Some(b - 'a' + 10)
-    } else if b >= 'A' && b <= 'F' {
-        .Some(b - 'A' + 10)
-    } else {
-        .None
-    }
 }
 
 /// Encodes a string as `application/x-www-form-urlencoded` (matching `URLSearchParams`).
 pub fn url_encode_form(s: str) -> str {
-    let len = s.len()
-    let out = std.text.with_capacity(len)
-    for i in 0..len {
-        let b = s.byte(i)
-        if b == ' ' {
-            std.text.push_byte(mut out, '+')
-        } else if b < 128 && is_form_unreserved(b) {
-            std.text.push_byte(mut out, b)
-        } else {
-            std.text.push_byte(mut out, '%')
-            std.text.push_byte(mut out, HEX_UPPER.byte((b >> 4).to_u64()) & 127)
-            std.text.push_byte(mut out, HEX_UPPER.byte((b & 15).to_u64()) & 127)
-        }
-    }
+    let out = std.text.with_capacity(s.len())
+    std.enc.push_percent(mut out, s, .Form)
     out
 }
 
-/// Decodes an `application/x-www-form-urlencoded` string (matching `URLSearchParams`).
+/// Decodes an `application/x-www-form-urlencoded` string lossily (matching `URLSearchParams`).
 pub fn url_decode_form(s: str) -> str {
-    let len = s.len()
-    let out = std.bytes.Bytes.with_capacity(len)
-    let i: u64 = 0
-    while i < len {
-        let b = s.byte(i)
-        if b == '+' {
-            out.push_byte(' ')
-            i += 1
-        } else if b == '%' && i + 2 < len {
-            let hi = hex_val(s.byte(i + 1))
-            let lo = hex_val(s.byte(i + 2))
-            if hi is .Some(h) && lo is .Some(l) {
-                out.push_byte((h << 4) | l)
-                i += 3
-            } else {
-                out.push_byte(b)
-                i += 1
-            }
-        } else {
-            out.push_byte(b)
-            i += 1
-        }
-    }
-    std.text.from_utf8_lossy(out.view_of())
+    let out = std.text.with_capacity(s.len())
+    std.enc.push_percent_decode_form_lossy(mut out, s)
+    out
 }
 
 /// Parses a URL query string (with or without a leading `?`) into decoded `(key, value)` pairs.
+/// Uses lossy decoding to match `URLSearchParams` (unlike strict `std.url.next_param`).
 pub fn parse_query(search: str) -> Vec<(str, str)> {
     let len = search.len()
-    let start: u64 = if len > 0 && search.byte(0) == '?' { 1 } else { 0 }
+    let pos: u64 = if len > 0 && search.byte(0) == '?' { 1 } else { 0 }
     let out: Vec<(str, str)> = []
-    if start >= len {
-        return out
-    }
-    let pos = start
+    if pos >= len { return out }
     while pos <= len {
         let amp = search.find_from("&", pos) ?? len
         if amp > pos {
             let seg = search[pos..amp]
             let eq = seg.find("=") ?? seg.len()
             if eq < seg.len() {
-                let k = url_decode_form(seg[0..eq])
-                let v = url_decode_form(seg[(eq + 1)..seg.len()])
-                out.push((k, v))
+                out.push((url_decode_form(seg[0..eq]), url_decode_form(seg[(eq + 1)..seg.len()])))
             } else {
                 out.push((url_decode_form(seg), ""))
             }
         }
-        if amp == len {
-            break
-        }
+        if amp == len { break }
         pos = amp + 1
     }
     out
@@ -307,155 +175,32 @@ pub fn parse_query(search: str) -> Vec<(str, str)> {
 pub fn encode_query(pairs: [(str, str)]) -> str {
     let out = ""
     for i in 0..pairs.len() {
-        if i > 0 {
-            std.text.push_byte(mut out, '&')
-        }
-        out.push(url_encode_form(pairs[i].0))
+        if i > 0 { std.text.push_byte(mut out, '&') }
+        std.enc.push_percent(mut out, pairs[i].0, .Form)
         std.text.push_byte(mut out, '=')
-        out.push(url_encode_form(pairs[i].1))
+        std.enc.push_percent(mut out, pairs[i].1, .Form)
     }
     out
 }
 
-/// Encodes raw bytes as lowercase hexadecimal.
-pub fn hex_lower(bytes: [u8]) -> str {
-    let out = std.text.with_capacity(bytes.len() * 2)
-    for b in bytes {
-        std.text.push_byte(mut out, HEX_LOWER.byte((b >> 4).to_u64()) & 127)
-        std.text.push_byte(mut out, HEX_LOWER.byte((b & 15).to_u64()) & 127)
-    }
-    out
-}
-
-/// Howard Hinnant's days_from_civil: days since 1970-01-01 (proleptic Gregorian).
-priv fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let yr = if m <= 2 { y - 1 } else { y }
-    let era = (if yr >= 0 { yr } else { yr - 399 }) / 400
-    let yoe = yr - era * 400
-    let mp = if m > 2 { m - 3 } else { m + 9 }
-    let doy = (153 * mp + 2) / 5 + d - 1
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
-    era * 146_097 + doe - 719_468
-}
-
-/// Howard Hinnant's civil_from_days: `(year, month, day)` from days since 1970-01-01.
-priv fn civil_from_days(z_in: i64) -> (i64, i64, i64) {
-    let z = z_in + 719_468
-    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097
-    let doe = z - era * 146_097
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
-    let y = yoe + era * 400
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
-    let mp = (5 * doy + 2) / 153
-    let d = doy - (153 * mp + 2) / 5 + 1
-    let m = if mp < 10 { mp + 3 } else { mp - 9 }
-    let yr = if m <= 2 { y + 1 } else { y }
-    (yr, m, d)
-}
-
-priv fn push_pad2(mut out: str, n: i64) {
-    if n < 10 {
-        std.text.push_byte(mut out, '0')
-    }
-    std.text.push_i64(mut out, n)
-}
-
-priv fn push_pad4(mut out: str, n: i64) {
-    let v = if n < 0 {
-        std.text.push_byte(mut out, '-')
-        -n
-    } else {
-        n
-    }
-    if v < 1_000 { std.text.push_byte(mut out, '0') }
-    if v < 100 { std.text.push_byte(mut out, '0') }
-    if v < 10 { std.text.push_byte(mut out, '0') }
-    std.text.push_i64(mut out, v)
-}
-
-priv fn fmt_ymd(y: i64, m: i64, d: i64) -> str {
-    let out = std.text.with_capacity(10)
-    push_pad4(mut out, y)
-    std.text.push_byte(mut out, '-')
-    push_pad2(mut out, m)
-    std.text.push_byte(mut out, '-')
-    push_pad2(mut out, d)
-    out
-}
-
-/// Parses a UTC ISO-8601 date (`YYYY-MM-DD`) or timestamp (`YYYY-MM-DDTHH:MM:SS[.sss](Z|±HH:MM)`) to Unix epoch milliseconds.
+/// Parses a strict `YYYY-MM-DD` date or RFC 3339 timestamp (with offset) to Unix epoch milliseconds, returning `0` on invalid input.
 pub fn iso_to_epoch_ms(iso: str) -> i64 {
-    let .Some(ymd) = parse_ymd(iso) else { return 0 }
-    let days = days_from_civil(ymd.0, ymd.1, ymd.2)
-    let len = iso.len()
-    let hh: i64 = 0
-    let mm: i64 = 0
-    let ss: i64 = 0
-    let ms: i64 = 0
-    let offset_secs: i64 = 0
-    if len >= 19 {
-        let sep = iso.byte(10)
-        if (sep == 'T' || sep == 't' || sep == ' ') && iso.byte(13) == ':' && iso.byte(16) == ':' {
-            hh = (parse_digits(iso, 11, 2) ?? 0).to_i64()
-            mm = (parse_digits(iso, 14, 2) ?? 0).to_i64()
-            ss = (parse_digits(iso, 17, 2) ?? 0).to_i64()
-            let pos: u64 = 19
-            if pos < len && iso.byte(pos) == '.' {
-                pos += 1
-                let scale: i64 = 100
-                while pos < len {
-                    let b = iso.byte(pos)
-                    if b < '0' || b > '9' {
-                        break
-                    }
-                    if scale > 0 {
-                        ms += (b - '0').to_i64() * scale
-                        scale /= 10
-                    }
-                    pos += 1
-                }
-            }
-            if pos + 6 <= len {
-                let sign = iso.byte(pos)
-                if (sign == '+' || sign == '-') && iso.byte(pos + 3) == ':' {
-                    let oh = (parse_digits(iso, pos + 1, 2) ?? 0).to_i64()
-                    let om = (parse_digits(iso, pos + 4, 2) ?? 0).to_i64()
-                    let total = oh * 3_600 + om * 60
-                    offset_secs = if sign == '+' { total } else { -total }
-                }
-            }
-        }
+    if iso.len() > 10 {
+        let .Ok(ts) = (try std.time.parse_rfc3339(iso)) else { return 0 }
+        return std.i64.div_floor(ts.ns, 1_000_000)
     }
-    (days * 86_400 + hh * 3_600 + mm * 60 + ss - offset_secs) * 1_000 + ms
+    let .Some(d) = parse_date_prefix(iso) else { return 0 }
+    std.time.days_from_civil(d) * 86_400_000
 }
 
-/// Formats Unix epoch seconds as a UTC ISO-8601 timestamp (`"YYYY-MM-DDTHH:MM:SSZ"`).
+/// Formats Unix epoch seconds as a UTC ISO-8601 timestamp (`"YYYY-MM-DDTHH:MM:SSZ"`), clamping to `std.time.Timestamp`'s range.
 pub fn epoch_secs_to_iso(secs: i64) -> str {
-    let days = std.i64.div_floor(secs, 86_400)
-    let sod = std.i64.rem_floor(secs, 86_400)
-    let ymd = civil_from_days(days)
-    let hh = sod / 3_600
-    let mm = (sod % 3_600) / 60
-    let ss = sod % 60
-    let out = std.text.with_capacity(20)
-    push_pad4(mut out, ymd.0)
-    std.text.push_byte(mut out, '-')
-    push_pad2(mut out, ymd.1)
-    std.text.push_byte(mut out, '-')
-    push_pad2(mut out, ymd.2)
-    std.text.push_byte(mut out, 'T')
-    push_pad2(mut out, hh)
-    std.text.push_byte(mut out, ':')
-    push_pad2(mut out, mm)
-    std.text.push_byte(mut out, ':')
-    push_pad2(mut out, ss)
-    std.text.push_byte(mut out, 'Z')
-    out
+    let clamped = std.num.clamp(secs, std.i64.MIN / 1_000_000_000, std.i64.MAX / 1_000_000_000)
+    std.time.format_rfc3339(std.time.Timestamp { ns: clamped * 1_000_000_000 })
 }
 
 /// Adds `days` (positive or negative) to a `YYYY-MM-DD` date string and returns `YYYY-MM-DD`.
 pub fn add_days_iso(ymd: str, days: i64) -> str {
-    let .Some(p) = parse_ymd(ymd) else { return ymd.clone() }
-    let next = civil_from_days(days_from_civil(p.0, p.1, p.2) + days)
-    fmt_ymd(next.0, next.1, next.2)
+    let .Some(d) = parse_date_prefix(ymd) else { return ymd.clone() }
+    std.time.format_date(std.time.add_days(d, days))
 }

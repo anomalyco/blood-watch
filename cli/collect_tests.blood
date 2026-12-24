@@ -1,4 +1,4 @@
-namespace cli
+namespace cmd
 
 priv fn mk_meta(name: str, oid: str, created: str, stars: u64, other: u64) -> RepoMeta {
     let slash = name.find("/") ?? 0
@@ -410,7 +410,7 @@ test "cache JSON round-trip for blobs, trees, and known_repos" {
     assert t_dec.lookup("c/d@2") == trees.lookup("c/d@2")
 
     let names: Vec<str> = ["anomalyco/blood", "z/repo"]
-    let k_raw = encode_known_repos_json(names.view_of())
+    let k_raw = encode_known_repos_json(names)
     let k_dec = decode_known_repos_json(k_raw)?
     assert k_dec == names
 }
@@ -443,11 +443,10 @@ test "parse_http_response and parse_cat_file_frame" {
 }
 
 test "parse_collect_args and star/release helpers" {
-    let opts = parse_collect_args(
+    let opts = cli.parse<CollectOpts>(
         ["--skip-discovery", "--max-code-pages=2", "--tree-workers", "8", "--blob-workers", "3", "--dry-run", "--data-dir", "d", "--cache-dir=c"],
-        "data",
-        ".local/cache",
     )?
+    opts.validate()?
     assert opts.skip_discovery
     assert opts.max_code_pages == .Some(2)
     assert opts.tree_workers == 8
@@ -456,8 +455,9 @@ test "parse_collect_args and star/release helpers" {
     assert opts.data_dir == "d"
     assert opts.cache_dir == "c"
     assert opts.offline_from is .None
-    assert (try parse_collect_args(["--tree-workers", "0"], "d", "c")).is_err()
-    assert (try parse_collect_args(["--bogus"], "d", "c")).is_err()
+    let zero_w = cli.parse<CollectOpts>(["--tree-workers", "0"])?
+    assert (try zero_w.validate()).is_err()
+    assert (try cli.parse<CollectOpts>(["--bogus"])).is_err()
 
     assert sample_star_pages(0).is_empty()
     assert sample_star_pages(250) == [1, 2, 3]

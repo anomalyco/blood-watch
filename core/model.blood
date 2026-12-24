@@ -249,32 +249,20 @@ priv fn matches_group(filter: GroupFilter, group: RepoGroup) -> bool {
     }
 }
 
-priv fn cmp_u64_desc(a: u64, b: u64) -> Ordering {
-    if a > b { .Less } else if a < b { .Greater } else { .Equal }
-}
-
-priv fn cmp_str_desc(a: str, b: str) -> Ordering {
-    match std.text.cmp(a, b) {
-        .Less => .Greater
-        .Greater => .Less
-        .Equal => .Equal
-    }
-}
-
 priv fn cmp_rows(a: Row, b: Row, sort: Sort, metric: Metric) -> Ordering {
     if sort == .Stars && a.stars != b.stars {
-        return cmp_u64_desc(a.stars, b.stars)
+        return Ord.cmp(b.stars, a.stars)
     }
     if sort == .Newest && a.created_at != b.created_at {
-        return cmp_str_desc(a.created_at, b.created_at)
+        return std.text.cmp(b.created_at, a.created_at)
     }
     if sort == .Updated && a.pushed_at != b.pushed_at {
-        return cmp_str_desc(a.pushed_at, b.pushed_at)
+        return std.text.cmp(b.pushed_at, a.pushed_at)
     }
     let am = a.metric(metric)
     let bm = b.metric(metric)
     if am != bm {
-        return cmp_u64_desc(am, bm)
+        return Ord.cmp(bm, am)
     }
     std.text.cmp(a.name, b.name)
 }

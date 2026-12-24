@@ -1,4 +1,4 @@
-namespace cli
+namespace cmd
 
 /// Canonical core repository tracked by Blood Watch.
 pub const CORE_REPO: str = "anomalyco/blood"
@@ -18,33 +18,42 @@ pub const SCHEMA_VERSION: u64 = 1
 /// Default maximum character length for cleaned repository descriptions.
 pub const DEFAULT_DESC_LIMIT: u64 = 180
 
-/// Error returned by the collector and its CLI argument parser.
-@derive(Eq, std.Show)
-pub enum CollectError {
-    Usage { msg: str }
-    Fail { msg: str }
-}
-
-/// Returns the human-readable message for a `CollectError`.
-pub fn CollectError.message(e: CollectError) -> str {
-    match e {
-        .Usage { msg } => msg.clone()
-        .Fail { msg } => msg.clone()
-    }
-}
-
-/// Parsed command-line options for `run_collect`.
-@derive(Eq, std.Show)
+/// Collect public Blood repositories from GitHub into `data/`.
+@derive(cli.Command, Eq, std.Show)
 pub struct CollectOpts {
+    /// Only refresh already-known repos
     pub skip_discovery: bool
+    /// Cap pages per code-search query
+    @cli.Command(value_name: "N")
     pub max_code_pages: Option<u64>
+    /// Concurrent git tree fetches
+    @cli.Command(default: "6", value_name: "N")
     pub tree_workers: u64
+    /// Concurrent git blob fetches
+    @cli.Command(default: "4", value_name: "N")
     pub blob_workers: u64
+    /// Do not write data output files
     pub dry_run: bool
+    /// Output data directory
+    @cli.Command(env: "DATA_DIR", default: "data", value_name: "DIR")
     pub data_dir: str
+    /// Cache directory
+    @cli.Command(env: "CACHE_DIR", default: ".local/cache", value_name: "DIR")
     pub cache_dir: str
+    /// Rebuild snapshot from cached trees/blobs and a latest.json
+    @cli.Command(value_name: "FILE")
     pub offline_from: Option<str>
-    pub show_help: bool
+}
+
+/// Validates domain bounds on parsed `CollectOpts`.
+pub fn CollectOpts.validate(opts: CollectOpts) fails { CliError } {
+    if opts.tree_workers == 0 { fail .Usage { msg: "--tree-workers must be at least 1" } }
+    if opts.blob_workers == 0 { fail .Usage { msg: "--blob-workers must be at least 1" } }
+    if opts.data_dir.is_empty() { fail .Usage { msg: "--data-dir must not be empty" } }
+    if opts.cache_dir.is_empty() { fail .Usage { msg: "--cache-dir must not be empty" } }
+    if opts.offline_from is .Some(p) && p.is_empty() {
+        fail .Usage { msg: "--offline-from must not be empty" }
+    }
 }
 
 /// One GitHub search query and its maximum page count.
@@ -102,13 +111,20 @@ pub struct TreeFile {
 }
 
 /// Cached recursive git tree record keyed by `owner/repo@oid`.
-@derive(Eq, std.Show)
+@derive(Eq, std.Show, std.Json)
 pub struct TreeEntry {
-    pub status: str
-    pub files: Vec<TreeFile>
-    pub ignored: u64
-    pub oversized: Option<u64>
-    pub error: Option<str>
+    pub status: str = ""
+    pub files: Vec<TreeFile> = []
+    pub ignored: u64 = 0
+    @std.Json(omit_empty: true)
+    pub oversized: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub error: Option<str> = .None
+}
+
+/// Constructs an error `TreeEntry` with no files.
+pub fn TreeEntry.err(move msg: str) -> TreeEntry {
+    TreeEntry { status: "error", files: [], ignored: 0, oversized: .None, error: .Some(msg) }
 }
 
 /// Public, non-fork repository metadata retrieved from GitHub GraphQL (or reconstructed offline).
@@ -161,147 +177,27 @@ pub struct StarPage {
     pub count: u64
 }
 
-/// Returns usage text for the `collect` subcommand.
-pub fn collect_usage() -> str {
-    let s = "usage: collect [options]\n"
-    s.push("  --skip-discovery        Only refresh already-known repos\n")
-    s.push("  --max-code-pages <N>    Cap pages per code-search query\n")
-    s.push("  --tree-workers <N>      Concurrent git tree fetches (default: 6)\n")
-    s.push("  --blob-workers <N>      Concurrent git blob fetches (default: 4)\n")
-    s.push("  --dry-run               Do not write data output files\n")
-    s.push("  --data-dir <dir>        Output data directory (default: DATA_DIR or data)\n")
-    s.push("  --cache-dir <dir>       Cache directory (default: CACHE_DIR or .local/cache)\n")
-    s.push("  --offline-from <file>   Rebuild snapshot from cached trees/blobs and a latest.json\n")
-    s.push("  -h, --help              Show this help\n")
-    s
-}
-
-priv fn parse_pos_u64(flag: str, raw: str, allow_zero: bool) -> u64 fails { CollectError } {
-    let n = std.num.parse_u64(raw) catch {
-        std.Malformed { .. } => fail .Usage { msg: "invalid integer for $flag: $raw" }
-        std.Overflow { .. } => fail .Usage { msg: "integer overflow for $flag: $raw" }
-    }
-    if !allow_zero && n == 0 {
-        fail .Usage { msg: "$flag must be at least 1" }
-    }
-    n
-}
-
-priv fn take_flag_value(args: [str], mut i: u64, flag: str, inline: Option<str>) -> str fails { CollectError } {
-    if inline is .Some(v) {
-        return v.clone()
-    }
-    if i + 1 >= args.len() {
-        fail .Usage { msg: "missing value for $flag" }
-    }
-    i += 1
-    args[i].clone()
-}
-
-/// Parses CLI arguments for `run_collect`.
-pub fn parse_collect_args(args: [str], default_data_dir: str, default_cache_dir: str) -> CollectOpts fails { CollectError } {
-    let opts = CollectOpts {
-        skip_discovery: false,
-        max_code_pages: .None,
-        tree_workers: 6,
-        blob_workers: 4,
-        dry_run: false,
-        data_dir: default_data_dir.clone(),
-        cache_dir: default_cache_dir.clone(),
-        offline_from: .None,
-        show_help: false,
-    }
-    let i: u64 = 0
-    while i < args.len() {
-        let arg = args[i]
-        let eq = arg.find("=") ?? arg.len()
-        let has_eq = arg.starts_with("--") && eq < arg.len()
-        let flag = if has_eq { arg[0..eq].clone() } else { arg.clone() }
-        let inline: Option<str> = if has_eq { .Some(arg[(eq + 1)..arg.len()].clone()) } else { .None }
-
-        if flag == "-h" || flag == "--help" {
-            opts.show_help = true
-        } else if flag == "--skip-discovery" {
-            if has_eq { fail .Usage { msg: "--skip-discovery does not take a value" } }
-            opts.skip_discovery = true
-        } else if flag == "--dry-run" {
-            if has_eq { fail .Usage { msg: "--dry-run does not take a value" } }
-            opts.dry_run = true
-        } else if flag == "--max-code-pages" {
-            let v = take_flag_value(args, mut i, flag, inline)?
-            opts.max_code_pages = .Some(parse_pos_u64(flag, v, true)?)
-        } else if flag == "--tree-workers" {
-            let v = take_flag_value(args, mut i, flag, inline)?
-            opts.tree_workers = parse_pos_u64(flag, v, false)?
-        } else if flag == "--blob-workers" {
-            let v = take_flag_value(args, mut i, flag, inline)?
-            opts.blob_workers = parse_pos_u64(flag, v, false)?
-        } else if flag == "--data-dir" {
-            let v = take_flag_value(args, mut i, flag, inline)?
-            if v.is_empty() { fail .Usage { msg: "--data-dir must not be empty" } }
-            opts.data_dir = v
-        } else if flag == "--cache-dir" {
-            let v = take_flag_value(args, mut i, flag, inline)?
-            if v.is_empty() { fail .Usage { msg: "--cache-dir must not be empty" } }
-            opts.cache_dir = v
-        } else if flag == "--offline-from" {
-            let v = take_flag_value(args, mut i, flag, inline)?
-            if v.is_empty() { fail .Usage { msg: "--offline-from must not be empty" } }
-            opts.offline_from = .Some(v)
-        } else {
-            fail .Usage { msg: "unknown argument: $arg" }
-        }
-        i += 1
-    }
-    opts
-}
-
-priv fn is_repo_char(b: u8) -> bool {
-    (b >= 'A' && b <= 'Z') ||
-        (b >= 'a' && b <= 'z') ||
-        (b >= '0' && b <= '9') ||
-        b == '.' || b == '_' || b == '-'
-}
-
-/// Validates an `owner/repo` string against `^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`.
-pub fn is_valid_repo(s: str) -> bool {
-    let len = s.len()
-    if len < 3 {
-        return false
-    }
-    let slash_count: u64 = 0
-    let slash_pos: u64 = 0
-    for i in 0..len {
+priv fn is_repo_part(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
         let b = s.byte(i)
-        if b == '/' {
-            slash_count += 1
-            slash_pos = i
-            if slash_count > 1 {
-                return false
-            }
-        } else if !is_repo_char(b) {
-            return false
-        }
-    }
-    slash_count == 1 && slash_pos > 0 && slash_pos + 1 < len
-}
-
-/// Validates a lowercase hex git object ID (40-char SHA-1 or 64-char SHA-256).
-pub fn is_valid_oid(s: str) -> bool {
-    let len = s.len()
-    if len != 40 && len != 64 {
-        return false
-    }
-    for i in 0..len {
-        let b = s.byte(i)
-        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
-        if !ok {
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' {
             return false
         }
     }
     true
 }
 
+/// Validates an `owner/repo` string against `^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`.
+pub fn is_valid_repo(s: str) -> bool {
+    let .Ok(pair) = (try std.text.split_once(s, "/")) else { return false }
+    is_repo_part(pair.before) && is_repo_part(pair.after)
+}
+
+/// Validates a lowercase hex git object ID (40-char SHA-1 or 64-char SHA-256).
+pub fn is_valid_oid(s: str) -> bool {
+    (s.len() == 40 || s.len() == 64) && std.enc.is_lower_hex(s)
+}
 /// Truncates `s` to at most `max_chars` Unicode scalar values without splitting UTF-8.
 pub fn truncate_chars(s: str, max_chars: u64) -> str {
     let out = std.text.with_capacity(if s.len() < max_chars { s.len() } else { max_chars })
@@ -364,7 +260,7 @@ pub fn classify_path(path: str) -> Option<core.FileKind> {
     let has_gen = false
     for di in 0..last_idx {
         let dp = parts[di]
-        let d = core.ascii_lower(path[dp.0..dp.1].clone())
+        let d = std.text.ascii_lower_str(path[dp.0..dp.1].clone())
         if is_ignored_dir(d) {
             return .None
         }
@@ -381,7 +277,7 @@ pub fn classify_path(path: str) -> Option<core.FileKind> {
     if has_vendor {
         return .Some(.Vendor)
     }
-    let low_base = core.ascii_lower(path[bp.0..bp.1].clone())
+    let low_base = std.text.ascii_lower_str(path[bp.0..bp.1].clone())
     if low_base.ends_with("_tests.blood") ||
         low_base.ends_with("_test.blood") ||
         low_base == "test.blood" ||
@@ -399,32 +295,16 @@ pub fn classify_path(path: str) -> Option<core.FileKind> {
     .Some(.Source)
 }
 
-/// Returns the final non-empty `/`-separated component of `path` (like `pathlib.PurePosixPath.name`).
-priv fn path_basename(path: str) -> str {
-    let end = path.len()
-    while end > 0 && path.byte(end - 1) == '/' {
-        end -= 1
-    }
-    if end == 0 {
-        return ""
-    }
-    let start = end
-    while start > 0 && path.byte(start - 1) != '/' {
-        start -= 1
-    }
-    path[start..end].clone()
-}
-
 priv fn is_ascii_ws(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+    std.text.is_ascii_space(b) || b == 11
 }
 
 priv fn is_ident_start(b: u8) -> bool {
-    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+    std.text.is_ascii_alpha(b) || b == '_'
 }
 
 priv fn is_word_byte(b: u8) -> bool {
-    is_ident_start(b) || (b >= '0' && b <= '9')
+    std.text.is_ascii_alnum(b) || b == '_'
 }
 
 priv fn skip_ascii_ws(data: [u8], from: u64) -> u64 {
@@ -530,7 +410,7 @@ pub fn count_blob(data: [u8]) -> Option<BlobEntry> {
     h.update(hdr.view_of())
     h.update(data)
     let digest = h.finish()
-    let canon = core.hex_lower(digest)
+    let canon = std.enc.hex_str(digest)
 
     let newlines: u64 = 0
     let code: u64 = 0
@@ -641,7 +521,7 @@ pub fn clean_description(text: Option<str>, limit: u64) -> str {
 
 /// Returns the ownership group (`core`, `anomaly`, or `community`) of `owner/repo`.
 pub fn repo_group(name: str) -> core.RepoGroup {
-    let low = core.ascii_lower(name)
+    let low = std.text.ascii_lower_str(name)
     if low == CORE_REPO {
         .Core
     } else if low.starts_with("anomalyco/") {
@@ -654,7 +534,7 @@ pub fn repo_group(name: str) -> core.RepoGroup {
 /// Confirms at least one non-ignored `.blood` file in `files` is genuinely Blood.
 pub fn is_verified_blood_repo(files: [TreeFile], blobs: Map<str, Option<BlobEntry>>) -> bool {
     let has_manifest_name = for f in files {
-        let base = path_basename(f.path)
+        let base = std.path.file_name(f.path) ?? ""
         if base == "package.blood" || base == "workspace.blood" {
             break true
         }
@@ -720,10 +600,6 @@ priv fn kind_priority(k: core.FileKind) -> u64 {
     }
 }
 
-priv fn cmp_u64(a: u64, b: u64) -> Ordering {
-    if a < b { .Less } else if a > b { .Greater } else { .Equal }
-}
-
 priv fn core_area_bucket(path: str) -> str {
     let slash = path.find("/") ?? path.len()
     if slash == path.len() {
@@ -767,23 +643,17 @@ priv struct GlobalBlob {
     pub shared_idx: u32
 }
 
+priv fn bump_group(mut t: core.GroupTotals, lines: u64, code: u64) {
+    t.files += 1
+    t.lines += lines
+    t.code_lines += code
+}
+
 priv fn add_group_blob(mut g: core.Groups, grp: core.RepoGroup, lines: u64, code: u64) {
     match grp {
-        .Core => {
-            g.core.files += 1
-            g.core.lines += lines
-            g.core.code_lines += code
-        }
-        .Anomaly => {
-            g.anomaly.files += 1
-            g.anomaly.lines += lines
-            g.anomaly.code_lines += code
-        }
-        .Community => {
-            g.community.files += 1
-            g.community.lines += lines
-            g.community.code_lines += code
-        }
+        .Core => bump_group(mut g.core, lines, code)
+        .Anomaly => bump_group(mut g.anomaly, lines, code)
+        .Community => bump_group(mut g.community, lines, code)
     }
 }
 
@@ -795,28 +665,18 @@ priv fn add_group_repo(mut g: core.Groups, grp: core.RepoGroup) {
     }
 }
 
+priv fn bump_kind(mut t: core.KindTotals, lines: u64, code: u64) {
+    t.files += 1
+    t.lines += lines
+    t.code_lines += code
+}
+
 priv fn add_kind_blob(mut k: core.Kinds, kind: core.FileKind, lines: u64, code: u64) {
     match kind {
-        .Source => {
-            k.source.files += 1
-            k.source.lines += lines
-            k.source.code_lines += code
-        }
-        .Test => {
-            k.r#test.files += 1
-            k.r#test.lines += lines
-            k.r#test.code_lines += code
-        }
-        .Generated => {
-            k.generated.files += 1
-            k.generated.lines += lines
-            k.generated.code_lines += code
-        }
-        .Vendor => {
-            k.vendor.files += 1
-            k.vendor.lines += lines
-            k.vendor.code_lines += code
-        }
+        .Source => bump_kind(mut k.source, lines, code)
+        .Test => bump_kind(mut k.r#test, lines, code)
+        .Generated => bump_kind(mut k.generated, lines, code)
+        .Vendor => bump_kind(mut k.vendor, lines, code)
     }
 }
 
@@ -830,7 +690,7 @@ pub fn build_snapshot(
     releases: [core.ReleaseEntry],
     excluded_truncated: u64,
     excluded_errors: u64,
-) -> core.Snapshot fails { CollectError } {
+) -> core.Snapshot fails { CliError } {
     if captured_at.len() < 10 {
         fail .Fail { msg: "invalid captured_at timestamp: $captured_at" }
     }
@@ -854,7 +714,7 @@ pub fn build_snapshot(
         if t.files.is_empty() {
             continue
         }
-        let name_lower = core.ascii_lower(name)
+        let name_lower = std.text.ascii_lower_str(name)
         if name_lower != CORE_REPO && !is_verified_blood_repo(t.files.view_of(), blobs) {
             continue
         }
@@ -885,7 +745,7 @@ pub fn build_snapshot(
 
     // Canonical group-attribution order: core -> anomaly -> community, then createdAt, then name.lower().
     valid.sort_by { a, b =>
-        let g = cmp_u64(group_rank(a.group), group_rank(b.group))
+        let g = Ord.cmp(group_rank(a.group), group_rank(b.group))
         if g is .Equal {
             let c = std.text.cmp(a.meta.created_at, b.meta.created_at)
             if c is .Equal {
@@ -992,7 +852,7 @@ pub fn build_snapshot(
         let vr = valid[ri]
         let grp = vr.group
         add_group_repo(mut groups, grp)
-        let owner_low = core.ascii_lower(vr.meta.owner)
+        let owner_low = std.text.ascii_lower_str(vr.meta.owner)
         let _ = owners.insert(owner_low.clone())
         if grp == .Community {
             let _ = community_owners.insert(owner_low)
@@ -1171,9 +1031,9 @@ pub fn build_snapshot(
     }
 
     repos_out.sort_by { a, b =>
-        let lc = cmp_u64(b.lines, a.lines)
+        let lc = Ord.cmp(b.lines, a.lines)
         if lc is .Equal {
-            std.text.cmp(core.ascii_lower(a.name), core.ascii_lower(b.name))
+            std.text.cmp(std.text.ascii_lower_str(a.name), std.text.ascii_lower_str(b.name))
         } else {
             lc
         }
@@ -1255,7 +1115,7 @@ pub fn build_snapshot(
         })
     }
     areas.sort_by { a, b =>
-        let lc = cmp_u64(b.lines, a.lines)
+        let lc = Ord.cmp(b.lines, a.lines)
         if lc is .Equal { std.text.cmp(a.name, b.name) } else { lc }
     }
 
@@ -1432,7 +1292,7 @@ pub fn sample_star_pages(total_stars: u64) -> Vec<u64> {
 /// with non-decreasing timestamps.
 pub fn clean_star_points(mut points: Vec<core.StarPoint>) -> Vec<core.StarPoint> {
     points.sort_by { a, b =>
-        let sc = cmp_u64(a.stars, b.stars)
+        let sc = Ord.cmp(a.stars, b.stars)
         if sc is .Equal { std.text.cmp(a.at, b.at) } else { sc }
     }
     let cleaned: Vec<core.StarPoint> = Vec.with_capacity(points.len())
@@ -1478,7 +1338,7 @@ pub fn parse_http_response(out: str) -> HttpResponse {
             let line = lines[i]
             let colon = line.find(":") ?? line.len()
             if colon < line.len() {
-                let k = core.ascii_lower(line[0..colon].trim())
+                let k = std.text.ascii_lower_str(line[0..colon].trim())
                 let v = line[(colon + 1)..line.len()].trim()
                 headers.insert(k, v)
             }
@@ -1539,275 +1399,201 @@ pub fn parse_cat_file_frame(buf: [u8], oid: str, expect_size: u64) -> CatFileFra
     .Ok { data_start, data_end, consumed: need }
 }
 
-/// Decodes `blobs.json` (`oid -> [canon, lines, code, sig]` or `null`) using a streaming pull parser.
-pub fn decode_blobs_json(bytes: [u8]) -> Map<str, Option<BlobEntry>> fails { std.json.Bad } {
-    let out: Map<str, Option<BlobEntry>> = Map.with_capacity(bytes.len() / 90 + 16)
-    let p = std.json.Pull.new(bytes)
-    p.enter_object()?
-    loop {
-        let .Some(kraw) = p.next_field_key()? else { break }
-        let oid = std.json.key_str(kraw)?
-        let kind = p.peek_kind()?
-        if kind == .Null {
-            p.read_null()?
-            out.insert(oid, .None)
-        } else {
-            p.enter_array()?
-            let canon = ""
-            let lines: u64 = 0
-            let code: u64 = 0
-            let sig: i64 = 1
-            let idx: u64 = 0
-            loop {
-                let .Some(_) = p.next_elem_kind()? else { break }
-                if idx == 0 {
-                    canon = p.read_str()?
-                } else if idx == 1 {
-                    lines = p.read_u64()?
-                } else if idx == 2 {
-                    code = p.read_u64()?
-                } else if idx == 3 {
-                    sig = p.read_i64()?
-                } else {
-                    p.skip_value()?
-                }
-                idx += 1
-            }
-            if idx >= 3 {
-                out.insert(oid, .Some(BlobEntry { canon, lines, code_lines: code, sig }))
-            } else {
-                out.insert(oid, .None)
-            }
-        }
+priv fn json_expect(bytes: [u8], mut at: u64, want: std.json.Token, expected: str) fails { std.json.Bad } {
+    let pos = std.json.skip_ws(bytes, at)
+    let tok = std.json.lex(bytes, mut at)
+    if tok != want {
+        fail std.json.Bad { at: pos, expected: expected.clone(), found: tok }
     }
-    out
+}
+
+priv fn json_finish_array(bytes: [u8], mut at: u64, depth: u64) fails { std.json.Bad } {
+    loop {
+        let pos = std.json.skip_ws(bytes, at)
+        let tok = std.json.lex(bytes, mut at)
+        if tok == .CloseList { return }
+        if tok != .Comma {
+            fail std.json.Bad { at: pos, expected: "]", found: tok }
+        }
+        std.json.skip_value_at(bytes, mut at, depth)?
+    }
+}
+
+/// Compact tuple-array codec `[canon, lines, code_lines, sig]` (accepts legacy 3-element arrays with `sig = 1`).
+impl std.Json for BlobEntry {
+    fn to_json(x: BlobEntry, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[")
+        std.Json.to_json(x.canon, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        std.Json.to_json(x.lines, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        std.Json.to_json(x.code_lines, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        std.Json.to_json(x.sig, mut out, mut at)
+        std.json.put(mut out, mut at, "]")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> BlobEntry fails { std.json.Bad } {
+        std.Json.from_json_at<BlobEntry>(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> BlobEntry fails { std.json.Bad } {
+        json_expect(bytes, mut at, .OpenList, "[")?
+        let d = depth + 1
+        let canon = std.Json.from_json_at<str>(bytes, mut at, d)?
+        json_expect(bytes, mut at, .Comma, ",")?
+        let lines = std.Json.from_json_at<u64>(bytes, mut at, d)?
+        json_expect(bytes, mut at, .Comma, ",")?
+        let code_lines = std.Json.from_json_at<u64>(bytes, mut at, d)?
+        let pos = std.json.skip_ws(bytes, at)
+        let tok = std.json.lex(bytes, mut at)
+        let sig: i64 = if tok == .CloseList {
+            1
+        } else if tok == .Comma {
+            let s = std.Json.from_json_at<i64>(bytes, mut at, d)?
+            json_finish_array(bytes, mut at, d)?
+            s
+        } else {
+            fail std.json.Bad { at: pos, expected: "]", found: tok }
+        }
+        BlobEntry { canon, lines, code_lines, sig }
+    }
+
+    fn absent() -> BlobEntry fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "BlobEntry", found: .Missing }
+    }
+}
+
+/// Compact tuple-array codec `[path, size, oid]`.
+impl std.Json for TreeFile {
+    fn to_json(x: TreeFile, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[")
+        std.Json.to_json(x.path, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        std.Json.to_json(x.size, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        std.Json.to_json(x.oid, mut out, mut at)
+        std.json.put(mut out, mut at, "]")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> TreeFile fails { std.json.Bad } {
+        std.Json.from_json_at<TreeFile>(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> TreeFile fails { std.json.Bad } {
+        json_expect(bytes, mut at, .OpenList, "[")?
+        let d = depth + 1
+        let path = std.Json.from_json_at<str>(bytes, mut at, d)?
+        json_expect(bytes, mut at, .Comma, ",")?
+        let size = std.Json.from_json_at<u64>(bytes, mut at, d)?
+        json_expect(bytes, mut at, .Comma, ",")?
+        let oid = std.Json.from_json_at<str>(bytes, mut at, d)?
+        json_finish_array(bytes, mut at, d)?
+        TreeFile { path, size, oid }
+    }
+
+    fn absent() -> TreeFile fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "TreeFile", found: .Missing }
+    }
+}
+
+priv fn encode_json_line<T: std.Json>(value: T) -> Vec<u8> {
+    let s = std.json.encode(value)
+    s.push("\n")
+    std.bytes.of_str(s)
+}
+
+/// Decodes `blobs.json` (`oid -> [canon, lines, code, sig]` or `null`).
+pub fn decode_blobs_json(bytes: [u8]) -> Map<str, Option<BlobEntry>> fails { std.json.Bad } {
+    std.json.decode_bytes<Map<str, Option<BlobEntry>>>(bytes)?
 }
 
 /// Encodes `blobs` as compact JSON (`oid -> [canon,lines,code,sig]` or `null`) with a trailing newline.
 pub fn encode_blobs_json(blobs: Map<str, Option<BlobEntry>>) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(blobs.len() * 100 + 4)
-    out.push_byte('{')
-    let keys = blobs.keys_view()
-    let vals = blobs.values_view()
-    for i in 0..keys.len() {
-        if i > 0 {
-            out.push_byte(',')
-        }
-        std.json.push_str(mut out, keys[i])
-        out.push_byte(':')
-        match vals[i] {
-            .None => out.push_str("null")
-            .Some(b) => {
-                out.push_byte('[')
-                std.json.push_str(mut out, b.canon)
-                out.push_byte(',')
-                out.push_u64(b.lines)
-                out.push_byte(',')
-                out.push_u64(b.code_lines)
-                out.push_byte(',')
-                out.push_i64(b.sig)
-                out.push_byte(']')
-            }
-        }
-    }
-    out.push_str("}\n")
-    std.bytes.Bytes.into_vec(move out)
+    encode_json_line(blobs)
 }
 
 /// Decodes `trees.json` (`"owner/repo@oid" -> {status, files, ignored, oversized?, error?}`).
 pub fn decode_trees_json(bytes: [u8]) -> Map<str, TreeEntry> fails { std.json.Bad } {
-    let out: Map<str, TreeEntry> = Map.with_capacity(bytes.len() / 4096 + 64)
-    let p = std.json.Pull.new(bytes)
-    p.enter_object()?
-    loop {
-        let .Some(kraw) = p.next_field_key()? else { break }
-        let key = std.json.key_str(kraw)?
-        p.enter_object()?
-        let status = ""
-        let files: Vec<TreeFile> = []
-        let ignored: u64 = 0
-        let oversized: Option<u64> = .None
-        let err: Option<str> = .None
-        loop {
-            let .Some(fk) = p.next_field_key()? else { break }
-            if std.json.key_eq(fk, "status") {
-                status = p.read_str()?
-            } else if std.json.key_eq(fk, "ignored") {
-                if p.peek_kind()? == .Null {
-                    p.read_null()?
-                } else {
-                    ignored = p.read_u64()?
-                }
-            } else if std.json.key_eq(fk, "oversized") {
-                if p.peek_kind()? == .Null {
-                    p.read_null()?
-                } else {
-                    oversized = .Some(p.read_u64()?)
-                }
-            } else if std.json.key_eq(fk, "error") {
-                if p.peek_kind()? == .Null {
-                    p.read_null()?
-                } else {
-                    err = .Some(p.read_str()?)
-                }
-            } else if std.json.key_eq(fk, "files") {
-                if p.peek_kind()? == .Null {
-                    p.read_null()?
-                } else {
-                    p.enter_array()?
-                    loop {
-                        let .Some(_) = p.next_elem_kind()? else { break }
-                        p.enter_array()?
-                        let fp = ""
-                        let sz: u64 = 0
-                        let sha = ""
-                        let ei: u64 = 0
-                        loop {
-                            let .Some(_) = p.next_elem_kind()? else { break }
-                            if ei == 0 {
-                                fp = p.read_str()?
-                            } else if ei == 1 {
-                                sz = p.read_u64()?
-                            } else if ei == 2 {
-                                sha = p.read_str()?
-                            } else {
-                                p.skip_value()?
-                            }
-                            ei += 1
-                        }
-                        if ei >= 3 {
-                            files.push(TreeFile { path: fp, size: sz, oid: sha })
-                        }
-                    }
-                }
-            } else {
-                p.skip_value()?
-            }
-        }
-        out.insert(key, TreeEntry { status, files, ignored, oversized, error: err })
-    }
-    out
+    std.json.decode_bytes<Map<str, TreeEntry>>(bytes)?
 }
 
-/// Encodes `trees` as compact JSON with a trailing newline, preserving `collect.py`'s exact keys.
+/// Encodes `trees` as compact JSON with a trailing newline.
 pub fn encode_trees_json(trees: Map<str, TreeEntry>) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(trees.len() * 256 + 4)
-    out.push_byte('{')
-    let keys = trees.keys_view()
-    let vals = trees.values_view()
-    for i in 0..keys.len() {
-        if i > 0 {
-            out.push_byte(',')
-        }
-        std.json.push_str(mut out, keys[i])
-        let t = vals[i]
-        out.push_str(":{\"status\":")
-        std.json.push_str(mut out, t.status)
-        if t.status == "error" && t.error is .Some(msg) {
-            out.push_str(",\"error\":")
-            std.json.push_str(mut out, msg)
-        } else {
-            out.push_str(",\"files\":[")
-            for fi in 0..t.files.len() {
-                if fi > 0 {
-                    out.push_byte(',')
-                }
-                let f = t.files[fi]
-                out.push_byte('[')
-                std.json.push_str(mut out, f.path)
-                out.push_byte(',')
-                out.push_u64(f.size)
-                out.push_byte(',')
-                std.json.push_str(mut out, f.oid)
-                out.push_byte(']')
-            }
-            out.push_str("],\"ignored\":")
-            out.push_u64(t.ignored)
-            if t.oversized is .Some(ov) {
-                out.push_str(",\"oversized\":")
-                out.push_u64(ov)
-            }
-        }
-        out.push_byte('}')
-    }
-    out.push_str("}\n")
-    std.bytes.Bytes.into_vec(move out)
+    encode_json_line(trees)
 }
 
 /// Decodes `known_repos.json` (a JSON array of `"owner/repo"` strings).
 pub fn decode_known_repos_json(bytes: [u8]) -> Vec<str> fails { std.json.Bad } {
-    let out: Vec<str> = []
-    let p = std.json.Pull.new(bytes)
-    p.enter_array()?
-    loop {
-        let .Some(_) = p.next_elem_kind()? else { break }
-        out.push(p.read_str()?)
-    }
-    out
+    std.json.decode_bytes<Vec<str>>(bytes)?
 }
 
 /// Encodes `known_repos.json` with 2-space indentation and a trailing newline.
-pub fn encode_known_repos_json(names: [str]) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(names.len() * 32 + 8)
-    if names.is_empty() {
-        out.push_str("[]\n")
-        return std.bytes.Bytes.into_vec(move out)
+pub fn encode_known_repos_json(names: Vec<str>) -> Vec<u8> {
+    let s = std.json.encode_pretty(names)
+    s.push("\n")
+    std.bytes.of_str(s)
+}
+
+@derive(std.Json)
+priv struct RawSearchRepo {
+    priv full_name: Option<str>
+    @std.Json(rename: "private")
+    priv is_private: Option<bool>
+    priv fork: Option<bool>
+}
+
+@derive(std.Json)
+priv struct RawCodeItem {
+    priv repository: Option<RawSearchRepo>
+}
+
+@derive(std.Json)
+priv struct RawSearchResp<T> {
+    priv total_count: Option<u64>
+    priv incomplete_results: Option<bool>
+    priv items: Option<Vec<Option<T>>>
+}
+
+priv fn push_public_search_repo(mut out: Vec<str>, repo: RawSearchRepo) {
+    if repo.is_private == .Some(false) && repo.fork == .Some(false) {
+        let full = repo.full_name.clone() ?? ""
+        if is_valid_repo(full) { out.push(full) }
     }
-    out.push_str("[\n")
-    for i in 0..names.len() {
-        out.push_str("  ")
-        std.json.push_str(mut out, names[i])
-        if i + 1 < names.len() {
-            out.push_byte(',')
-        }
-        out.push_byte('\n')
-    }
-    out.push_str("]\n")
-    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Parses a GitHub `search/repositories` or `search/code` JSON response body.
 pub fn parse_search_page(body: str, is_code: bool) -> SearchPage fails { std.json.Bad } {
-    let raw = std.bytes.of_str(body)
-    let root = std.json.Cursor.new(raw)
-    let total = root.opt_u64("total_count")? ?? 0
-    let incomplete = root.opt_bool("incomplete_results")? ?? false
     let repos: Vec<str> = []
-    let item_count: u64 = 0
-    if root.opt_field("items")? is .Some(items_cur) {
-        if items_cur.kind()? == .Array {
-            let it = items_cur
-            loop {
-                let .Some(item) = it.next_elem()? else { break }
-                item_count += 1
-                if item.kind()? != .Object {
-                    continue
-                }
-                let repo_opt: Option<std.json.Cursor> = if is_code {
-                    item.opt_field("repository")?
-                } else {
-                    .Some(item)
-                }
-                let .Some(repo) = repo_opt else { continue }
-                if repo.kind()? != .Object {
-                    continue
-                }
-                let is_priv = repo.opt_bool("private")?
-                let is_fork = repo.opt_bool("fork")?
-                if !(is_priv is .Some(pv) && !pv) {
-                    continue
-                }
-                if !(is_fork is .Some(fv) && !fv) {
-                    continue
-                }
-                let full = repo.opt_str("full_name")? ?? ""
-                if is_valid_repo(full) {
-                    repos.push(full)
-                }
+    if is_code {
+        let raw = std.json.decode<RawSearchResp<RawCodeItem>>(body)?
+        let items = raw.items ?? []
+        for item in items {
+            if item is .Some(ci) && ci.repository is .Some(r) {
+                push_public_search_repo(mut repos, r)
             }
         }
+        SearchPage {
+            total_count: raw.total_count ?? 0,
+            incomplete: raw.incomplete_results ?? false,
+            item_count: items.len(),
+            repos,
+        }
+    } else {
+        let raw = std.json.decode<RawSearchResp<RawSearchRepo>>(body)?
+        let items = raw.items ?? []
+        for item in items {
+            if item is .Some(r) {
+                push_public_search_repo(mut repos, r)
+            }
+        }
+        SearchPage {
+            total_count: raw.total_count ?? 0,
+            incomplete: raw.incomplete_results ?? false,
+            item_count: items.len(),
+            repos,
+        }
     }
-    SearchPage { total_count: total, incomplete, item_count, repos }
 }
 
 /// Builds a batched GitHub GraphQL query for up to 35 validated `owner/repo` names.
@@ -1817,15 +1603,11 @@ pub fn build_graphql_query(chunk: [str]) -> str {
     let first = true
     for j in 0..chunk.len() {
         let full = chunk[j]
-        if !is_valid_repo(full) {
-            continue
-        }
+        if !is_valid_repo(full) { continue }
         let slash = full.find("/") ?? 0
         let owner = full[0..slash]
         let repo = full[(slash + 1)..full.len()]
-        if !first {
-            out.push(" ")
-        }
+        if !first { out.push(" ") }
         first = false
         out.push("r$j: repository(owner:\"$owner\", name:\"$repo\") {")
         out.push(" nameWithOwner isPrivate isFork isArchived isEmpty description")
@@ -1841,108 +1623,111 @@ pub fn build_graphql_query(chunk: [str]) -> str {
     out
 }
 
+@derive(std.Json)
+priv struct GqlOwner {
+    priv login: Option<str>
+    @std.Json(rename: "__typename")
+    priv typename: Option<str>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GqlLicense { priv spdx_id: Option<str> }
+
+@derive(std.Json)
+priv struct GqlLang { priv name: Option<str> }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GqlLangs { priv total_size: Option<u64> }
+
+@derive(std.Json)
+priv struct GqlTarget { priv oid: Option<str> }
+
+@derive(std.Json)
+priv struct GqlRef {
+    priv name: Option<str>
+    priv target: Option<GqlTarget>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GqlRepo {
+    priv name_with_owner: Option<str>
+    priv is_private: Option<bool>
+    priv is_fork: Option<bool>
+    priv is_archived: Option<bool>
+    priv is_empty: Option<bool>
+    priv description: Option<str>
+    priv stargazer_count: Option<u64>
+    priv fork_count: Option<u64>
+    priv created_at: Option<str>
+    priv pushed_at: Option<str>
+    priv owner: Option<GqlOwner>
+    priv license_info: Option<GqlLicense>
+    priv primary_language: Option<GqlLang>
+    priv languages: Option<GqlLangs>
+    priv default_branch_ref: Option<GqlRef>
+}
+
+@derive(std.Json)
+priv struct GqlResp {
+    priv data: Option<Map<str, Option<GqlRepo>>>
+}
+
 /// Parses one batched GraphQL metadata response into `(verified_metas, unavailable_names)`.
 pub fn parse_graphql_batch(body: str, chunk: [str]) -> (Vec<RepoMeta>, Vec<str>) fails { std.json.Bad } {
-    let raw = std.bytes.of_str(body)
-    let root = std.json.Cursor.new(raw)
+    let resp = std.json.decode<GqlResp>(body)?
     let metas: Vec<RepoMeta> = []
     let unavailable: Vec<str> = []
-    let data_opt = root.opt_field("data")?
-    let .Some(data) = data_opt else {
-        for full in chunk {
-            unavailable.push(full.clone())
-        }
-        return (metas, unavailable)
-    }
-    if data.kind()? != .Object {
-        for full in chunk {
-            unavailable.push(full.clone())
-        }
+    let .Some(data) = resp.data else {
+        for full in chunk { unavailable.push(full.clone()) }
         return (metas, unavailable)
     }
     for j in 0..chunk.len() {
         let full = chunk[j]
-        let alias = "r$j"
-        let .Some(v) = data.opt_field(alias)? else {
+        let .Some(.Some(v)) = data.lookup("r$j") else {
             unavailable.push(full.clone())
             continue
         }
-        if v.kind()? != .Object {
+        if v.is_private != .Some(false) || v.is_fork != .Some(false) || (v.is_empty ?? false) {
             unavailable.push(full.clone())
             continue
         }
-        let is_priv = v.opt_bool("isPrivate")?
-        let is_fork = v.opt_bool("isFork")?
-        let is_empty = v.opt_bool("isEmpty")? ?? false
-        if !(is_priv is .Some(pv) && !pv) || !(is_fork is .Some(fv) && !fv) || is_empty {
-            unavailable.push(full.clone())
-            continue
-        }
-        let branch = "main"
-        let oid = ""
-        if v.opt_field("defaultBranchRef")? is .Some(ref_c) {
-            if ref_c.kind()? == .Object {
-                let bn = ref_c.opt_str("name")? ?? ""
-                if !bn.is_empty() {
-                    branch = bn
-                }
-                if ref_c.opt_field("target")? is .Some(tgt) {
-                    if tgt.kind()? == .Object {
-                        oid = tgt.opt_str("oid")? ?? ""
-                    }
-                }
+        let (branch, oid) = match v.default_branch_ref {
+            .Some(r) => {
+                let bn = r.name ?? ""
+                let o = match r.target { .Some(t) => t.oid ?? "", .None => "" }
+                (if bn.is_empty() { "main" } else { bn }, o)
             }
+            .None => ("main", "")
         }
         if !is_valid_oid(oid) {
             unavailable.push(full.clone())
             continue
         }
-        let canon = v.opt_str("nameWithOwner")? ?? ""
-        if !is_valid_repo(canon) {
-            continue
-        }
-        let owner_login = ""
-        let owner_type = "User"
-        if v.opt_field("owner")? is .Some(oc) {
-            if oc.kind()? == .Object {
-                owner_login = oc.opt_str("login")? ?? ""
-                let ot = oc.opt_str("__typename")? ?? ""
-                if !ot.is_empty() {
-                    owner_type = ot
-                }
+        let canon = v.name_with_owner ?? ""
+        if !is_valid_repo(canon) { continue }
+        let (owner, owner_type) = match v.owner {
+            .Some(o) => {
+                let ot = o.typename ?? ""
+                (o.login ?? "", if ot.is_empty() { "User" } else { ot })
             }
-        }
-        let license: Option<str> = .None
-        if v.opt_field("licenseInfo")? is .Some(lc) {
-            if lc.kind()? == .Object {
-                license = lc.opt_str("spdxId")?
-            }
-        }
-        let primary_language: Option<str> = .None
-        if v.opt_field("primaryLanguage")? is .Some(pc) {
-            if pc.kind()? == .Object {
-                primary_language = pc.opt_str("name")?
-            }
-        }
-        let other_bytes: u64 = 0
-        if v.opt_field("languages")? is .Some(lgc) {
-            if lgc.kind()? == .Object {
-                other_bytes = lgc.opt_u64("totalSize")? ?? 0
-            }
+            .None => ("", "User")
         }
         metas.push(RepoMeta {
             name: canon,
-            owner: owner_login,
+            owner,
             owner_type,
-            description: v.opt_str("description")?,
-            stars: v.opt_u64("stargazerCount")? ?? 0,
-            forks: v.opt_u64("forkCount")? ?? 0,
-            created_at: v.opt_str("createdAt")? ?? "",
-            pushed_at: v.opt_str("pushedAt")? ?? "",
-            archived: v.opt_bool("isArchived")? ?? false,
-            license,
-            primary_language,
-            other_bytes,
+            description: v.description,
+            stars: v.stargazer_count ?? 0,
+            forks: v.fork_count ?? 0,
+            created_at: v.created_at ?? "",
+            pushed_at: v.pushed_at ?? "",
+            archived: v.is_archived ?? false,
+            license: match v.license_info { .Some(l) => l.spdx_id, .None => .None },
+            primary_language: match v.primary_language { .Some(p) => p.name, .None => .None },
+            other_bytes: match v.languages { .Some(l) => l.total_size ?? 0, .None => 0 },
             branch,
             oid,
         })
@@ -1950,158 +1735,79 @@ pub fn parse_graphql_batch(body: str, chunk: [str]) -> (Vec<RepoMeta>, Vec<str>)
     (metas, unavailable)
 }
 
-/// Parses the `--jq`-filtered `git/trees/{oid}?recursive=1` JSON output into a `TreeEntry`.
-pub fn parse_tree_response(stdout: [u8]) -> TreeEntry {
-    parse_tree_response_inner(stdout) catch {
-        std.json.Bad { .. } => TreeEntry {
-            status: "error",
-            files: [],
-            ignored: 0,
-            oversized: .None,
-            error: .Some("invalid json"),
-        }
-    }
+@derive(std.Json)
+priv struct RawTreeResp {
+    priv truncated: Option<bool>
+    priv src: Option<Vec<TreeFile>>
 }
 
-priv fn parse_tree_response_inner(stdout: [u8]) -> TreeEntry fails { std.json.Bad } {
-    let p = std.json.Pull.new(stdout)
-    p.enter_object()?
-    let truncated = false
+/// Parses the `--jq`-filtered `git/trees/{oid}?recursive=1` JSON output into a `TreeEntry`.
+pub fn parse_tree_response(stdout: [u8]) -> TreeEntry {
+    let raw = std.json.decode_bytes<RawTreeResp>(stdout) catch {
+        std.json.Bad { .. } => return TreeEntry.err("invalid json")
+    }
+    if raw.truncated ?? false {
+        return TreeEntry { status: "truncated", files: [], ignored: 0, oversized: .None, error: .None }
+    }
     let kept: Vec<TreeFile> = []
     let ignored: u64 = 0
     let oversized: u64 = 0
-    loop {
-        let .Some(fk) = p.next_field_key()? else { break }
-        if std.json.key_eq(fk, "truncated") {
-            if p.peek_kind()? == .Bool {
-                truncated = p.read_bool()?
-            } else {
-                p.skip_value()?
-            }
-        } else if std.json.key_eq(fk, "src") {
-            if p.peek_kind()? != .Array {
-                p.skip_value()?
-            } else {
-                p.enter_array()?
-                loop {
-                    let .Some(_) = p.next_elem_kind()? else { break }
-                    p.enter_array()?
-                    let fp = ""
-                    let fp_ok = false
-                    let sz: u64 = 0
-                    let sha = ""
-                    let ei: u64 = 0
-                    loop {
-                        let .Some(ek) = p.next_elem_kind()? else { break }
-                        if ei == 0 && ek == .Str {
-                            fp = p.read_str()?
-                            fp_ok = true
-                        } else if ei == 1 && ek == .Number {
-                            sz = p.read_u64()?
-                        } else if ei == 2 && ek == .Str {
-                            sha = p.read_str()?
-                        } else {
-                            p.skip_value()?
-                        }
-                        ei += 1
-                    }
-                    if !fp_ok || !is_valid_oid(sha) {
-                        continue
-                    }
-                    if classify_path(fp) is .None {
-                        ignored += 1
-                        continue
-                    }
-                    if sz > MAX_BLOB_BYTES {
-                        oversized += 1
-                        continue
-                    }
-                    kept.push(TreeFile { path: fp, size: sz, oid: sha })
-                }
-            }
+    for f in raw.src ?? [] {
+        if !is_valid_oid(f.oid) { continue }
+        if classify_path(f.path) is .None {
+            ignored += 1
+        } else if f.size > MAX_BLOB_BYTES {
+            oversized += 1
         } else {
-            p.skip_value()?
+            kept.push(TreeFile { path: f.path.clone(), size: f.size, oid: f.oid.clone() })
         }
-    }
-    if truncated {
-        return TreeEntry { status: "truncated", files: [], ignored: 0, oversized: .None, error: .None }
     }
     TreeEntry { status: "ok", files: kept, ignored, oversized: .Some(oversized), error: .None }
 }
 
 /// Parses `[first_starred_at, last_starred_at, length]` from the stargazers API.
 pub fn parse_star_page(stdout: str) -> Option<StarPage> {
-    parse_star_page_inner(stdout) catch { std.json.Bad { .. } => .None }
-}
-
-priv fn parse_star_page_inner(stdout: str) -> Option<StarPage> fails { std.json.Bad } {
-    let raw = std.bytes.of_str(stdout)
-    let p = std.json.Pull.new(raw)
-    p.enter_array()?
-    let first: Option<str> = .None
-    let last: Option<str> = .None
-    let count: u64 = 0
-    let idx: u64 = 0
-    loop {
-        let .Some(k) = p.next_elem_kind()? else { break }
-        if idx == 0 && k == .Str {
-            first = .Some(p.read_str()?)
-        } else if idx == 1 && k == .Str {
-            last = .Some(p.read_str()?)
-        } else if idx == 2 && k == .Number {
-            count = p.read_u64()?
-        } else {
-            p.skip_value()?
-        }
-        idx += 1
+    let bytes: [u8] = stdout
+    let parsed: Result<(Option<str>, Option<str>, u64), std.json.Bad> = try {
+        let at: u64 = 0
+        json_expect(bytes, mut at, .OpenList, "[")?
+        let first = std.Json.from_json_at<Option<str>>(bytes, mut at, 1)?
+        json_expect(bytes, mut at, .Comma, ",")?
+        let last = std.Json.from_json_at<Option<str>>(bytes, mut at, 1)?
+        json_expect(bytes, mut at, .Comma, ",")?
+        let count = std.Json.from_json_at<u64>(bytes, mut at, 1)?
+        json_expect(bytes, mut at, .CloseList, "]")?
+        (first, last, count)
     }
-    if idx != 3 || count == 0 {
-        return .None
-    }
-    let .Some(f) = first else { return .None }
-    if f.is_empty() {
-        return .None
-    }
-    let last_clean: Option<str> = match last {
+    let .Ok((first_opt, last_opt, count)) = parsed else { return .None }
+    let .Some(first) = first_opt else { return .None }
+    if count == 0 || first.is_empty() { return .None }
+    let last: Option<str> = match last_opt {
         .Some(l) => if l.is_empty() { .None } else { .Some(l) }
         .None => .None
     }
-    .Some(StarPage { first: f, last: last_clean, count })
+    .Some(StarPage { first, last, count })
+}
+
+@derive(std.Json)
+priv struct RawRelease {
+    priv tag: Option<str>
+    priv at: Option<str>
 }
 
 /// Parses and sorts non-draft release entries `[{tag, at}, ...]` ascending by `at`.
 pub fn parse_releases_response(stdout: str) -> Vec<core.ReleaseEntry> {
-    parse_releases_inner(stdout) catch { std.json.Bad { .. } => [] }
-}
-
-priv fn parse_releases_inner(stdout: str) -> Vec<core.ReleaseEntry> fails { std.json.Bad } {
-    let raw = std.bytes.of_str(stdout)
-    let p = std.json.Pull.new(raw)
-    p.enter_array()?
+    let raw = std.json.decode<Vec<Option<RawRelease>>>(stdout) catch {
+        std.json.Bad { .. } => return []
+    }
     let out: Vec<core.ReleaseEntry> = []
-    loop {
-        let .Some(k) = p.next_elem_kind()? else { break }
-        if k != .Object {
-            p.skip_value()?
-            continue
-        }
-        p.enter_object()?
-        let tag = ""
-        let at = ""
-        loop {
-            let .Some(fk) = p.next_field_key()? else { break }
-            let is_tag = std.json.key_eq(fk, "tag")
-            let is_at = !is_tag && std.json.key_eq(fk, "at")
-            if is_tag && p.peek_kind()? == .Str {
-                tag = p.read_str()?
-            } else if is_at && p.peek_kind()? == .Str {
-                at = p.read_str()?
-            } else {
-                p.skip_value()?
+    for item in raw {
+        if item is .Some(r) {
+            let tag = r.tag.clone() ?? ""
+            let at = r.at.clone() ?? ""
+            if !tag.is_empty() && !at.is_empty() {
+                out.push(core.ReleaseEntry { tag, at })
             }
-        }
-        if !tag.is_empty() && !at.is_empty() {
-            out.push(core.ReleaseEntry { tag, at })
         }
     }
     out.sort_by { a, b => std.text.cmp(a.at, b.at) }
