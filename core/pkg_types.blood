@@ -1,0 +1,922 @@
+namespace core
+
+/// Schema version for `blood-pkg-index/v1` JSON documents and API envelopes.
+pub const PKG_SCHEMA_VERSION: u64 = 1
+
+/// Wire format identifier for `index.json` and `data/packages.json`.
+pub const PKG_FORMAT: str = "blood-pkg-index/v1"
+
+/// Default page size for `/packages/` SSR and WASM pagination.
+pub const PKG_INITIAL_LIMIT: u64 = 60
+
+/// Additional rows loaded per "show more" click on `/packages/`.
+pub const PKG_PAGE_SIZE: u64 = 60
+
+/// Default `limit` for `/api/search`.
+pub const PKG_API_DEFAULT_LIMIT: u64 = 20
+
+/// Maximum `limit` allowed by `/api/search` (larger values clamp to this).
+pub const PKG_API_MAX_LIMIT: u64 = 200
+
+/// Canonical authority disclaimer embedded in `/index.json`, `/api/search`, `.md`, and `/packages/`.
+pub const PKG_AUTHORITY_NOTE: str = "caps: [] is a compile-time capability ceiling, not a security or OS sandbox. std.perf.now_ns() and dbg bypass it, callers can pass services through needs {}, omitted caps (caps_declared: false) leaves no local ceiling (Model B; external dependencies remain default-deny), and FFI or native code runs with full host process privileges."
+
+/// Note explaining `std.Unsafe` status (Blood has no Rust-style `unsafe` blocks).
+pub const PKG_UNSAFE_NOTE: str = "Blood has no unsafe keyword or unsafe blocks. unsafe_status tracks references to the std.Unsafe service, which only std, the compiler, and local packages declaring ffi may hold (Decision D4); fetched external dependencies and packages without ffi cannot hold std.Unsafe."
+
+/// Kind of an indexed Blood package or standard-library module.
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum PkgKind {
+    Std
+    Lib
+    Cli
+}
+
+/// Wire string for `PkgKind`.
+pub fn PkgKind.as_str(k: PkgKind) -> str {
+    match k {
+        .Std => "std"
+        .Lib => "lib"
+        .Cli => "cli"
+    }
+}
+
+/// Parses a `PkgKind` wire string.
+pub fn parse_pkg_kind(s: str) -> Option<PkgKind> {
+    match s {
+        "std" => .Some(.Std)
+        "lib" => .Some(.Lib)
+        "cli" => .Some(.Cli)
+        _ => .None
+    }
+}
+
+/// Provenance tier of an indexed package.
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum PkgTier {
+    Std
+    Official
+    Anomaly
+    Community
+}
+
+/// Wire string for `PkgTier`.
+pub fn PkgTier.as_str(t: PkgTier) -> str {
+    match t {
+        .Std => "std"
+        .Official => "official"
+        .Anomaly => "anomaly"
+        .Community => "community"
+    }
+}
+
+/// Parses a `PkgTier` wire string.
+pub fn parse_pkg_tier(s: str) -> Option<PkgTier> {
+    match s {
+        "std" => .Some(.Std)
+        "official" => .Some(.Official)
+        "anomaly" => .Some(.Anomaly)
+        "community" => .Some(.Community)
+        _ => .None
+    }
+}
+
+/// Distribution availability of an indexed package.
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum PkgAvail {
+    Builtin
+    Released
+    Dev
+    Tagged
+    Source
+}
+
+/// Wire string for `PkgAvail`.
+pub fn PkgAvail.as_str(a: PkgAvail) -> str {
+    match a {
+        .Builtin => "builtin"
+        .Released => "released"
+        .Dev => "dev"
+        .Tagged => "tagged"
+        .Source => "source"
+    }
+}
+
+/// Parses a `PkgAvail` wire string.
+pub fn parse_pkg_avail(s: str) -> Option<PkgAvail> {
+    match s {
+        "builtin" => .Some(.Builtin)
+        "released" => .Some(.Released)
+        "dev" => .Some(.Dev)
+        "tagged" => .Some(.Tagged)
+        "source" => .Some(.Source)
+        _ => .None
+    }
+}
+
+/// Maturity label from `pkg/README.md` (`(early)` vs standard).
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum PkgMaturity {
+    Standard
+    Early
+}
+
+/// Wire string for `PkgMaturity`.
+pub fn PkgMaturity.as_str(m: PkgMaturity) -> str {
+    match m {
+        .Standard => "standard"
+        .Early => "early"
+    }
+}
+
+/// Parses a `PkgMaturity` wire string.
+pub fn parse_pkg_maturity(s: str) -> Option<PkgMaturity> {
+    match s {
+        "standard" => .Some(.Standard)
+        "early" => .Some(.Early)
+        _ => .None
+    }
+}
+
+/// Whether a package references the `std.Unsafe` service.
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum UnsafeStatus {
+    None
+    Used
+    Unscanned
+}
+
+/// Wire string for `UnsafeStatus`.
+pub fn UnsafeStatus.as_str(u: UnsafeStatus) -> str {
+    match u {
+        .None => "none"
+        .Used => "used"
+        .Unscanned => "unscanned"
+    }
+}
+
+/// Parses an `UnsafeStatus` wire string.
+pub fn parse_unsafe_status(s: str) -> Option<UnsafeStatus> {
+    match s {
+        "none" => .Some(.None)
+        "used" => .Some(.Used)
+        "unscanned" => .Some(.Unscanned)
+        _ => .None
+    }
+}
+
+/// Evidence behind `unsafe_status`.
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum UnsafeBasis {
+    SourceScan
+    ManifestNoFfi
+    None
+}
+
+/// Wire string for `UnsafeBasis`.
+pub fn UnsafeBasis.as_str(b: UnsafeBasis) -> str {
+    match b {
+        .SourceScan => "source_scan"
+        .ManifestNoFfi => "manifest_no_ffi"
+        .None => "none"
+    }
+}
+
+/// Parses an `UnsafeBasis` wire string.
+pub fn parse_unsafe_basis(s: str) -> Option<UnsafeBasis> {
+    match s {
+        "source_scan" => .Some(.SourceScan)
+        "manifest_no_ffi" => .Some(.ManifestNoFfi)
+        "none" => .Some(.None)
+        _ => .None
+    }
+}
+
+/// Where a package's pinned `toolchain` version came from.
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum ToolchainSource {
+    Package
+    Workspace
+    Release
+    None
+}
+
+/// Wire string for `ToolchainSource`.
+pub fn ToolchainSource.as_str(s: ToolchainSource) -> str {
+    match s {
+        .Package => "package"
+        .Workspace => "workspace"
+        .Release => "release"
+        .None => "none"
+    }
+}
+
+/// Parses a `ToolchainSource` wire string.
+pub fn parse_toolchain_source(s: str) -> Option<ToolchainSource> {
+    match s {
+        "package" => .Some(.Package)
+        "workspace" => .Some(.Workspace)
+        "release" => .Some(.Release)
+        "none" => .Some(.None)
+        _ => .None
+    }
+}
+
+/// Sort order for `/api/search` and `/packages/`.
+@derive(Copy, Eq, std.Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum PkgSort {
+    Relevance
+    Stars
+    Updated
+    Name
+    Lines
+}
+
+/// Wire string for `PkgSort`.
+pub fn PkgSort.as_str(s: PkgSort) -> str {
+    match s {
+        .Relevance => "relevance"
+        .Stars => "stars"
+        .Updated => "updated"
+        .Name => "name"
+        .Lines => "lines"
+    }
+}
+
+/// Parses a `PkgSort` wire string.
+pub fn parse_pkg_sort(s: str) -> Option<PkgSort> {
+    match s {
+        "relevance" => .Some(.Relevance)
+        "stars" => .Some(.Stars)
+        "updated" => .Some(.Updated)
+        "name" => .Some(.Name)
+        "lines" => .Some(.Lines)
+        _ => .None
+    }
+}
+
+/// Detailed FFI breakdown for a package.
+@derive(Eq, std.Show, std.Json)
+pub struct PkgFfiDetail {
+    pub direct: bool = false
+    pub dep: bool = false
+    pub transitive: bool = false
+    pub c_sources: Vec<str> = []
+    pub libs: Vec<str> = []
+    pub frameworks: Vec<str> = []
+    pub symbols: Vec<str> = []
+    pub native_code: bool = false
+}
+
+/// One direct runtime dependency declared in `package.blood`.
+@derive(Eq, std.Show, std.Json)
+pub struct PkgDep {
+    pub name: str = ""
+    pub source: str = ""
+    pub caps: Vec<str> = []
+    pub allow_ffi: bool = false
+    pub allow_callbacks: Vec<str> = []
+}
+
+/// One transitive authority `Grant` (`via.len() >= 2`).
+@derive(Eq, std.Show, std.Json)
+pub struct PkgGrant {
+    pub via: Vec<str> = []
+    pub caps: Vec<str> = []
+    pub allow_ffi: bool = false
+    pub allow_callbacks: Vec<str> = []
+}
+
+/// Install commands and release metadata for a package.
+@derive(Eq, std.Show, std.Json)
+pub struct PkgInstall {
+    pub spec: str = ""
+    pub command_with_flags: str = ""
+    pub blood_install: str = ""
+    pub blood_install_status: str = ""
+    pub brew: str = ""
+    pub release_url: str = ""
+    pub release_version: str = ""
+    pub from_source: str = ""
+    pub inspect: str = ""
+    pub requires_grants: bool = false
+}
+
+/// One compact public API signature and optional single-line doc summary.
+@derive(Eq, std.Show, std.Json)
+pub struct PkgApiItem {
+    pub sig: str = ""
+    @std.Json(omit_empty: true)
+    pub doc: str = ""
+}
+
+/// One indexed package or `std` module in `blood-pkg-index/v1`.
+@derive(Eq, std.Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct PkgEntry {
+    pub id: str = ""
+    pub name: str = ""
+    pub kind: PkgKind = .Lib
+    pub tier: PkgTier = .Community
+    pub availability: PkgAvail = .Source
+    pub maturity: PkgMaturity = .Standard
+    pub category: str = ""
+    pub summary: str = ""
+    pub repo: str = ""
+    pub owner: str = ""
+    pub path: str = ""
+    pub commit: str = ""
+    @std.Json(rename: "ref")
+    pub git_ref: str = ""
+    pub latest_tag: Option<str> = .None
+    pub version: str = ""
+    pub toolchain: str = ""
+    pub toolchain_source: ToolchainSource = .None
+    pub toolchain_current: bool = false
+    pub entry: str = ""
+    pub license: Option<str> = .None
+    pub stars: u64 = 0
+    pub pushed_at: str = ""
+    pub archived: bool = false
+    pub primary: bool = true
+    pub repo_packages: u64 = 1
+    pub lines: u64 = 0
+    pub files: u64 = 0
+    pub caps_declared: bool = false
+    pub caps: Vec<str> = []
+    pub test_caps: Vec<str> = []
+    pub transitive_grants: Vec<PkgGrant> = []
+    pub allow_ffi: bool = false
+    pub ffi_detail: PkgFfiDetail = PkgFfiDetail {}
+    pub unsafe_status: UnsafeStatus = .Unscanned
+    pub unsafe_basis: UnsafeBasis = .None
+    pub unaudited_crypto: bool = false
+    pub deps: Vec<PkgDep> = []
+    pub prebuilt_targets: Vec<str> = []
+    pub install_cmd: str = ""
+    pub install: PkgInstall = PkgInstall {}
+    pub topics: Vec<str> = []
+    pub api_count: u64 = 0
+    pub docs_md_url: str = ""
+    pub repo_url: str = ""
+}
+
+/// Returns `true` when `p` explicitly declares `caps: []` and has no direct, dep, or transitive FFI.
+pub fn PkgEntry.is_pure(p: PkgEntry) -> bool {
+    p.caps_declared && p.caps.is_empty() && !p.allow_ffi
+}
+
+/// Returns `true` when `p` has a release tag or is built into / released with Blood.
+pub fn PkgEntry.is_tagged(p: PkgEntry) -> bool {
+    p.latest_tag.is_some() || p.availability == .Builtin || p.availability == .Released || p.availability == .Tagged
+}
+
+/// Endpoint URLs advertised in `/index.json`.
+@derive(Eq, std.Show, std.Json)
+pub struct PkgEndpoints {
+    pub index: str = "/index.json"
+    pub data_index: str = "/data/packages.json"
+    pub search: str = "/api/search"
+    pub info: str = "/api/info"
+    pub llms: str = "/packages/llms.txt"
+    pub llms_full: str = "/packages/llms-full.txt"
+    pub web: str = "/packages/"
+}
+
+/// Summary counts in `/index.json`.
+@derive(Eq, std.Show, std.Json)
+pub struct PkgCounts {
+    pub total: u64 = 0
+    pub primary: u64 = 0
+    pub repos: u64 = 0
+    @std.Json(rename: "std")
+    pub std_count: u64 = 0
+    pub official: u64 = 0
+    pub anomaly: u64 = 0
+    pub community: u64 = 0
+    pub libs: u64 = 0
+    pub clis: u64 = 0
+    pub no_ffi: u64 = 0
+    pub pure: u64 = 0
+    pub zero_unsafe: u64 = 0
+    pub tagged: u64 = 0
+    pub with_api: u64 = 0
+    pub skipped_mirrors: u64 = 0
+    pub skipped_members: u64 = 0
+}
+
+/// Root `blood-pkg-index/v1` document written to `/index.json` and `/data/packages.json`.
+@derive(Eq, std.Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct PkgIndex {
+    pub schema_version: u64
+    pub format: str
+    pub generated_at: str = ""
+    pub latest_toolchain: str = ""
+    pub core_repo: str = "anomalyco/blood"
+    pub core_commit: str = ""
+    pub core_release_tag: str = ""
+    pub authority_note: str
+    pub endpoints: PkgEndpoints = PkgEndpoints {}
+    pub counts: PkgCounts
+    pub packages: Vec<PkgEntry>
+}
+
+/// JSON response envelope for `GET /api/search`.
+@derive(Eq, std.Show, std.Json)
+pub struct PkgSearchResponse {
+    pub ok: bool = true
+    pub schema_version: u64 = PKG_SCHEMA_VERSION
+    pub generated_at: str = ""
+    pub latest_toolchain: str = ""
+    pub query: str = ""
+    pub total: u64 = 0
+    pub offset: u64 = 0
+    pub limit: u64 = PKG_API_DEFAULT_LIMIT
+    pub authority_note: str = PKG_AUTHORITY_NOTE
+    pub results: Vec<PkgEntry> = []
+}
+
+/// JSON response envelope for `GET /api/info`.
+@derive(Eq, std.Show, std.Json)
+pub struct PkgInfoResponse {
+    pub ok: bool = true
+    pub schema_version: u64 = PKG_SCHEMA_VERSION
+    pub generated_at: str = ""
+    pub package: PkgEntry = PkgEntry {}
+    pub api_signatures: Vec<str> = []
+    pub docs_md_url: str = ""
+}
+
+/// JSON error envelope for `/api/*`.
+@derive(Eq, std.Show, std.Json)
+pub struct PkgErrorResponse {
+    pub ok: bool = false
+    pub code: str = ""
+    pub error: str = ""
+}
+
+/// The 10 canonical Blood manifest capabilities in sorted order.
+pub fn all_caps() -> Vec<str> {
+    ["Clock", "Db", "Env", "Fs", "Net", "Process", "Random", "Scheduler", "Stdio", "Tty"]
+}
+
+/// Normalizes a capability name (case-insensitive, optional leading `.` or `Cap.`) to canonical form.
+pub fn canonical_cap(raw: str) -> Option<str> {
+    let t = raw.trim()
+    let stripped = if t.starts_with("Cap.") {
+        t[4..t.len()].clone()
+    } else if t.starts_with(".") {
+        t[1..t.len()].clone()
+    } else {
+        t.clone()
+    }
+    match std.text.ascii_lower_str(stripped) {
+        "clock" => .Some("Clock")
+        "db" => .Some("Db")
+        "env" => .Some("Env")
+        "fs" => .Some("Fs")
+        "net" => .Some("Net")
+        "process" => .Some("Process")
+        "random" => .Some("Random")
+        "scheduler" => .Some("Scheduler")
+        "stdio" => .Some("Stdio")
+        "tty" => .Some("Tty")
+        _ => .None
+    }
+}
+
+/// Sorts and deduplicates a `Vec<str>` in ascending byte order.
+pub fn sort_dedup_strs(move items: Vec<str>) -> Vec<str> {
+    if items.len() <= 1 {
+        return items
+    }
+    items.sort_by { a, b => std.text.cmp(a, b) }
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for s in items {
+        if out.is_empty() || out[out.len() - 1] != s {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+/// Returns `true` when `name` matches Blood's canonical package name (`[a-z][a-z0-9_-]*` dot-separated).
+pub fn is_valid_pkg_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 120 {
+        return false
+    }
+    let seg_start = true
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if seg_start {
+            if !(b >= 'a' && b <= 'z') { return false }
+            seg_start = false
+        } else if b == '.' {
+            seg_start = true
+        } else if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-') {
+            return false
+        }
+    }
+    !seg_start
+}
+
+/// Returns `true` when `s` is a safe unquoted POSIX shell token (no leading `-`, only `[A-Za-z0-9._/@:+-]`).
+pub fn is_safe_shell_token(s: str) -> bool {
+    if s.is_empty() || s.len() > 240 || s.byte(0) == '-' {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != '/' &&
+            b != '@' && b != ':' && b != '+' && b != '-'
+        {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when `tag` is both a valid Git ref name and safe as an unquoted shell token.
+pub fn is_safe_git_tag(tag: str) -> bool {
+    if tag.is_empty() || tag.len() > 128 || tag == "@" || tag.starts_with("-") {
+        return false
+    }
+    if tag.starts_with("/") || tag.ends_with("/") || tag.ends_with(".") {
+        return false
+    }
+    if tag.contains("..") || tag.contains("//") {
+        return false
+    }
+    for i in 0..tag.len() {
+        let b = tag.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' && b != '/' && b != '+' {
+            return false
+        }
+    }
+    for seg in tag.split("/") {
+        if seg.is_empty() || seg.starts_with(".") || seg.ends_with(".") || seg.ends_with(".lock") {
+            return false
+        }
+    }
+    true
+}
+
+/// Collapses runs of ASCII whitespace to a single space, strips ASCII control bytes, and trims (UTF-8-safe).
+pub fn collapse_ws(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let prev_sp = false
+    let len = s.len()
+    let i: u64 = 0
+    while i < len {
+        let b = s.byte(i)
+        if std.text.is_ascii_space(b) {
+            if !prev_sp && !out.is_empty() {
+                std.text.push_byte(mut out, ' ')
+                prev_sp = true
+            }
+            i += 1
+            continue
+        }
+        if b < ' ' || b == 127 {
+            i += 1
+            continue
+        }
+        if b < 128 {
+            std.text.push_byte(mut out, b)
+            i += 1
+        } else {
+            let j = i + 1
+            while j < len && s.byte(j) >= 128 { j += 1 }
+            out.push(s[i..j])
+            i = j
+        }
+        prev_sp = false
+    }
+    out.trim().clone()
+}
+
+/// Returns `true` when `sub` is a clean repo-relative package directory safe for URLs, filesystems, and shells.
+pub fn is_safe_subpath(sub: str) -> bool {
+    if sub.is_empty() {
+        return true
+    }
+    if sub.len() > 200 || sub.starts_with("/") || sub.ends_with("/") || sub.starts_with("-") {
+        return false
+    }
+    for seg in sub.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with(".") ||
+            std.text.ascii_lower_str(seg).ends_with(".md")
+        {
+            return false
+        }
+        for i in 0..seg.len() {
+            let b = seg.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn is_safe_repo_seg(seg: str) -> bool {
+    if seg.is_empty() || seg.len() > 100 {
+        return false
+    }
+    if seg.starts_with("-") || seg.starts_with(".") || seg.ends_with(".") || seg.contains("..") {
+        return false
+    }
+    if std.text.ascii_lower_str(seg).ends_with(".md") {
+        return false
+    }
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when `repo` is an exact, safe `owner/name` GitHub repository slug.
+pub fn is_safe_repo_slug(repo: str) -> bool {
+    let slash = repo.find("/") ?? repo.len()
+    if slash == 0 || slash + 1 >= repo.len() {
+        return false
+    }
+    let owner = repo[0..slash]
+    let name = repo[(slash + 1)..repo.len()]
+    if name.contains("/") {
+        return false
+    }
+    is_safe_repo_seg(owner) && is_safe_repo_seg(name)
+}
+
+/// Returns `true` when `entry` is a safe dotted Blood entry symbol (e.g. `bgrep.main`).
+pub fn is_safe_entry_symbol(entry: str) -> bool {
+    if entry.is_empty() || entry.len() > 160 {
+        return false
+    }
+    let seg_start = true
+    for i in 0..entry.len() {
+        let b = entry.byte(i)
+        if seg_start {
+            if !std.text.is_ascii_alpha(b) && b != '_' { return false }
+            seg_start = false
+        } else if b == '.' {
+            seg_start = true
+        } else if !std.text.is_ascii_alnum(b) && b != '_' {
+            return false
+        }
+    }
+    !seg_start
+}
+
+/// Returns `true` when a generated install command matches the strict ASCII allowlist.
+///
+/// Allows `[A-Za-z0-9._/@:+, -]`, plus `(` / `)` and space-delimited ` && ` only when `allow_compound` is `true`.
+pub fn is_safe_install_command(cmd: str, allow_compound: bool) -> bool {
+    if cmd.is_empty() {
+        return true
+    }
+    let len = cmd.len()
+    let i: u64 = 0
+    while i < len {
+        let b = cmd.byte(i)
+        if std.text.is_ascii_alnum(b) || b == ' ' || b == '.' || b == '_' || b == '/' ||
+            b == '@' || b == ':' || b == '+' || b == ',' || b == '-'
+        {
+            i += 1
+            continue
+        }
+        if allow_compound && (b == '(' || b == ')') {
+            i += 1
+            continue
+        }
+        if allow_compound && b == '&' {
+            if i > 0 && i + 2 < len &&
+                cmd.byte(i - 1) == ' ' && cmd.byte(i + 1) == '&' && cmd.byte(i + 2) == ' '
+            {
+                i += 2
+                continue
+            }
+            return false
+        }
+        return false
+    }
+    true
+}
+
+/// Returns `true` when `cmd` is empty or matches `blood map '<ns>.*' --docs` with a valid package name.
+pub fn is_safe_inspect_command(cmd: str) -> bool {
+    if cmd.is_empty() {
+        return true
+    }
+    let prefix = "blood map '"
+    let suffix = ".*' --docs"
+    if cmd.len() <= prefix.len() + suffix.len() {
+        return false
+    }
+    if !cmd.starts_with(prefix) || !cmd.ends_with(suffix) {
+        return false
+    }
+    let ns = cmd[prefix.len()..(cmd.len() - suffix.len())]
+    is_valid_pkg_name(ns)
+}
+
+/// Returns `true` when `url` is a printable-ASCII `https://` URL safe for Markdown links with no authority `@`.
+pub fn is_safe_https_url(url: str) -> bool {
+    let len = url.len()
+    if len <= 8 || len > 512 || !url.starts_with("https://") {
+        return false
+    }
+    let in_auth = true
+    for i in 8..len {
+        let b = url.byte(i)
+        if b < 0x21 || b > 0x7e {
+            return false
+        }
+        if b == '(' || b == ')' || b == '<' || b == '>' ||
+            b == '"' || b == '\'' || b == '`' || b == '\\' || b == '|'
+        {
+            return false
+        }
+        if in_auth {
+            if b == '/' || b == '?' || b == '#' {
+                if i == 8 { return false }
+                in_auth = false
+            } else if b == '@' {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Returns the `dist/`-relative Markdown path (e.g. `packages/http.md`) for a canonical package `id`.
+pub fn pkg_md_rel_path(id: str) -> Option<str> {
+    if id.is_empty() {
+        return .None
+    }
+    if id.starts_with("github:") {
+        let rest = id[7..id.len()]
+        let hash = rest.find("#") ?? rest.len()
+        let repo = rest[0..hash]
+        if !is_safe_repo_slug(repo) {
+            return .None
+        }
+        if hash < rest.len() {
+            let sub = rest[(hash + 1)..rest.len()]
+            if sub.is_empty() || !is_safe_subpath(sub) {
+                return .None
+            }
+            return .Some("packages/github/$repo/$sub.md")
+        }
+        return .Some("packages/github/$repo.md")
+    }
+    if id.starts_with("apps/") {
+        let tool = id[5..id.len()]
+        if tool.is_empty() || tool.contains("/") || !is_safe_subpath(tool) {
+            return .None
+        }
+        return .Some("packages/apps/$tool.md")
+    }
+    if id.contains("/") || !is_safe_subpath(id) {
+        return .None
+    }
+    let low = std.text.ascii_lower_str(id)
+    if low == "index" || low == "llms" || low == "llms-full" || low == "apps" || low == "github" {
+        return .None
+    }
+    .Some("packages/$id.md")
+}
+
+/// Computes `PkgCounts` from `packages`, preserving `skipped_mirrors` and `skipped_members`.
+pub fn compute_pkg_counts(packages: [PkgEntry], skipped_mirrors: u64, skipped_members: u64) -> PkgCounts {
+    let c = PkgCounts {
+        total: packages.len(),
+        skipped_mirrors,
+        skipped_members,
+    }
+    let repos: Set<str> = Set.new()
+    for p in packages {
+        if p.primary { c.primary += 1 }
+        if !p.repo.is_empty() {
+            let _ = repos.insert(std.text.ascii_lower_str(p.repo))
+        }
+        match p.tier {
+            .Std => c.std_count += 1
+            .Official => c.official += 1
+            .Anomaly => c.anomaly += 1
+            .Community => c.community += 1
+        }
+        match p.kind {
+            .Std => {}
+            .Lib => c.libs += 1
+            .Cli => c.clis += 1
+        }
+        if !p.allow_ffi { c.no_ffi += 1 }
+        if p.is_pure() { c.pure += 1 }
+        if p.unsafe_status == .None { c.zero_unsafe += 1 }
+        if p.is_tagged() { c.tagged += 1 }
+        if p.api_count > 0 { c.with_api += 1 }
+    }
+    c.repos = repos.len()
+    c
+}
+
+/// Returns a copy of `index` with `endpoints` and every `docs_md_url` rooted at `site.base`.
+pub fn prefix_pkg_index(index: PkgIndex, site: SiteUrl) -> PkgIndex {
+    let out = index.clone()
+    out.endpoints = PkgEndpoints {
+        index: site.path("/index.json"),
+        data_index: site.path("/data/packages.json"),
+        search: site.path("/api/search"),
+        info: site.path("/api/info"),
+        llms: site.path("/packages/llms.txt"),
+        llms_full: site.path("/packages/llms-full.txt"),
+        web: site.path("/packages/"),
+    }
+    for i in 0..out.packages.len() {
+        let p = out.packages[i]
+        if pkg_md_rel_path(p.id) is .Some(rel) {
+            out.packages[i].docs_md_url = site.path("/$rel")
+        } else if !site.base.is_empty() && p.docs_md_url.starts_with("/") && !p.docs_md_url.starts_with("${site.base}/") {
+            out.packages[i].docs_md_url = site.path(p.docs_md_url)
+        }
+    }
+    out
+}
+
+/// Strips heavy detail arrays unused by the browser `/packages/` client while keeping `PkgIndex` shape.
+pub fn slim_pkg_index_for_client(index: PkgIndex) -> PkgIndex {
+    let pkgs: Vec<PkgEntry> = Vec.with_capacity(index.packages.len())
+    for p in index.packages {
+        let q = p.clone()
+        q.test_caps = []
+        q.deps = []
+        q.transitive_grants = []
+        q.prebuilt_targets = []
+        q.ffi_detail.c_sources = []
+        q.ffi_detail.libs = []
+        q.ffi_detail.frameworks = []
+        q.ffi_detail.symbols = []
+        q.install.from_source = ""
+        q.install.release_url = ""
+        pkgs.push(q)
+    }
+    PkgIndex {
+        schema_version: index.schema_version,
+        format: index.format.clone(),
+        generated_at: index.generated_at.clone(),
+        latest_toolchain: index.latest_toolchain.clone(),
+        core_repo: index.core_repo.clone(),
+        core_commit: index.core_commit.clone(),
+        core_release_tag: index.core_release_tag.clone(),
+        authority_note: "",
+        endpoints: index.endpoints.clone(),
+        counts: index.counts.clone(),
+        packages: pkgs,
+    }
+}
+
+/// Returns sorted distinct non-empty category labels present in `packages`.
+pub fn pkg_categories(packages: [PkgEntry]) -> Vec<str> {
+    let cats: Vec<str> = []
+    for p in packages {
+        if !p.category.is_empty() {
+            cats.push(p.category.clone())
+        }
+    }
+    sort_dedup_strs(move cats)
+}
+
+/// Parses an unsigned ASCII base-10 integer with overflow checking.
+pub fn parse_u64_ascii(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0
+    let max_div: u64 = 1_844_674_407_370_955_161
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if acc > max_div || (acc == max_div && d > 5) {
+            return .None
+        }
+        acc = acc * 10 + d
+    }
+    .Some(acc)
+}

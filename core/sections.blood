@@ -58,6 +58,11 @@ pub fn digits(count: str) -> Vec<Child> {
 
 /// Renders the `<header class="bs-hero">` section, prefixing data links with `base`.
 pub fn hero(d: Data, base: str) -> Node {
+    hero_with_packages(d, base, false)
+}
+
+/// Renders the `<header class="bs-hero">` section, optionally linking to `/packages/`.
+pub fn hero_with_packages(d: Data, base: str, has_packages: bool) -> Node {
     let t = d.totals
     let hl = headline(d, .Lines)
     let raw_lines = "${t.lines}"
@@ -120,11 +125,16 @@ pub fn hero(d: Data, base: str) -> Node {
         ], move headline_children)),
         el(h("div", [attr("class", "hero-actions")], [
             el(choices("metric", "Count", "lines", m_opts.view_of(), "headline")),
-            el(h("nav", [attr("class", "links"), attr("aria-label", "Source and data")], [
-                el(h("a", move gh_attrs, [txt("GitHub "), el(arrow_icon())])),
-                el(h("a", [attr("href", csv)], [txt("CSV")])),
-                el(h("a", [attr("href", json)], [txt("JSON")])),
-            ])),
+            el(h("nav", [attr("class", "links"), attr("aria-label", "Source and data")], {
+                let nav_items: Vec<Child> = []
+                if has_packages {
+                    nav_items.push(el(h("a", [attr("href", "$base/packages/")], [txt("Packages")])))
+                }
+                nav_items.push(el(h("a", move gh_attrs, [txt("GitHub "), el(arrow_icon())])))
+                nav_items.push(el(h("a", [attr("href", csv)], [txt("CSV")])))
+                nav_items.push(el(h("a", [attr("href", json)], [txt("JSON")])))
+                nav_items
+            })),
         ])),
     ])
 }

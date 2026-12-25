@@ -15,6 +15,7 @@ pub const OP_FOCUS: u8 = 11
 pub const OP_FOCUS_ROW_LINK: u8 = 12
 pub const OP_BLUR: u8 = 13
 pub const OP_SCROLL_IF_OFFSCREEN: u8 = 14
+pub const OP_COPY: u8 = 15
 
 /// `OP_FOCUS` bit flags.
 pub const FOCUS_PREVENT_SCROLL: u8 = 1
@@ -27,6 +28,7 @@ pub const EV_CHANGE_SORT: u32 = 3
 pub const EV_POINTER_OUT: u32 = 4
 pub const EV_KEYDOWN: u32 = 5
 pub const EV_HASHCHANGE: u32 = 6
+pub const EV_CHANGE_SELECT: u32 = 7
 
 /// Pure interactive client state machine (compiled to `wasm32` and tested natively).
 pub struct App {
@@ -139,6 +141,11 @@ priv fn op_scroll_if_offscreen(mut t: Tape, sel: str, margin: u32) {
     t.push_u8(OP_SCROLL_IF_OFFSCREEN)
     t.push_str(sel)
     t.push_u32(margin)
+}
+
+priv fn op_copy(mut t: Tape, text: str) {
+    t.push_u8(OP_COPY)
+    t.push_str(text)
 }
 
 priv fn parse_metric(s: str) -> Option<Metric> {

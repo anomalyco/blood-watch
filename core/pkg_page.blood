@@ -1,0 +1,1012 @@
+namespace core
+
+/// Page `<title>` for `/packages/index.html`.
+pub const PKG_TITLE: str = "Blood Packages: GitHub-backed package directory"
+
+priv fn pkg_tier_options() -> Vec<(str, str)> {
+    [
+        ("all", "all"),
+        ("official", "official"),
+        ("std", "std"),
+        ("anomaly", "anomaly"),
+        ("community", "community"),
+    ]
+}
+
+priv fn pkg_kind_options() -> Vec<(str, str)> {
+    [
+        ("all", "all kinds"),
+        ("lib", "lib"),
+        ("cli", "cli"),
+        ("std", "std"),
+    ]
+}
+
+priv fn pkg_sort_options() -> Vec<(str, str)> {
+    [
+        ("relevance", "relevance"),
+        ("stars", "stars"),
+        ("updated", "updated"),
+        ("name", "name"),
+        ("lines", "lines"),
+    ]
+}
+
+priv fn pkg_badge(label: str, tone: str, title: str) -> Child {
+    let cls = if tone.is_empty() { "pkg-tag" } else { "pkg-tag $tone" }
+    let attrs: Vec<Attr> = [attr("class", cls)]
+    if !title.is_empty() {
+        attrs.push(attr("title", title))
+    }
+    el(h("span", move attrs, [txt(label)]))
+}
+
+priv fn pkg_toggle(id: str, label: str, title: str, pressed: bool) -> Child {
+    el(h("button", [
+        attr("type", "button"),
+        attr("class", "pkg-toggle"),
+        attr("id", id),
+        attr("aria-pressed", if pressed { "true" } else { "false" }),
+        attr("title", title),
+    ], [txt(label)]))
+}
+
+priv fn pkg_short_date(iso: str) -> str {
+    if iso.len() >= 10 {
+        fmt_day(iso)
+    } else {
+        ""
+    }
+}
+
+priv struct CopyBtn {
+    id: str
+    part: str
+    value: str
+    label: str
+    aria: str
+}
+
+priv fn pkg_copy_btn(b: CopyBtn) -> Child {
+    el(h("button", [
+        attr("type", "button"),
+        attr("class", "pkg-copy"),
+        attr("id", b.id),
+        attr("data-part", b.part),
+        attr("data-value", b.value),
+        attr("aria-label", b.aria),
+    ], [txt(b.label)]))
+}
+
+/// Renders one package card in the `/packages/` directory.
+pub fn render_pkg_card(p: PkgEntry, idx: u64, release_tag: str) -> Node {
+    let rel_tag = if release_tag.is_empty() { "latest release" } else { release_tag.clone() }
+    let repo_attrs: Vec<Attr> = [attr("href", p.repo_url), attr("class", "pkg-title")]
+    push_external(mut repo_attrs)
+
+    let title_text: Vec<Child> = []
+    if p.tier == .Community || p.tier == .Anomaly {
+        title_text.push(el_txt("span", "owner", "${p.owner}/"))
+        let tail = repo_tail(p.repo)
+        if p.path.is_empty() {
+            title_text.push(txt(tail))
+        } else {
+            title_text.push(txt(tail))
+            title_text.push(el_txt("span", "pkg-sub", "#${p.path}"))
+        }
+    } else {
+        title_text.push(txt(p.id))
+    }
+    let title_children: Vec<Child> = [
+        el(h("span", [attr("class", "pkg-title-text")], move title_text)),
+        el(arrow_icon()),
+    ]
+
+    let head_left: Vec<Child> = [el(h("a", move repo_attrs, move title_children))]
+    if (p.tier == .Community || p.tier == .Anomaly) && p.name != repo_tail(p.repo) && !p.name.is_empty() {
+        head_left.push(el_txt("span", "pkg-alias", p.name))
+    }
+    if p.tier == .Official {
+        head_left.push(pkg_badge(if p.kind == .Cli { "official cli" } else { "official" }, "is-accent", "First-party package in anomalyco/blood"))
+    } else if p.tier == .Std {
+        head_left.push(pkg_badge("std", "is-accent", "Built into the Blood standard library"))
+    } else if p.tier == .Anomaly {
+        head_left.push(pkg_badge(if p.kind == .Cli { "anomaly cli" } else { "anomaly" }, "is-silver", "Public anomalyco repository"))
+    } else if p.kind == .Cli {
+        head_left.push(pkg_badge("cli", "", "Executable package (declares entry)"))
+    }
+    if p.availability == .Dev {
+        head_left.push(pkg_badge("dev only", "is-warn", "On dev branch only; not yet in $rel_tag"))
+    }
+    if p.maturity == .Early {
+        head_left.push(pkg_badge("early", "", "Marked early in pkg/README.md; expect changes"))
+    }
+    if p.unaudited_crypto {
+        head_left.push(pkg_badge("unaudited crypto", "is-warn", "Early pre-alpha, unaudited cryptography/TLS; do not use in production"))
+    }
+    if p.archived {
+        head_left.push(pkg_badge("archived", "", "Upstream GitHub repository is archived"))
+    }
+
+    let md_label = if p.api_count > 0 { "${fmt_u64(p.api_count)} api · .md" } else { ".md" }
+    let head_right = h("a", [
+        attr("class", "pkg-md-link"),
+        attr("href", p.docs_md_url),
+        attr("title", "Plain Markdown sheet with install commands and public API signatures"),
+    ], [txt(md_label)])
+
+    // Capability / authority badges (never claim caps: [] is a sandbox).
+    let badges: Vec<Child> = []
+    let unsafe_label = fmt_pkg_unsafe(p)
+    match p.unsafe_status {
+        .None => {
+            let tip = if p.unsafe_basis == .SourceScan {
+                "All non-test .blood files scanned; zero std.Unsafe references"
+            } else {
+                "No ffi declared; compiler forbids holding std.Unsafe (Decision D4)"
+            }
+            badges.push(pkg_badge(unsafe_label, "is-ok", tip))
+        }
+        .Used => badges.push(pkg_badge(unsafe_label, "is-warn", "References std.Unsafe in non-test .blood source"))
+        .Unscanned => {
+            let tip = if p.tier == .Std {
+                "Standard library; not all non-test .blood files were scanned"
+            } else if p.ffi_detail.direct {
+                "Declares ffi; not all non-test .blood files were scanned"
+            } else {
+                "Not all non-test .blood files were scanned"
+            }
+            badges.push(pkg_badge(unsafe_label, "", tip))
+        }
+    }
+    let ffi_label = fmt_pkg_ffi(p)
+    if !p.allow_ffi {
+        badges.push(pkg_badge(ffi_label, "is-ok", "No direct, dependency, or transitive FFI declared"))
+    } else if p.ffi_detail.direct {
+        let tip = if p.ffi_detail.native_code {
+            "Declares ffi with C/ObjC sources, native libs, or frameworks (runs with host process privileges)"
+        } else {
+            "Declares ffi without bundled C sources or extra libs (e.g. OS libc or @indirect symbols)"
+        }
+        badges.push(pkg_badge(ffi_label, "is-warn", tip))
+    } else if p.ffi_detail.dep {
+        badges.push(pkg_badge(ffi_label, "is-warn", "Direct dependency granted allow_ffi: true"))
+    } else {
+        badges.push(pkg_badge(ffi_label, "is-warn", "Transitive dependency uses FFI"))
+    }
+
+    let caps_label = fmt_pkg_caps(p)
+    if p.tier == .Std {
+        badges.push(pkg_badge(caps_label, "", "Standard library; individual functions declare needs { ... }"))
+    } else if !p.caps_declared {
+        badges.push(pkg_badge(caps_label, "", "No local manifest ceiling (Model B); external deps remain default-deny"))
+    } else if p.caps.is_empty() {
+        badges.push(pkg_badge(caps_label, "is-ok", "Empty compile-time capability ceiling (not a security sandbox)"))
+    } else {
+        badges.push(pkg_badge(caps_label, "is-caps", "Declared compile-time capability ceiling (not a security sandbox)"))
+    }
+
+    if !p.toolchain.is_empty() {
+        let tc_tone = if p.toolchain_current { "is-silver" } else { "" }
+        badges.push(pkg_badge("blood ${p.toolchain}", tc_tone, "Pinned toolchain (${p.toolchain_source.as_str()})"))
+    } else {
+        badges.push(pkg_badge("tc: unpinned", "", "No toolchain field in package.blood or workspace.blood"))
+    }
+
+    let body: Vec<Child> = [
+        el(h("div", [attr("class", "pkg-head")], [
+            el(h("div", [attr("class", "pkg-head-left")], move head_left)),
+            el(move head_right),
+        ])),
+    ]
+
+    if !p.summary.is_empty() {
+        body.push(el(h("p", [attr("class", "pkg-summary"), attr("dir", "auto")], [txt(p.summary)])))
+    }
+
+    body.push(el(h("div", [attr("class", "pkg-badges")], move badges)))
+
+    // Copy-paste install line.
+    let cmd_text = if p.kind == .Std {
+        if p.install.inspect.is_empty() { "built-in" } else { p.install.inspect.clone() }
+    } else {
+        p.install_cmd.clone()
+    }
+    if !cmd_text.is_empty() {
+        let cmd_children: Vec<Child> = [
+            el(h("code", [attr("class", "pkg-cmd-text")], [txt(cmd_text)])),
+        ]
+        if cmd_text != "built-in" {
+            let idx_s = "$idx"
+            cmd_children.push(pkg_copy_btn(CopyBtn { id: "cp-$idx", part: "copy", value: idx_s, label: "copy", aria: "Copy command for ${p.id}" }))
+            if !p.install.command_with_flags.is_empty() && p.install.command_with_flags != p.install_cmd {
+                cmd_children.push(pkg_copy_btn(CopyBtn { id: "cpf-$idx", part: "copy-flags", value: "$idx", label: "+flags", aria: "Copy command with authority flags for ${p.id}" }))
+            }
+        }
+        body.push(el(h("div", [attr("class", "pkg-cmd")], move cmd_children)))
+    } else if p.kind == .Lib && p.commit.len() == 64 {
+        body.push(el(h("p", [attr("class", "pkg-planned")], [
+            txt("SHA-256 git repo (not yet supported by blood pkg add in $rel_tag)"),
+        ])))
+    }
+
+    if !p.install.blood_install.is_empty() {
+        let st = if p.install.blood_install_status.is_empty() { "planned" } else { p.install.blood_install_status.clone() }
+        body.push(el(h("p", [attr("class", "pkg-planned")], [
+            txt("$st (not in $rel_tag): "),
+            el(h("code", [], [txt(p.install.blood_install)])),
+        ])))
+    }
+
+    // Compact metadata footer.
+    let meta_items: Vec<str> = []
+    if !p.category.is_empty() { meta_items.push(p.category.clone()) }
+    if p.latest_tag is .Some(tag) {
+        meta_items.push(tag.clone())
+    } else if !p.git_ref.is_empty() {
+        meta_items.push(fmt_short_ref(p.git_ref))
+    }
+    if !p.version.is_empty() && p.tier != .Std && (p.latest_tag.is_none() || p.kind == .Cli) {
+        let ver_label = if p.version.starts_with("v") || p.version.starts_with("V") {
+            p.version.clone()
+        } else {
+            "v${p.version}"
+        }
+        let dup = match p.latest_tag {
+            .Some(tag) => tag == ver_label || tag == p.version
+            .None => false
+        }
+        if !dup {
+            meta_items.push(ver_label)
+        }
+    }
+    if p.license is .Some(lic) { meta_items.push(lic.clone()) }
+    if p.tier == .Community || p.tier == .Anomaly {
+        meta_items.push(quantity(p.stars, "star"))
+    }
+    if p.lines > 0 { meta_items.push(quantity(p.lines, "line")) }
+    let dt = pkg_short_date(p.pushed_at)
+    if !dt.is_empty() && (p.tier == .Community || p.tier == .Anomaly) {
+        meta_items.push(dt)
+    }
+    if p.primary && p.repo_packages > 1 && (p.tier == .Community || p.tier == .Anomaly) {
+        meta_items.push("${p.repo_packages} pkgs in repo")
+    }
+    if p.install.requires_grants && p.kind == .Lib {
+        meta_items.push("grants required")
+    }
+    if !meta_items.is_empty() {
+        body.push(el(h("p", [attr("class", "pkg-meta")], [txt(std.text.join(meta_items, " · "))])))
+    }
+
+    h("article", [attr("class", "pkg-card")], move body)
+}
+
+priv fn pkg_count_label(matched: u64, total: u64) -> str {
+    if matched == total {
+        quantity(matched, "package")
+    } else {
+        "${fmt_u64(matched)} of ${fmt_u64(total)} packages"
+    }
+}
+
+priv fn pkg_pagination(shown: u64, total: u64) -> Vec<Node> {
+    if total == 0 {
+        return [
+            h("p", [], [txt("no matching packages.")]),
+            h_id_txt("button", "reset", "clear filters"),
+        ]
+    }
+    let out: Vec<Node> = [
+        h("span", [], [txt("showing ${fmt_u64(shown)} of ${fmt_u64(total)}")]),
+    ]
+    if shown < total {
+        let rem = total - shown
+        let label = if rem > PKG_PAGE_SIZE { "show $PKG_PAGE_SIZE more" } else { "show all ${fmt_u64(total)}" }
+        out.push(h_id_txt("button", "more", label))
+    }
+    out
+}
+
+priv fn pkg_corner(index: PkgIndex, site: SiteUrl) -> Node {
+    let hm = if index.generated_at.len() >= 16 &&
+        index.generated_at.is_char_boundary(11) &&
+        index.generated_at.is_char_boundary(16)
+    {
+        index.generated_at[11..16].clone()
+    } else {
+        "00:00"
+    }
+    let lang_attrs: Vec<Attr> = [attr("href", LANGUAGE_URL)]
+    push_external(mut lang_attrs)
+    h("div", [attr("class", "bs-corner")], [
+        el(h("time", [attr("datetime", index.generated_at), attr("title", index.generated_at)], [
+            el(h("span", [], [txt("updated ")])),
+            txt("${fmt_day(index.generated_at)}, $hm UTC"),
+        ])),
+        el(h("a", [attr("href", site.path("/"))], [txt("watch")])),
+        el(h("a", move lang_attrs, [txt("blood-lang.org "), el(arrow_icon())])),
+    ])
+}
+
+priv fn pkg_agent_snippet(key: str) -> str {
+    let env_ref = r#"${BLOOD_INDEX_URL}"#
+    match key {
+        "search" => "curl -sS \"$env_ref/api/search?q=http&no_ffi=1&format=md\""
+        _ => ""
+    }
+}
+
+priv fn pkg_footer(index: PkgIndex, site: SiteUrl) -> Node {
+    let lang_attrs: Vec<Attr> = [attr("href", LANGUAGE_URL)]
+    push_external(mut lang_attrs)
+    let gh_attrs: Vec<Attr> = [attr("href", "https://github.com/${index.core_repo}")]
+    push_external(mut gh_attrs)
+    h("footer", [attr("class", "bs-footer")], [
+        el(h("a", [
+            attr("class", "bs-sig-link"),
+            attr("href", "https://anoma.ly"),
+            attr("aria-label", "Anomaly"),
+        ], [
+            el(h("span", [attr("class", "bs-sig-mark"), attr("aria-hidden", "true")], [])),
+        ])),
+        el(h("p", [attr("class", "bs-colophon")], [
+            txt("©2026 "),
+            el(h("a", [attr("href", "https://anoma.ly")], [txt("anomaly")])),
+            txt(" · "),
+            el(h("a", [attr("href", site.path("/"))], [txt("watch")])),
+            txt(" · "),
+            el(h("a", move lang_attrs, [txt("blood-lang.org")])),
+            txt(" · "),
+            el(h("a", move gh_attrs, [txt("github")])),
+            txt(" · "),
+            el(h("a", [attr("href", index.endpoints.index)], [txt("index.json")])),
+            txt(" · "),
+            el(h("a", [attr("href", index.endpoints.llms)], [txt("llms.txt")])),
+            txt(" · "),
+            el(h("a", [attr("href", index.endpoints.llms_full)], [txt("llms-full.txt")])),
+        ])),
+    ])
+}
+
+/// Renders the complete prerendered `/packages/index.html` (dark mode, works without JS).
+pub fn render_packages_page(index: PkgIndex, site: SiteUrl, css: str, boot_src: str, wasm_src: str) -> str {
+    let c = index.counts
+    let count_str = fmt_u64(c.total)
+    let raw_digits = "${c.total}"
+    let commas = (count_str.len() - raw_digits.len()).to_f64()
+    let width = count_str.len().to_f64() * 0.545 - commas * 0.21
+    let fit = fmt_fixed(99.0 / (if width < 2.5 { 2.5 } else { width }), 3)
+
+    let ex_idx: Option<u64> = match resolve_pkg_id(index, "http") {
+        .Some(i) => .Some(i)
+        .None => if !index.packages.is_empty() { .Some(0) } else { .None }
+    }
+    let ex_id = match ex_idx {
+        .Some(i) => index.packages[i].id.clone()
+        .None => "http"
+    }
+    let info_pairs: Vec<(str, str)> = [("id", ex_id)]
+    let info_qs = encode_query(info_pairs.view_of())
+    let agent_links: Vec<Child> = [
+        el(h("a", [attr("href", safe_url(index.endpoints.index))], [txt("index.json")])),
+        el(h("a", [attr("href", safe_url(index.endpoints.llms))], [txt("llms.txt")])),
+        el(h("a", [attr("href", safe_url(index.endpoints.llms_full))], [txt("llms-full.txt")])),
+        el(h("a", [
+            attr("href", safe_url("${index.endpoints.search}?q=http&limit=5")),
+            attr("title", "Live endpoint (blood-watch serve)"),
+        ], [txt("/api/search")])),
+        el(h("a", [
+            attr("href", safe_url("${index.endpoints.info}?$info_qs")),
+            attr("title", "Live endpoint (blood-watch serve)"),
+        ], [txt("/api/info")])),
+    ]
+    if ex_idx is .Some(i) {
+        let ex = index.packages[i]
+        let ex_href = if !ex.docs_md_url.is_empty() {
+            ex.docs_md_url.clone()
+        } else if pkg_md_rel_path(ex.id) is .Some(rel) {
+            site.path("/$rel")
+        } else {
+            ""
+        }
+        if !ex_href.is_empty() {
+            let ex_label = if ex.name.is_empty() { "${ex.id}.md" } else { "${ex.name}.md" }
+            agent_links.push(el(h("a", [attr("href", safe_url(ex_href))], [txt(ex_label)])))
+        }
+    }
+
+    let hero_node = h("header", [attr("class", "bs-hero pkg-hero")], [
+        el(brand(site.base)),
+        el(h("div", [attr("id", "headline")], [
+            el(h("h1", [], [
+                el(h("span", [attr("id", "hero-count"), attr("class", "pkg-hero-count"), attr("style", "--fit:${fit}cqi")], move digits(count_str))),
+                txt(" "),
+                el(h("span", [attr("class", "bs-hero-lead")], [
+                    txt("Blood packages indexed from GitHub across "),
+                    el(stamp("${fmt_u64(c.repos)} public repos")),
+                    txt(". No central registry."),
+                ])),
+            ])),
+            el(h("p", [attr("class", "facts")], [
+                el(h("span", [], [txt("${fmt_u64(c.std_count)} std")])),
+                el(h("span", [], [txt("${fmt_u64(c.official)} official")])),
+                el(h("span", [], [txt("${fmt_u64(c.anomaly)} anomaly")])),
+                el(h("span", [], [txt("${fmt_u64(c.community)} community")])),
+                el(h("span", [], [txt("${fmt_u64(c.no_ffi)} no FFI")])),
+                el(h("span", [], [txt("${fmt_u64(c.pure)} pure")])),
+            ])),
+            el(h("p", [attr("class", "scope")], [
+                txt("Agent-first, no-JS index ("),
+                el(h("code", [], [txt(PKG_FORMAT)])),
+                txt("). Latest toolchain "),
+                el(h("code", [], [txt(index.latest_toolchain)])),
+                txt(". "),
+                el(h("a", [attr("href", "#authority")], [txt("caps: [] is not a sandbox.")])),
+            ])),
+        ])),
+        el(h("div", [attr("class", "pkg-agent-strip"), attr("aria-label", "Agent endpoints")], [
+            el(h("div", [attr("class", "links")], move agent_links)),
+            el(h("p", [attr("class", "pkg-meta")], [txt("/api/search and /api/info (live on blood-watch serve); static files work on any host.")])),
+            el(h("div", [attr("class", "pkg-cmd pkg-agent-cmd")], [
+                el(h("code", [attr("class", "pkg-cmd-text")], [txt(pkg_agent_snippet("search"))])),
+                pkg_copy_btn(CopyBtn { id: "cp-agent-search", part: "copy-agent", value: "search", label: "copy", aria: "Copy curl search example" }),
+            ])),
+        ])),
+    ])
+
+    let default_q = PkgQuery {}
+    let idxs = search_packages(index, default_q)
+    let shown = std.num.min(idxs.len(), PKG_INITIAL_LIMIT)
+    let cards: Vec<Child> = Vec.with_capacity(shown)
+    for i in 0..shown {
+        let pi = idxs[i]
+        cards.push(el(render_pkg_card(index.packages[pi], pi, index.core_release_tag)))
+    }
+    let page_nodes = pkg_pagination(shown, idxs.len())
+    let page_children: Vec<Child> = Vec.with_capacity(page_nodes.len())
+    for n in move page_nodes {
+        page_children.push(el(move n))
+    }
+
+    let cats = pkg_categories(index.packages.view_of())
+    let cat_opts: Vec<Child> = Vec.with_capacity(cats.len() + 1)
+    cat_opts.push(el(h("option", [attr("value", "")], [txt("all categories")])))
+    for cat in cats {
+        cat_opts.push(el(h("option", [attr("value", cat)], [txt(cat)])))
+    }
+
+    let s_opts = pkg_sort_options()
+    let sort_children: Vec<Child> = Vec.with_capacity(s_opts.len())
+    for opt in s_opts {
+        sort_children.push(el(h("option", [attr("value", opt.0)], [txt(opt.1)])))
+    }
+
+    let tier_opts = pkg_tier_options()
+    let kind_opts = pkg_kind_options()
+    let tc_label = if index.latest_toolchain.is_empty() { "latest tc" } else { "blood ${index.latest_toolchain}" }
+
+    let dir_section = h("section", [
+        attr("class", "bs-band"),
+        attr("id", "packages"),
+        attr("aria-labelledby", "pkg-dir-heading"),
+        attr("tabindex", "-1"),
+    ], [
+        el(h("div", [attr("class", "bs-rail")], [
+            el(h("h2", [attr("id", "pkg-dir-heading")], [txt("Directory")])),
+            el(h("p", [], [
+                el(h("span", [attr("id", "count"), attr("aria-live", "polite")], [txt(pkg_count_label(idxs.len(), index.packages.len()))])),
+                txt(". browsing shows one primary package per repo; typing a query or toggling all members includes workspace members."),
+            ])),
+            el(h("div", [attr("class", "links")], [
+                el(h("a", [attr("href", index.endpoints.index)], [txt("index.json")])),
+                el(h("a", [attr("href", index.endpoints.llms)], [txt("llms.txt")])),
+                el(h("a", [attr("href", site.path("/"))], [txt("← watch")])),
+            ])),
+        ])),
+        el(h("div", [attr("class", "bs-body")], [
+            el(h("div", [attr("class", "find")], [
+                el(h("svg", [
+                    attr("width", "16"),
+                    attr("height", "16"),
+                    attr("viewBox", "0 0 16 16"),
+                    attr("fill", "none"),
+                    attr("stroke", "currentColor"),
+                    attr("stroke-width", "1.5"),
+                    attr("aria-hidden", "true"),
+                ], [
+                    el(h("circle", [attr("cx", "6.5"), attr("cy", "6.5"), attr("r", "4.75")], [])),
+                    el(h("path", [attr("d", "M10 10l4 4")], [])),
+                ])),
+                el(h("input", [
+                    attr("type", "search"),
+                    attr("id", "query"),
+                    attr("autocomplete", "off"),
+                    attr("spellcheck", "false"),
+                    attr("placeholder", "search std, pkg/*, apps/*, or community repos"),
+                    attr("aria-label", "Search Blood packages"),
+                    attr("aria-keyshortcuts", "/"),
+                ], [])),
+                el(h("kbd", [], [txt("/")])),
+            ])),
+            el(h("div", [attr("class", "toolbar pkg-toolbar")], [
+                el(choices("tier", "Package tier", "all", tier_opts.view_of(), "results")),
+                el(choices("kind", "Package kind", "all", kind_opts.view_of(), "results")),
+            ])),
+            el(h("div", [attr("class", "pkg-filters")], [
+                pkg_toggle("f-no-ffi", "no FFI", "Exclude direct, dependency, and transitive FFI", false),
+                pkg_toggle("f-pure", "caps: [] (pure)", "Require explicit caps: [] and no FFI (compile-time ceiling, not a sandbox)", false),
+                pkg_toggle("f-zero-unsafe", "no std.Unsafe", "Exclude packages using or unscanned for std.Unsafe", false),
+                pkg_toggle("f-tagged", "tagged", "Only built-in, released, or git-tagged packages", false),
+                pkg_toggle("f-latest-tc", tc_label, "Only packages pinned to the latest toolchain", false),
+                pkg_toggle("f-members", "all members", "Include non-primary workspace member packages when browsing", false),
+                el(h("div", [attr("class", "pkg-selects")], [
+                    el(h("label", [attr("class", "sort")], [
+                        el(h("select", [
+                            attr("id", "category"),
+                            attr("data-filter", "category"),
+                            attr("aria-label", "Filter by category"),
+                        ], move cat_opts)),
+                    ])),
+                    el(h("label", [attr("class", "sort")], [
+                        txt("sort"),
+                        el(h("select", [attr("id", "sort"), attr("aria-label", "Sort packages")], move sort_children)),
+                    ])),
+                ])),
+            ])),
+            el(h("div", [attr("id", "results"), attr("role", "tabpanel"), attr("aria-labelledby", "tier-all")], [
+                el(h("div", [attr("id", "extra")], [])),
+                el(h("div", [attr("id", "pkg-list"), attr("class", "pkg-list")], move cards)),
+                el(h("div", [attr("id", "pagination")], move page_children)),
+                el(h("noscript", [], [
+                    el(h("p", [], [
+                        txt("Full no-JS catalog: "),
+                        el(h("a", [attr("href", index.endpoints.llms)], [txt("llms.txt")])),
+                        txt(", "),
+                        el(h("a", [attr("href", index.endpoints.llms_full)], [txt("llms-full.txt")])),
+                        txt(", or "),
+                        el(h("a", [attr("href", index.endpoints.index)], [txt("index.json")])),
+                        txt("."),
+                    ])),
+                ])),
+            ])),
+        ])),
+    ])
+
+    let notes: Vec<(str, str)> = [
+        ("Not a sandbox", PKG_AUTHORITY_NOTE),
+        ("std.Unsafe", PKG_UNSAFE_NOTE),
+        ("Logical IDs", "There is no central registry. Packages keep github:owner/repo@tag (or a 40/64-hex commit) as their logical ID and lock by content hash in package.lock, so an immutable mirror can sit in front of GitHub later with zero manifest changes."),
+        ("blood install & dev", "blood install is planned and not yet shipped in ${if index.core_release_tag.is_empty() { "latest release" } else { index.core_release_tag.clone() }}; every CLI card shows a command that works today (Homebrew or build from source) and labels blood install as planned. Official packages marked dev only live on ${index.core_repo} dev and are not yet in ${if index.core_release_tag.is_empty() { "latest release" } else { index.core_release_tag.clone() }}."),
+        ("Coverage", "Strictly public, non-fork GitHub repositories from Blood Watch. Mirrors sharing over 70% of lines with Anomaly (${c.skipped_mirrors} skipped), core-identical manifests, and vendor/test/example/fixture/bench directories are excluded. Large community monorepos are capped per repo (${c.skipped_members} extra members omitted; repo_packages shows the full count)."),
+        ("Agent contract", "Static files: ${index.endpoints.index}, ${index.endpoints.llms}, ${index.endpoints.llms_full}, and per-package Markdown at docs_md_url (with compact top-level pub signatures). When served by blood-watch serve, ${index.endpoints.search}, ${index.endpoints.info}, /<pkg>.md aliases, ETag/304, and Accept: text/markdown are also live."),
+    ]
+    let dl_children: Vec<Child> = Vec.with_capacity(notes.len())
+    for item in notes {
+        dl_children.push(el(h("div", [attr("class", "bs-band")], [
+            el(h("dt", [], [txt(item.0)])),
+            el(h("dd", [], [txt(item.1)])),
+        ])))
+    }
+    let details = h("details", [attr("id", "authority")], [
+        el(h("summary", [attr("class", "bs-band")], [
+            el(h("span", [attr("class", "method-title")], [txt("Authority & schema")])),
+            el(h("span", [attr("class", "try-act")], [txt("caps disclaimer, std.Unsafe, logical IDs and agent endpoints")])),
+        ])),
+        el(h("dl", [], move dl_children)),
+    ])
+
+    let main_node = h("main", [attr("class", "bs-wide-main")], [
+        el(move hero_node),
+        el(move dir_section),
+        el(move details),
+    ])
+
+    let parts: Vec<Node> = sheet_ink()
+    parts.push(pkg_corner(index, site))
+    parts.push(move main_node)
+    parts.push(pkg_footer(index, site))
+
+    let slim = slim_pkg_index_for_client(index)
+    let payload = json_script_escape(std.json.encode(slim))
+    let boot = escape(safe_url(boot_src))
+    let wasm = escape(safe_url(wasm_src))
+    let canonical = "${site.full}/packages/"
+    let desc = "Agent-first, GitHub-backed Blood package directory covering std, official pkg/* and apps/*, and public community package.blood repositories."
+
+    let b = Buf.with_capacity(css.len() + payload.len() + 65_536)
+    b.text.push(render_head(site, css))
+    b.text.push("\n<title>$PKG_TITLE</title>\n")
+    b.text.push("<link rel=\"canonical\" href=\"${escape(canonical)}\">\n")
+    b.text.push("<link rel=\"alternate\" type=\"application/json\" href=\"${escape(safe_url(index.endpoints.index))}\" title=\"blood-pkg-index/v1\">\n")
+    b.text.push("<link rel=\"alternate\" type=\"text/plain\" href=\"${escape(safe_url(index.endpoints.llms))}\" title=\"llms.txt\">\n")
+    b.text.push("<meta name=\"description\" content=\"${escape(desc)}\">\n")
+    b.text.push("<meta property=\"og:title\" content=\"Blood Packages\">\n")
+    b.text.push("<meta property=\"og:description\" content=\"${escape(desc)}\">\n")
+    b.text.push("<meta property=\"og:type\" content=\"website\">\n")
+    b.text.push("<meta property=\"og:url\" content=\"${escape(canonical)}\">\n")
+    b.text.push("<script type=\"module\" src=\"$boot\" data-wasm=\"$wasm\" data-mode=\"packages\"></script>\n</head>\n<body>\n")
+    for i in 0..parts.len() {
+        if i > 0 { std.text.push_byte(mut b.text, '\n') }
+        write_markup(mut b, parts[i])
+    }
+    b.text.push("\n<script type=\"application/json\" id=\"bw-data\">")
+    b.text.push(payload)
+    b.text.push("</script>\n</body></html>\n")
+    Buf.finish(move b)
+}
+
+/// Interactive zero-import WASM state machine for `/packages/`.
+pub struct PkgApp {
+    pub index: PkgIndex
+    pub query: PkgQuery
+    pub limit: u64
+    pub rendered: u64
+    pub copied_id: str
+    pub copied_label: str
+}
+
+priv fn pkg_tab_keys(id: str) -> Vec<str> {
+    match id {
+        "tier" => ["all", "official", "std", "anomaly", "community"]
+        "kind" => ["all", "lib", "cli", "std"]
+        _ => []
+    }
+}
+
+priv fn pkg_activate_tabs(mut t: Tape, id: str, selected: str) {
+    let keys = pkg_tab_keys(id)
+    for key in keys {
+        let active = key == selected
+        let btn_id = "$id-$key"
+        op_set_attr(mut t, "#$btn_id", "aria-selected", if active { "true" } else { "false" })
+        op_set_attr(mut t, "#$btn_id", "tabindex", if active { "0" } else { "-1" })
+        if active && id == "tier" {
+            op_set_attr(mut t, "#results", "aria-labelledby", btn_id)
+        }
+    }
+}
+
+priv fn pkg_sync_url(app: PkgApp, mut t: Tape) {
+    let enc = encode_pkg_query(app.query)
+    let search = if enc.is_empty() { "" } else { "?$enc" }
+    op_set_search(mut t, search)
+}
+
+priv fn pkg_effective_members(q: PkgQuery) -> bool {
+    let has_q = !split_query_tokens(q.q).is_empty()
+    q.members ?? has_q
+}
+
+priv fn canonical_pkg_category(packages: [PkgEntry], raw: str) -> str {
+    if raw.is_empty() { return "" }
+    let low = std.text.ascii_lower_str(raw)
+    for cat in pkg_categories(packages) {
+        if std.text.ascii_lower_str(cat) == low {
+            return cat.clone()
+        }
+    }
+    ""
+}
+
+priv fn pkg_extra_filters(q: PkgQuery, latest_pressed: bool, cat_val: str) -> Vec<Node> {
+    let out: Vec<Node> = []
+    if q.official {
+        out.push(h_id_txt("button", "clear-official", "official + std only ×"))
+    }
+    if q.max_caps is .Some(cs) {
+        let label = if cs.is_empty() { "none" } else { std.text.join(cs, ", ") }
+        out.push(h_id_txt("button", "clear-max-caps", "max_caps: $label ×"))
+    }
+    if !q.toolchain.is_empty() && !latest_pressed {
+        out.push(h_id_txt("button", "clear-toolchain", "toolchain: ${q.toolchain} ×"))
+    }
+    if !q.category.is_empty() && cat_val.is_empty() {
+        out.push(h_id_txt("button", "clear-category", "category: ${q.category} ×"))
+    }
+    out
+}
+
+priv fn pkg_refresh_rows(mut app: PkgApp, mut t: Tape, append: bool) {
+    let idxs = search_packages(app.index, app.query)
+    let total = idxs.len()
+    let first: u64 = if append { app.rendered } else { 0 }
+    if !append {
+        app.limit = PKG_INITIAL_LIMIT
+        if !app.copied_id.is_empty() && app.copied_id.starts_with("cp-agent-") {
+            op_set_text(mut t, "#${app.copied_id}", app.copied_label)
+        }
+        app.copied_id = ""
+        app.copied_label = ""
+    }
+    let end = std.num.min(app.limit, total)
+    let start = std.num.min(first, end)
+    let visible: Vec<Node> = Vec.with_capacity(end - start)
+    for i in start..end {
+        let pi = idxs[i]
+        visible.push(render_pkg_card(app.index.packages[pi], pi, app.index.core_release_tag))
+    }
+    if append {
+        op_append_nodes(mut t, "#pkg-list", visible.view_of())
+    } else {
+        op_replace_nodes(mut t, "#pkg-list", visible.view_of())
+    }
+    app.rendered = end
+    op_set_attr(mut t, "#f-members", "aria-pressed", if pkg_effective_members(app.query) { "true" } else { "false" })
+    op_set_text(mut t, "#count", pkg_count_label(total, app.index.packages.len()))
+    let page = pkg_pagination(app.rendered, total)
+    op_replace_nodes(mut t, "#pagination", page.view_of())
+    pkg_sync_url(app, mut t)
+}
+
+priv fn pkg_refresh_controls(mut app: PkgApp, mut t: Tape) {
+    let tier_key = match app.query.tier {
+        .Some(tr) => tr.as_str()
+        .None => "all"
+    }
+    let kind_key = match app.query.kind {
+        .Some(kd) => kd.as_str()
+        .None => "all"
+    }
+    pkg_activate_tabs(mut t, "tier", tier_key)
+    pkg_activate_tabs(mut t, "kind", kind_key)
+    op_set_attr(mut t, "#f-no-ffi", "aria-pressed", if app.query.no_ffi { "true" } else { "false" })
+    op_set_attr(mut t, "#f-pure", "aria-pressed", if app.query.pure { "true" } else { "false" })
+    op_set_attr(mut t, "#f-zero-unsafe", "aria-pressed", if app.query.zero_unsafe { "true" } else { "false" })
+    op_set_attr(mut t, "#f-tagged", "aria-pressed", if app.query.tagged { "true" } else { "false" })
+    let is_latest = app.query.toolchain == "latest" || (!app.index.latest_toolchain.is_empty() && app.query.toolchain == app.index.latest_toolchain)
+    op_set_attr(mut t, "#f-latest-tc", "aria-pressed", if is_latest { "true" } else { "false" })
+    let cat_val = canonical_pkg_category(app.index.packages.view_of(), app.query.category)
+    if !cat_val.is_empty() {
+        app.query.category = cat_val.clone()
+    }
+    let extra = pkg_extra_filters(app.query, is_latest, cat_val)
+    op_replace_nodes(mut t, "#extra", extra.view_of())
+    op_set_value(mut t, "#query", app.query.q)
+    op_set_value(mut t, "#category", cat_val)
+    op_set_value(mut t, "#sort", app.query.sort.as_str())
+    pkg_refresh_rows(mut app, mut t, false)
+}
+
+/// Initializes `PkgApp` from embedded `#bw-data` JSON, `location.search`, and `location.hash`.
+pub fn PkgApp.init(data_json: str, search: str, hash: str) -> (PkgApp, Tape) fails { std.json.Bad } {
+    let index = decode_pkg_index(data_json)?
+    let params = parse_query(search)
+    let query = match parse_pkg_query(params.view_of(), false) {
+        .Ok(q) => q
+        .Err(_) => PkgQuery {}
+    }
+    let primary_count: u64 = 0
+    for p in index.packages {
+        if p.primary { primary_count += 1 }
+    }
+    let rendered = std.num.min(PKG_INITIAL_LIMIT, primary_count)
+    let app = PkgApp {
+        index,
+        query,
+        limit: PKG_INITIAL_LIMIT,
+        rendered,
+        copied_id: "",
+        copied_label: "",
+    }
+    let t = Tape.new()
+    if hash == "#authority" {
+        op_set_open(mut t, "#authority", true)
+    }
+    if !params.is_empty() {
+        pkg_refresh_controls(mut app, mut t)
+    }
+    (app, t)
+}
+
+/// Initializes `PkgApp` from a `search\0hash\0data_json` payload.
+pub fn PkgApp.init_payload(payload: str) -> (PkgApp, Tape) fails { std.json.Bad } {
+    let len = payload.len()
+    let z1 = find_nul(payload, 0)
+    let z2 = if z1 < len { find_nul(payload, z1 + 1) } else { len }
+    if z2 >= len {
+        return PkgApp.init(payload, "", "")?
+    }
+    let search = payload[0..z1].clone()
+    let hash = payload[(z1 + 1)..z2].clone()
+    let body = payload[(z2 + 1)..len].clone()
+    PkgApp.init(body, search, hash)?
+}
+
+priv fn pkg_do_copy(mut app: PkgApp, mut t: Tape, btn_id: str, orig_label: str, text: str) {
+    if text.is_empty() { return }
+    if !app.copied_id.is_empty() && app.copied_id != btn_id {
+        op_set_text(mut t, "#${app.copied_id}", app.copied_label)
+    }
+    op_copy(mut t, text)
+    if !btn_id.is_empty() {
+        op_set_text(mut t, "#$btn_id", "copied")
+        app.copied_id = btn_id.clone()
+        app.copied_label = orig_label.clone()
+    }
+}
+
+priv fn pkg_set_tab(mut app: PkgApp, mut t: Tape, parent_id: str, value: str) -> bool {
+    match parent_id {
+        "tier" => {
+            app.query.tier = if value == "all" { .None } else { parse_pkg_tier(value) }
+            app.query.official = false
+            pkg_refresh_controls(mut app, mut t)
+            true
+        }
+        "kind" => {
+            app.query.kind = if value == "all" { .None } else { parse_pkg_kind(value) }
+            pkg_refresh_controls(mut app, mut t)
+            true
+        }
+        _ => false
+    }
+}
+
+/// Handles a click event on `/packages/`.
+pub fn PkgApp.click(mut app: PkgApp, ev: ClickEvent) -> Tape {
+    let t = Tape.new()
+    if ev.part == "copy" || ev.part == "copy-flags" {
+        if parse_u64_ascii(ev.value) is .Some(idx) && idx < app.index.packages.len() {
+            let p = app.index.packages[idx]
+            if ev.part == "copy-flags" {
+                pkg_do_copy(mut app, mut t, ev.id, "+flags", p.install.command_with_flags)
+            } else {
+                let text = if p.kind == .Std { p.install.inspect.clone() } else { p.install_cmd.clone() }
+                pkg_do_copy(mut app, mut t, ev.id, "copy", text)
+            }
+        }
+        return t
+    }
+    if ev.part == "copy-agent" {
+        let text = pkg_agent_snippet(ev.value)
+        pkg_do_copy(mut app, mut t, ev.id, "copy", text)
+        return t
+    }
+    if !ev.value.is_empty() && pkg_set_tab(mut app, mut t, ev.parent_id, ev.value) {
+        return t
+    }
+    match ev.id {
+        "f-no-ffi" => { app.query.no_ffi = !app.query.no_ffi }
+        "f-pure" => {
+            app.query.pure = !app.query.pure
+            if app.query.pure { app.query.max_caps = .None }
+        }
+        "f-zero-unsafe" => { app.query.zero_unsafe = !app.query.zero_unsafe }
+        "f-tagged" => { app.query.tagged = !app.query.tagged }
+        "f-latest-tc" => {
+            let is_latest = app.query.toolchain == "latest" || (!app.index.latest_toolchain.is_empty() && app.query.toolchain == app.index.latest_toolchain)
+            app.query.toolchain = if is_latest { "" } else { "latest" }
+        }
+        "f-members" => {
+            let has_q = !split_query_tokens(app.query.q).is_empty()
+            let cur = app.query.members ?? has_q
+            let next = !cur
+            app.query.members = if next == has_q { .None } else { .Some(next) }
+        }
+        "clear-official" => { app.query.official = false }
+        "clear-max-caps" => { app.query.max_caps = .None }
+        "clear-toolchain" => { app.query.toolchain = "" }
+        "clear-category" => { app.query.category = "" }
+        "reset" => {
+            app.query = PkgQuery {}
+            pkg_refresh_controls(mut app, mut t)
+            op_focus(mut t, "#query", 0)
+            return t
+        }
+        "more" => {
+            app.limit = app.limit.saturating_add(PKG_PAGE_SIZE)
+            pkg_refresh_rows(mut app, mut t, true)
+            return t
+        }
+        _ => { return t }
+    }
+    pkg_refresh_controls(mut app, mut t)
+    t
+}
+
+/// Handles a `keydown` event on `/packages/` (`/` focuses search, `Escape` clears/blurs, arrows move tabs).
+pub fn PkgApp.keydown(mut app: PkgApp, ev: KeyEvent) -> Tape {
+    let t = Tape.new()
+    if ev.has_mod { return t }
+    if ev.key == "/" && ev.active_id != "query" && ev.active_id != "sort" && ev.active_id != "category" {
+        t.set_prevent_default()
+        op_focus(mut t, "#query", FOCUS_SELECT)
+        return t
+    }
+    if ev.key == "Escape" && ev.active_id == "query" {
+        if !app.query.q.is_empty() {
+            app.query.q = ""
+            op_set_value(mut t, "#query", "")
+            pkg_refresh_rows(mut app, mut t, false)
+        } else {
+            op_blur(mut t, "#query")
+        }
+        return t
+    }
+    if !ev.in_choices { return t }
+    let step: i64 = if ev.key == "ArrowRight" || ev.key == "ArrowDown" {
+        1
+    } else if ev.key == "ArrowLeft" || ev.key == "ArrowUp" {
+        -1
+    } else {
+        0
+    }
+    if step == 0 && ev.key != "Home" && ev.key != "End" { return t }
+    let keys = pkg_tab_keys(ev.active_parent_id)
+    let n = keys.len()
+    if n == 0 { return t }
+    t.set_prevent_default()
+    let cur: u64 = 0
+    for i in 0..n {
+        if keys[i] == ev.active_value {
+            cur = i
+            break
+        }
+    }
+    let next: u64 = if ev.key == "Home" {
+        0
+    } else if ev.key == "End" {
+        n - 1
+    } else if step > 0 {
+        (cur + 1) % n
+    } else {
+        (cur + n - 1) % n
+    }
+    let key = keys[next].clone()
+    let _ = pkg_set_tab(mut app, mut t, ev.active_parent_id, key)
+    op_focus(mut t, "#${ev.active_parent_id}-$key", FOCUS_PREVENT_SCROLL)
+    t
+}
+
+/// Dispatches a numeric event `kind` with a UTF-8 (`\0`-delimited) `payload`.
+pub fn PkgApp.handle_event(mut app: PkgApp, kind: u32, payload: str) -> Tape {
+    if kind == EV_CLICK {
+        let fs = split_nul(payload, 5)
+        app.click(ClickEvent {
+            id: fs[0].clone(),
+            parent_id: fs[1].clone(),
+            value: fs[2].clone(),
+            part: fs[3].clone(),
+            sort: fs[4].clone(),
+        })
+    } else if kind == EV_INPUT_QUERY {
+        let t = Tape.new()
+        app.query.q = payload.clone()
+        pkg_refresh_rows(mut app, mut t, false)
+        t
+    } else if kind == EV_CHANGE_SORT {
+        let t = Tape.new()
+        if parse_pkg_sort(payload) is .Some(s) {
+            app.query.sort = s
+            pkg_refresh_rows(mut app, mut t, false)
+        }
+        t
+    } else if kind == EV_KEYDOWN {
+        let fs = split_nul(payload, 6)
+        app.keydown(KeyEvent {
+            key: fs[0].clone(),
+            active_id: fs[1].clone(),
+            active_parent_id: fs[2].clone(),
+            active_value: fs[3].clone(),
+            in_choices: fs[4] == "1",
+            has_mod: fs[5] == "1",
+        })
+    } else if kind == EV_HASHCHANGE {
+        let t = Tape.new()
+        if payload == "#authority" {
+            op_set_open(mut t, "#authority", true)
+        }
+        t
+    } else if kind == EV_CHANGE_SELECT {
+        let t = Tape.new()
+        let fs = split_nul(payload, 2)
+        if fs[0] == "category" {
+            app.query.category = fs[1].clone()
+            pkg_refresh_controls(mut app, mut t)
+        }
+        t
+    } else {
+        Tape.new()
+    }
+}

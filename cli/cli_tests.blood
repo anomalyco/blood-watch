@@ -210,7 +210,7 @@ test "serve request parsing, traversal rejection, base path, and headers" {
     assert content_type_for("data/repos.csv") == "text/csv; charset=utf-8"
     assert content_type_for("site.webmanifest") == "application/manifest+json; charset=utf-8"
     assert content_type_for("fonts/anton.woff2") == "font/woff2"
-    assert content_type_for("README.md") == "text/plain; charset=utf-8"
+    assert content_type_for("README.md") == "text/markdown; charset=utf-8"
     let no_extra: Vec<(str, str)> = []
     let wasm_resp = build_response(200, "/assets/app.abc.wasm", "application/wasm", mk_wasm_empty(), no_extra)
     assert wasm_resp.header("Content-Type") == .Some("application/wasm")

@@ -1,0 +1,1163 @@
+namespace cmd
+
+priv fn mk_test_pkg_index(sha: str) -> core.PkgIndex {
+    let http_pkg = core.PkgEntry {
+        id: "http",
+        name: "http",
+        kind: .Lib,
+        tier: .Official,
+        availability: .Released,
+        maturity: .Standard,
+        category: "Networking",
+        summary: "HTTP client and server.",
+        repo: "anomalyco/blood",
+        owner: "anomalyco",
+        path: "pkg/http",
+        commit: sha.clone(),
+        git_ref: "v0.0.22",
+        latest_tag: .Some("v0.0.22"),
+        version: "0.0.22",
+        toolchain: "0.0.22",
+        toolchain_source: .Release,
+        toolchain_current: true,
+        primary: true,
+        repo_packages: 1,
+        caps_declared: true,
+        caps: ["Net"],
+        unsafe_status: .None,
+        unsafe_basis: .ManifestNoFfi,
+        install_cmd: "blood pkg add http",
+        install: core.PkgInstall {
+            spec: "http",
+            command_with_flags: "blood pkg add http --caps Net",
+            inspect: "blood map 'http.*' --docs",
+            requires_grants: true,
+        },
+        docs_md_url: "/packages/http.md",
+        repo_url: "https://github.com/anomalyco/blood/tree/$sha/pkg/http",
+    }
+    let widget_pkg = core.PkgEntry {
+        id: "github:alice/widget",
+        name: "widget",
+        kind: .Lib,
+        tier: .Community,
+        availability: .Source,
+        maturity: .Standard,
+        summary: "Small widget library.",
+        repo: "alice/widget",
+        owner: "alice",
+        path: "",
+        commit: sha.clone(),
+        git_ref: sha.clone(),
+        primary: true,
+        repo_packages: 1,
+        caps_declared: true,
+        caps: [],
+        unsafe_status: .None,
+        unsafe_basis: .ManifestNoFfi,
+        install_cmd: "blood pkg add github:alice/widget@$sha",
+        install: core.PkgInstall {
+            spec: "github:alice/widget@$sha",
+            command_with_flags: "blood pkg add github:alice/widget@$sha",
+            inspect: "blood map 'widget.*' --docs",
+        },
+        docs_md_url: "/packages/github/alice/widget.md",
+        repo_url: "https://github.com/alice/widget/tree/$sha",
+    }
+    let pkgs: Vec<core.PkgEntry> = [http_pkg, widget_pkg]
+    let counts = core.compute_pkg_counts(pkgs.view_of(), 0, 0)
+    core.PkgIndex {
+        schema_version: core.PKG_SCHEMA_VERSION,
+        format: core.PKG_FORMAT,
+        generated_at: "2026-12-25T00:00:00Z",
+        latest_toolchain: "0.0.22",
+        core_repo: "anomalyco/blood",
+        core_commit: sha.clone(),
+        core_release_tag: "v0.0.22",
+        authority_note: core.PKG_AUTHORITY_NOTE,
+        endpoints: core.PkgEndpoints {},
+        counts,
+        packages: pkgs,
+    }
+}
+
+priv fn has_sig(sc: SourceScan, needle: str) -> bool {
+    for item in sc.sigs {
+        if item.sig.contains(needle) { break true }
+    } else {
+        false
+    }
+}
+
+test "manifest parser distinguishes omitted caps, empty caps, ffi forms, deps, and grants" {
+    let git_like = r#"/// `git`: pure Blood library.
+/// Uses `Dep { name: "walk" }` internally.
+Package {
+    name: "git"
+    src: "."
+    caps: [.Fs, .Env, .Fs]
+    test_caps: [.Process, .Stdio]
+    deps: [
+        Dep { name: "diff", caps: [], allow_ffi: true },
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true, allow_callbacks: ["cb_b", "cb_a"] },
+        Dep { name: "ext", source: .Git { url: "https://user:secret@github.com/org/ext.git", tag: "v0.2.0", path: "lib" } },
+    ]
+    test_deps: [Dep { name: "verify", allow_ffi: true }]
+    grants: [
+        Grant { via: ["walk", "sub"], caps: [.Fs], allow_ffi: true, allow_callbacks: ["on_entry"] }
+    ]
+}
+"#
+    let .Some(p) = parse_package_manifest(git_like) else { assert false; return }
+    assert p.name == "git"
+    assert p.caps_declared
+    assert p.caps == ["Env", "Fs"]
+    assert p.test_caps == ["Process", "Stdio"]
+    assert !p.has_ffi
+    assert !p.ffi_has_ld_flags
+    assert p.deps.len() == 3
+    assert p.deps[1].source == "blood"
+    assert p.deps[1].allow_callbacks == ["cb_a", "cb_b"]
+    assert p.deps[2].source == "github:org/ext@v0.2.0#lib"
+    assert !p.deps[2].source.contains("secret")
+    assert p.grants.len() == 1
+    assert p.grants[0].allow_callbacks == ["on_entry"]
+
+    // Omitted caps vs explicit caps: [] vs ffi: .None vs ffi: .Some { value: Ffi { ... } }
+    let .Some(omitted) = parse_package_manifest("Package { name: \"a\" ffi: .None }") else { assert false; return }
+    assert !omitted.caps_declared
+    assert omitted.caps.is_empty()
+    assert !omitted.has_ffi
+
+    let .Some(empty_c) = parse_package_manifest("Package { name: \"b\" caps: [] ffi: Ffi {} }") else { assert false; return }
+    assert empty_c.caps_declared
+    assert empty_c.caps.is_empty()
+    assert empty_c.has_ffi
+
+    let some_ffi = r#"/// Blood's cryptography is EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+///
+/// Desktop helper package.
+Package {
+    name: "ui.desktop"
+    caps: []
+    toolchain: "0.0.22"
+    ffi: .Some { value: Ffi {
+        symbols: ["bw_*"]
+        macos: Link { c_sources: ["mac/a.m"], frameworks: ["AppKit", "Foundation"] }
+        linux: Link { libs: ["dl"] }
+    } }
+}
+"#
+    let .Some(sf) = parse_package_manifest(some_ffi) else { assert false; return }
+    assert sf.mentions_unaudited
+    assert sf.doc == "Desktop helper package."
+    assert sf.has_ffi
+    assert sf.toolchain == "0.0.22"
+    assert sf.ffi_symbols == ["bw_*"]
+    assert sf.ffi_c_sources == ["mac/a.m"]
+    assert sf.ffi_frameworks == ["AppKit", "Foundation"]
+    assert sf.ffi_libs == ["dl"]
+
+    let ws_src = r#"Workspace {
+    members: ["core", "cli"]
+    default: ["cli"]
+    toolchain: "0.0.22"
+    grants: [Grant { via: ["http", "tls"], caps: [.Fs] }]
+}"#
+    let .Some(ws) = parse_workspace_manifest(ws_src) else { assert false; return }
+    assert ws.toolchain == "0.0.22"
+    assert ws.default_members == ["cli"]
+    assert ws.members == ["core", "cli"]
+    assert ws.grants.len() == 1
+}
+
+test "manifest parser fail-closed edge cases, ld_flags, nesting, and unescape_str" {
+    // Unknown capability fails closed to caps_declared == false; unterminated `Package {` returns `.None`.
+    let .Some(fut) = parse_package_manifest("Package { name: \"a\" caps: [.FutureCap] }") else { assert false; return }
+    assert !fut.caps_declared
+    assert fut.caps.is_empty()
+
+    let .Some(mixed) = parse_package_manifest("Package { name: \"a\" caps: [.Fs, .FutureCap] }") else { assert false; return }
+    assert !mixed.caps_declared
+    assert mixed.caps.is_empty()
+
+    assert parse_package_manifest("Package { name: \"a\" caps: [.Fs").is_none()
+
+    // Deep .Some(.Some(...)) nesting is bounded cleanly and fails closed on `has_ffi`.
+    let deep = "Package { name: \"d\" caps: .Some(.Some(.Some(.Some(.Some(.Some([])))))) ffi: .Some(.Some(.Some(.Some(.Some(.Some(Ffi {})))))) }"
+    let .Some(dp) = parse_package_manifest(deep) else { assert false; return }
+    assert dp.name == "d"
+    assert !dp.caps_declared
+    assert dp.has_ffi
+
+    // Vertical tab (0x0B) before `:` and leading UTF-8 BOM in manifests.
+    let vt_bytes: Vec<u8> = [0x0bu8]
+    let vt = std.text.from_utf8_lossy(vt_bytes)
+    let .Some(vtp) = parse_package_manifest("Package { name: \"v\" ffi$vt: Ffi {} }") else { assert false; return }
+    assert vtp.has_ffi
+    let bom_bytes: Vec<u8> = [0xefu8, 0xbbu8, 0xbfu8]
+    let bom = std.text.from_utf8_lossy(bom_bytes)
+    let .Some(bomp) = parse_package_manifest("${bom}Package { name: \"bom\" }") else { assert false; return }
+    assert bomp.name == "bom"
+
+    // Stray `{ ... }` block inside `Package` does not close or corrupt following fields.
+    let stray = r#"Package { name: "s" { name: "inner" caps: [.Net] } caps: [.Fs] }"#
+    let .Some(sp) = parse_package_manifest(stray) else { assert false; return }
+    assert sp.name == "s"
+    assert sp.caps_declared
+    assert sp.caps == ["Fs"]
+
+    // `ld_flags` sets `ffi_has_ld_flags`.
+    let ldf = r#"Package { name: "l" ffi: Ffi { linux: Link { ld_flags: ["-Wl,--as-needed"] } } }"#
+    let .Some(lp) = parse_package_manifest(ldf) else { assert false; return }
+    assert lp.has_ffi
+    assert lp.ffi_has_ld_flags
+
+    // `Package {` not at the start of the file is rejected.
+    assert parse_package_manifest("let x = 1\nPackage { name: \"nope\" }").is_none()
+    assert parse_package_manifest("namespace foo\nPackage { name: \"nope\" }").is_none()
+
+    // `$$` unescapes to a single `$` in `unescape_str`.
+    let (u, next_pos) = unescape_str(r#""a$$b""#, 0)
+    assert u == r#"a$b"#
+    assert next_pos == 6
+}
+
+test "scan_blood_source ignores comments/strings for std.Unsafe and extracts compact pub signatures" {
+    let src = r###"/// Module doc for demo. More detail here.
+namespace demo.core;
+
+// std.Unsafe in line comment
+/* nested /* std.Unsafe */ block comment */
+pub service std.Unsafe {}
+
+/// Adds two numbers.
+@inline
+pub fn add(
+    a: i64,
+    b: i64,
+) -> i64 needs { std.sys.Clock } fails { Err } {
+    let fake = "std.Unsafe"
+    let raw = r##"std.Unsafe"##
+    let _ = fake
+    let _ = raw
+    a + b
+}
+
+pub fn raw_read() needs { std.Unsafe } {
+    provide { std.Unsafe } {}
+}
+
+pub(pkg) fn hidden_pkg() {}
+priv fn hidden_priv() {}
+
+/// Status enum.
+pub enum Status {
+    Ok
+    Err { msg: str }
+}
+
+pub const SECRET_LEN: u64 = 123456789
+pub type Alias = u64;
+"###
+    let sc = scan_blood_source(src, 50)
+    assert sc.ns == "demo.core"
+    assert sc.doc == "Module doc for demo."
+    // Only `needs { std.Unsafe }` and `provide { std.Unsafe }` count (not comment/string/service decl).
+    assert sc.unsafe_refs == 2
+    assert sc.api_total == 6
+    assert sc.sigs[1].sig == "pub fn add(a: i64, b: i64) -> i64 needs { std.sys.Clock } fails { Err }"
+    assert sc.sigs[1].doc == "Adds two numbers."
+    assert sc.sigs[3].sig == "pub enum Status { Ok, Err }"
+    assert sc.sigs[4].sig == "pub const SECRET_LEN: u64"
+    assert sc.sigs[5].sig == "pub type Alias = u64"
+}
+
+test "first_sentence, UTF-8 boundaries, string interpolation, and pub item forms" {
+    assert first_sentence("Digest bytes (FIPS 180-4 §1). Extra text.", 120) == "Digest bytes (FIPS 180-4 §1)."
+    assert first_sentence("Tracks git revs. And more.", 120) == "Tracks git revs."
+    assert first_sentence("Parses inputs, e.g. JSON and CSV. Second sentence.", 120) == "Parses inputs, e.g. JSON and CSV."
+
+    // Multi-byte UTF-8 default arg does not slice mid-codepoint in ends_with_word / scan_blood_source.
+    let utf_sc = scan_blood_source("pub fn f(x: str = \"…a\") {}\n", 20)
+    assert utf_sc.api_total == 1
+    assert has_sig(utf_sc, "pub fn f(")
+
+    // Block strings, interpolation, escaped $$, byte strings, comments between std and Unsafe, foo. std.Unsafe, prefixed strings.
+    let interp_src = r###"
+pub fn cases(x: u8) {
+    let blk = """hello " std.Unsafe " world"""
+    let s1 = "${provide { std.Unsafe } { 1 }}"
+    let s2 = "${f("std.Unsafe")}"
+    let s3 = "${if x == '"' { 1 } else { 2 }}"
+    let s4 = "$${std.Unsafe}"
+    let b1 = b"${std.Unsafe}"
+    let p1 = expr"a\"b std.Unsafe"
+    let _ = foo. std.Unsafe
+    let _ = (blk, s1, s2, s3, s4, b1, p1)
+}
+pub fn spaced() needs { std /* c */ . Unsafe } {}
+"###
+    let isc = scan_blood_source(interp_src, 20)
+    // Only `${provide { std.Unsafe } { 1 }}` and `std /* c */ . Unsafe` count.
+    assert isc.unsafe_refs == 2
+
+    // Same-line attributes, linear types, extern fn, closure type alias, bundle, r#type variant, impl/trait ignored.
+    let items_src = r###"
+@inline pub fn fast() -> u64 { 1 }
+@a @b pub linear struct Handle { id: u64 }
+pub linear enum Tok { r#type, Eof }
+pub extern fn c_fn() = "sym"
+pub type F = |u64| -> () needs { A }
+pub bundle Net { pub fn nope_inside() {} }
+impl Handle {
+    pub fn ignored_impl() {}
+}
+trait Tr {
+    pub fn ignored_trait()
+}
+"###
+    let it_sc = scan_blood_source(items_src, 50)
+    assert has_sig(it_sc, "pub fn fast() -> u64")
+    assert has_sig(it_sc, "pub linear struct Handle")
+    assert has_sig(it_sc, "pub linear enum Tok")
+    assert has_sig(it_sc, "r#type")
+    assert has_sig(it_sc, "pub extern fn c_fn()")
+    assert has_sig(it_sc, "pub type F = |u64| -> () needs { A }")
+    assert has_sig(it_sc, "pub bundle Net")
+    assert !has_sig(it_sc, "ignored_impl")
+    assert !has_sig(it_sc, "ignored_trait")
+
+    // R2 scanner lexical edge cases: bare CR, VT, >256-`#` raw string, shebang with `"`, BOM,
+    // raw idents, `provide { x.service\n std.Unsafe }`, long unicode char escape, and `from { v } fails { Error }`.
+    let cr_bytes: Vec<u8> = [0x0du8]
+    let cr = std.text.from_utf8_lossy(cr_bytes)
+    assert scan_blood_source("// c${cr}pub fn f() needs { std.Unsafe } {}", 10).unsafe_refs == 1
+
+    let vt_bytes: Vec<u8> = [0x0bu8]
+    let vt = std.text.from_utf8_lossy(vt_bytes)
+    assert scan_blood_source("pub fn f() needs { std$vt.Unsafe } {}", 10).unsafe_refs == 1
+
+    let hashes = ""
+    for _ in 0..260 { std.text.push_byte(mut hashes, '#') }
+    let raw_big = "pub fn f() { let _ = r$hashes\"std.Unsafe\"$hashes }\npub fn g() needs { std.Unsafe } {}"
+    assert scan_blood_source(raw_big, 10).unsafe_refs == 1
+
+    assert scan_blood_source("#!/usr/bin/env \"blood\npub fn f() needs { std.Unsafe } {}\n", 10).unsafe_refs == 1
+
+    let bom_bytes: Vec<u8> = [0xefu8, 0xbbu8, 0xbfu8]
+    let bom = std.text.from_utf8_lossy(bom_bytes)
+    assert scan_blood_source("${bom}pub fn f() needs { std.Unsafe } {}\n", 10).unsafe_refs == 1
+
+    assert scan_blood_source("pub fn f() needs { r#std.Unsafe, std.r#Unsafe } {}", 10).unsafe_refs == 2
+    assert scan_blood_source("pub fn f() { provide { x.service\n std.Unsafe } {} }", 10).unsafe_refs == 1
+    assert scan_blood_source(r#"pub fn f() { let _ = '\u{00000041}'=='"'; let _ = "std.Unsafe" } pub fn g() needs { std.Unsafe } {}"#, 10).unsafe_refs == 1
+
+    let from_sc = scan_blood_source("pub fn borrow(v: [u8]) -> [u8] from { v } fails { Error } { v }\n", 10)
+    assert has_sig(from_sc, "pub fn borrow(v: [u8]) -> [u8] from { v } fails { Error }")
+}
+
+test "sanitize_git_dep_source, pick_best_tag, and is_non_test_source_file" {
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert sanitize_git_dep_source(GitDepRef { url: "https://user:p@ss@github.com/org/repo.git" }) == "github:org/repo"
+    assert sanitize_git_dep_source(GitDepRef { url: "https://example.com?x=@y" }) == "git:https://example.com"
+    assert sanitize_git_dep_source(GitDepRef { url: "ssh://git@github.com/org/repo.git" }) == "github:org/repo"
+    assert sanitize_git_dep_source(GitDepRef { url: "github:anomalyco/blood@$sha", path: "pkg/ui" }) == "github:anomalyco/blood@$sha#pkg/ui"
+    let bad_rev = sanitize_git_dep_source(GitDepRef { url: "https://github.com/org/repo.git", rev: "deadbeef#pkg/safe" })
+    assert !bad_rev.contains("#") && (bad_rev == "github:org/repo" || bad_rev == "git")
+    assert sanitize_git_dep_source(GitDepRef { url: "https://github.com/org/repo.git", path: "pkg/foo.md" }) == "git"
+    let long_path = ""
+    for _ in 0..205 { std.text.push_byte(mut long_path, 'a') }
+    assert sanitize_git_dep_source(GitDepRef { url: "https://github.com/org/repo.git", path: long_path }) == "git"
+    assert sanitize_git_dep_source(GitDepRef { url: "https://github.com/alice/.." }) == "git"
+
+    assert pick_best_tag(["v1.0.0rc1", "v0.9.0"]) == .Some("v0.9.0")
+    assert pick_best_tag(["v1.0.0rc1"]) == .Some("v1.0.0rc1")
+    assert pick_best_tag(["v1.0.0+build-1", "v0.9.0"]) == .Some("v1.0.0+build-1")
+    assert pick_best_tag(["v1.0.1", "v2.0.0"]) == .Some("v2.0.0")
+
+    assert is_non_test_source_file("pkg/audio/sample/sfz.blood", true)
+    assert is_non_test_source_file("apps/bdev/bench/a.blood", true)
+    assert is_non_test_source_file("std/test/runner.blood", true)
+    assert is_non_test_source_file("std/test/runner.blood", false)
+    assert is_non_test_source_file("pkg/ui/inspect/test.blood", true)
+    assert is_non_test_source_file("src/workspace.blood", false)
+    assert !is_non_test_source_file("workspace.blood", false)
+    assert !is_non_test_source_file("package.blood", false)
+    assert !is_non_test_source_file("src/tests/a.blood", false)
+    assert !is_non_test_source_file("src/a_spec.blood", false)
+    assert !is_non_test_source_file("src/a_test.blood", false)
+    assert !is_non_test_source_file("src/a_tests.blood", false)
+    assert !is_non_test_source_file("src/tests.blood", false)
+    assert !is_non_test_source_file("src/.hidden/a.blood", false)
+    assert !is_non_test_source_file("src/.hidden.blood", false)
+    assert !is_non_test_source_file(".blood", false)
+    assert is_non_test_source_file("src/TESTS/a.blood", false)
+    assert is_non_test_source_file("src/a_TEST.blood", false)
+}
+
+test "pkg README, tools.json, stable.json, and fail-closed GraphQL parsers" {
+    let rm = parse_pkg_readme("## Networking\n\n- `mcp`, `mcp.stdio` (early): MCP server and stdio\n- `http`: HTTP client and server\n")
+    let .Some(mcp) = rm.lookup("mcp.stdio") else { assert false; return }
+    assert mcp.category == "Networking"
+    assert mcp.early
+    assert mcp.summary == "MCP server and stdio"
+    let .Some(http_m) = rm.lookup("http") else { assert false; return }
+    assert !http_m.early
+
+    let tools = parse_tools_json(r#"{"bawk":{"app":"bawk2","summary":"Awk","targets":["macos-arm64"]}}"#)?
+    assert tools.len() == 1
+    assert tools[0].tool == "bawk" && tools[0].app_dir == "bawk2"
+
+    let stable_ok = r#"{"schema":1,"app":"bgrep","artifact":"cli","channel":"stable","release":{"version":"0.1.9","targets":{"macos-arm64":{"url":"/x"},"linux-x64":{"url":"/y"}}}}"#
+    let .Some(sr) = parse_stable_release_json(stable_ok, "bgrep") else { assert false; return }
+    assert sr.version == "0.1.9"
+    assert sr.targets == ["linux-x64", "macos-arm64"]
+    assert parse_stable_release_json(stable_ok, "other").is_none()
+
+    let gql = r#"{"data":{
+        "r0":{"nameWithOwner":"a/pub","isPrivate":false,"isFork":false,"isArchived":false,"refs":{"nodes":[{"name":"v1;evil"},{"name":"v0.2.0-rc1"},{"name":"v0.1.0"}]},"repositoryTopics":{"nodes":[{"topic":{"name":"Blood-Lang"}}]}},
+        "r1":{"nameWithOwner":"a/priv","isPrivate":true,"isFork":false},
+        "r2":{"nameWithOwner":"a/fork","isPrivate":false,"isFork":true},
+        "r3":{"nameWithOwner":"a/missing"}
+    }}"#
+    let chunk: Vec<str> = ["a/pub", "a/priv", "a/fork", "a/missing"]
+    match parse_pkg_gql_batch(gql, chunk.view_of()) {
+        .Ok { metas, unavailable, transient } => {
+            assert metas.len() == 1
+            assert metas[0].name == "a/pub"
+            assert metas[0].latest_tag == .Some("v0.1.0")
+            assert metas[0].topics == ["blood-lang"]
+            assert unavailable.len() == 3
+            assert transient.is_empty()
+        }
+        .Transient { .. } => assert false
+    }
+
+    // Renamed `nameWithOwner` is rejected; partial `refs` error routes to `transient`.
+    let gql2 = r#"{"data":{
+        "r0":{"nameWithOwner":"b/renamed","isPrivate":false,"isFork":false,"isArchived":false},
+        "r1":{"nameWithOwner":"a/flaky","isPrivate":false,"isFork":false,"isArchived":false,"refs":null}
+    },"errors":[{"type":"INTERNAL","path":["r1","refs"],"message":"boom"}]}"#
+    let chunk2: Vec<str> = ["a/old", "a/flaky"]
+    match parse_pkg_gql_batch(gql2, chunk2.view_of()) {
+        .Ok { metas, unavailable, transient } => {
+            assert metas.is_empty()
+            assert unavailable == ["a/old"]
+            assert transient == ["a/flaky"]
+        }
+        .Transient { .. } => assert false
+    }
+
+    // `refs: { nodes: null }` with a transient error routes to `transient`.
+    let gql3 = r#"{"data":{
+        "r0":{"nameWithOwner":"a/nodesnull","isPrivate":false,"isFork":false,"isArchived":false,"refs":{"nodes":null}}
+    },"errors":[{"type":"INTERNAL","path":["r0","refs","nodes"],"message":"boom"}]}"#
+    let chunk3: Vec<str> = ["a/nodesnull"]
+    match parse_pkg_gql_batch(gql3, chunk3.view_of()) {
+        .Ok { metas, unavailable, transient } => {
+            assert metas.is_empty()
+            assert unavailable.is_empty()
+            assert transient == ["a/nodesnull"]
+        }
+        .Transient { .. } => assert false
+    }
+}
+
+test "build_pkg_install covers safety, SHA-256, workspace_dir, CLI bin names, and official tools" {
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let lib = core.PkgEntry {
+        id: "github:org/repo#sub",
+        name: "mylib",
+        kind: .Lib,
+        tier: .Community,
+        availability: .Tagged,
+        repo: "org/repo",
+        path: "sub",
+        commit: sha.clone(),
+        latest_tag: .Some("v1.0.0;id"),
+        caps_declared: true,
+        caps: ["Fs", "Net"],
+        ffi_detail: core.PkgFfiDetail { direct: true },
+        allow_ffi: true,
+    }
+    let (cmd, info) = build_pkg_install(lib, InstallContext { workspace_dir: .Some(""), core_release_tag: "v0.0.22" })
+    // Unsafe tag falls back to validated 40-hex commit SHA.
+    assert cmd == "blood pkg add github:org/repo@$sha --path sub --name mylib"
+    assert info.command_with_flags == "blood pkg add github:org/repo@$sha --path sub --name mylib --caps Fs,Net --allow-ffi"
+    assert info.blood_install.is_empty()
+
+    // SHA-256 64-hex `.Lib` leaves `install_cmd == ""`.
+    let lib256 = core.PkgEntry {
+        id: "github:org/sha256",
+        name: "sha256",
+        kind: .Lib,
+        tier: .Community,
+        availability: .Tagged,
+        repo: "org/sha256",
+        commit: sha256,
+        latest_tag: .Some("v1.0.0"),
+    }
+    let (cmd256, _) = build_pkg_install(lib256, InstallContext { core_release_tag: "v0.0.22" })
+    assert cmd256.is_empty()
+
+    // `alice/..` repo slug is rejected.
+    let bad_repo = core.PkgEntry {
+        id: "github:alice/..",
+        name: "bad",
+        kind: .Lib,
+        tier: .Community,
+        repo: "alice/..",
+        commit: sha.clone(),
+    }
+    let (bad_cmd, bad_info) = build_pkg_install(bad_repo, InstallContext { core_release_tag: "v0.0.22" })
+    assert bad_cmd.is_empty()
+    assert bad_info.command_with_flags.is_empty()
+
+    let cli = core.PkgEntry {
+        id: "github:org/tool#cli",
+        name: "tool",
+        kind: .Cli,
+        tier: .Community,
+        availability: .Tagged,
+        repo: "org/tool",
+        path: "cli",
+        commit: sha.clone(),
+        latest_tag: .Some("v0.3.0"),
+        entry: "tool.main",
+    }
+    let (ccmd, cinfo) = build_pkg_install(cli, InstallContext { workspace_dir: .Some(""), core_release_tag: "v0.0.22" })
+    assert cinfo.blood_install == "blood install github:org/tool@v0.3.0 --path cli"
+    assert cinfo.blood_install_status == "planned"
+    assert ccmd.contains("blood build tool.main --release -o tool")
+
+    // `casket/cli` (`name: "cli"`) avoids `-o cli` colliding with `cli/` directory.
+    let casket = core.PkgEntry {
+        id: "github:anomalyco/casket#cli",
+        name: "cli",
+        kind: .Cli,
+        tier: .Anomaly,
+        availability: .Tagged,
+        repo: "anomalyco/casket",
+        path: "cli",
+        commit: sha.clone(),
+        latest_tag: .Some("v0.1.0"),
+        entry: "casket.main",
+    }
+    let (ck_cmd, _) = build_pkg_install(casket, InstallContext { workspace_dir: .Some(""), core_release_tag: "v0.0.22" })
+    assert !ck_cmd.contains("-o cli)")
+    assert ck_cmd.contains("-o casket")
+
+    // `thermite/blood/tmcli` with `workspace_dir: .Some("blood")` uses `cd -- thermite/blood`.
+    let thermite = core.PkgEntry {
+        id: "github:anomalyco/thermite#blood/tmcli",
+        name: "tmcli",
+        kind: .Cli,
+        tier: .Anomaly,
+        availability: .Tagged,
+        repo: "anomalyco/thermite",
+        path: "blood/tmcli",
+        commit: sha.clone(),
+        latest_tag: .Some("v0.1.0"),
+        entry: "tmcli.main",
+    }
+    let (tm_cmd, _) = build_pkg_install(thermite.clone(), InstallContext { workspace_dir: .Some("blood"), core_release_tag: "v0.0.22" })
+    assert tm_cmd.contains("cd -- thermite/blood")
+    let (tm_col, _) = build_pkg_install(thermite, InstallContext {
+        workspace_dir: .Some("blood"),
+        build_dir_entries: ["tmcli", "thermite"],
+        core_release_tag: "v0.0.22",
+    })
+    assert tm_col.contains("-o thermite-bin")
+    assert !tm_col.contains("-o thermite)")
+
+    // `apps/bawk2` `inspect` uses `bawk2.*` (from `entry`), and official tool uses `blood install bawk`.
+    let bawk = core.PkgEntry {
+        id: "apps/bawk",
+        name: "bawk",
+        kind: .Cli,
+        tier: .Official,
+        availability: .Released,
+        repo: "anomalyco/blood",
+        path: "apps/bawk2",
+        commit: sha.clone(),
+        latest_tag: .Some("v0.0.22"),
+        entry: "bawk2.main",
+    }
+    let (_, binfo) = build_pkg_install(bawk, InstallContext { workspace_dir: .Some(""), is_official_tool: true, core_release_tag: "v0.0.22" })
+    assert binfo.inspect == "blood map 'bawk2.*' --docs"
+    assert binfo.blood_install == "blood install bawk"
+
+    // Non-`tools.json` official CLI uses `github:anomalyco/blood@... --path ...`.
+    let helper_cli = core.PkgEntry {
+        id: "apps/helper",
+        name: "helper",
+        kind: .Cli,
+        tier: .Official,
+        availability: .Source,
+        repo: "anomalyco/blood",
+        path: "apps/helper",
+        commit: sha.clone(),
+        latest_tag: .Some("v0.0.22"),
+        entry: "helper.main",
+    }
+    let (_, hinfo) = build_pkg_install(helper_cli, InstallContext { workspace_dir: .Some(""), is_official_tool: false, core_release_tag: "v0.0.22" })
+    assert hinfo.blood_install == "blood install github:anomalyco/blood@v0.0.22 --path apps/helper"
+
+    // `dev`-only official CLI pins commit SHA in `from_source`.
+    let dev_cli = core.PkgEntry {
+        id: "apps/newtool",
+        name: "newtool",
+        kind: .Cli,
+        tier: .Official,
+        availability: .Dev,
+        repo: "anomalyco/blood",
+        path: "apps/newtool",
+        commit: sha.clone(),
+        entry: "newtool.main",
+    }
+    let (dc_cmd, dc_info) = build_pkg_install(dev_cli, InstallContext { workspace_dir: .Some(""), is_official_tool: false, core_release_tag: "v0.0.22" })
+    assert dc_cmd.contains("git checkout $sha")
+    assert dc_info.blood_install == "blood install github:anomalyco/blood@$sha --path apps/newtool"
+
+    // `dev`-only official pkg pins commit SHA.
+    let dev_pkg = core.PkgEntry {
+        id: "mcp.stdio",
+        name: "mcp.stdio",
+        kind: .Lib,
+        tier: .Official,
+        availability: .Dev,
+        repo: "anomalyco/blood",
+        path: "pkg/mcp/stdio",
+        commit: sha.clone(),
+    }
+    let (dcmd, _) = build_pkg_install(dev_pkg, InstallContext { workspace_dir: .Some(""), core_release_tag: "v0.0.22" })
+    assert dcmd == "blood pkg add github:anomalyco/blood@$sha --path pkg/mcp/stdio --name mcp.stdio"
+}
+
+test "resolve_transitive_authority handles cycles, >=65 grants, diamonds, explicit FFI, and github subpaths" {
+    let pkgs: Vec<core.PkgEntry> = [
+        core.PkgEntry {
+            id: "http", name: "http", kind: .Lib, tier: .Official, repo: "anomalyco/blood", path: "pkg/http",
+            caps_declared: true, caps: ["Fs", "Net"],
+            deps: [
+                core.PkgDep { name: "tls", source: "workspace", caps: ["Fs"] },
+                core.PkgDep { name: "tls.io", source: "workspace", caps: ["Fs", "Net"] },
+            ],
+        },
+        core.PkgEntry {
+            id: "tls", name: "tls", kind: .Lib, tier: .Official, repo: "anomalyco/blood", path: "pkg/tls",
+            caps_declared: true, caps: ["Fs"],
+            // Cycle back to http must terminate cleanly.
+            deps: [core.PkgDep { name: "http", source: "workspace" }],
+        },
+        core.PkgEntry {
+            id: "tls.io", name: "tls.io", kind: .Lib, tier: .Official, repo: "anomalyco/blood", path: "pkg/tls/io",
+            caps_declared: true, caps: ["Fs", "Net"],
+            deps: [core.PkgDep { name: "native", source: "workspace", allow_ffi: true }],
+        },
+        core.PkgEntry {
+            id: "native", name: "native", kind: .Lib, tier: .Official, repo: "anomalyco/blood", path: "pkg/native",
+            ffi_detail: core.PkgFfiDetail { direct: true },
+        },
+    ]
+    let eg: Vec<Vec<core.PkgGrant>> = [[], [], [], []]
+    let res = resolve_transitive_authority(move pkgs, eg.view_of())
+    assert res[0].allow_ffi
+    assert !res[0].ffi_detail.direct
+    assert !res[0].ffi_detail.dep
+    assert res[0].ffi_detail.transitive
+    assert res[0].transitive_grants.len() == 3
+    assert res[0].install.requires_grants
+
+    // >= 65 grants + trailing transitive FFI still sets `ffi_detail.transitive` and `allow_ffi`.
+    let many_grants: Vec<core.PkgGrant> = []
+    for i in 0..68 {
+        many_grants.push(core.PkgGrant { via: ["mid", "leaf$i"], caps: ["Fs"] })
+    }
+    let big_pkgs: Vec<core.PkgEntry> = [
+        core.PkgEntry {
+            id: "github:org/root", name: "root", kind: .Lib, tier: .Community, repo: "org/root",
+            deps: [core.PkgDep { name: "mid", source: "workspace" }],
+        },
+        core.PkgEntry {
+            id: "github:org/root#mid", name: "mid", kind: .Lib, tier: .Community, repo: "org/root", path: "mid",
+            deps: [core.PkgDep { name: "tail", source: "workspace", allow_ffi: true }],
+        },
+        core.PkgEntry {
+            id: "github:org/root#tail", name: "tail", kind: .Lib, tier: .Community, repo: "org/root", path: "tail",
+            ffi_detail: core.PkgFfiDetail { direct: true },
+        },
+    ]
+    let big_eg: Vec<Vec<core.PkgGrant>> = [many_grants, [], []]
+    let big_res = resolve_transitive_authority(move big_pkgs, big_eg.view_of())
+    assert big_res[0].ffi_detail.transitive
+    assert big_res[0].allow_ffi
+
+    // Duplicate `via` merging, explicit_grants[ci] FFI, `github:anomalyco/blood@sha#pkg/html`, and preserved pre-seeded `ffi_detail.dep`.
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let extra_pkgs: Vec<core.PkgEntry> = [
+        core.PkgEntry {
+            id: "github:org/app", name: "app", kind: .Lib, tier: .Community, repo: "org/app",
+            deps: [
+                core.PkgDep { name: "left", source: "workspace" },
+                core.PkgDep { name: "right", source: "workspace" },
+                core.PkgDep { name: "html", source: "github:anomalyco/blood@$sha#pkg/html" },
+            ],
+        },
+        core.PkgEntry {
+            id: "github:org/app#left", name: "left", kind: .Lib, tier: .Community, repo: "org/app", path: "left",
+            deps: [core.PkgDep { name: "shared", source: "workspace", caps: ["Fs"] }],
+        },
+        core.PkgEntry {
+            id: "github:org/app#right", name: "right", kind: .Lib, tier: .Community, repo: "org/app", path: "right",
+            deps: [core.PkgDep { name: "shared", source: "workspace", caps: ["Net"] }],
+        },
+        core.PkgEntry {
+            id: "github:org/app#shared", name: "shared", kind: .Lib, tier: .Community, repo: "org/app", path: "shared",
+        },
+        core.PkgEntry {
+            id: "html", name: "html", kind: .Lib, tier: .Official, repo: "anomalyco/blood", path: "pkg/html",
+            ffi_detail: core.PkgFfiDetail { direct: true },
+        },
+        core.PkgEntry {
+            id: "github:org/seeded", name: "seeded", kind: .Lib, tier: .Community, repo: "org/seeded",
+            ffi_detail: core.PkgFfiDetail { dep: true },
+        },
+    ]
+    let extra_eg: Vec<Vec<core.PkgGrant>> = [
+        [
+            core.PkgGrant { via: ["left", "shared"], caps: ["Env"] },
+            core.PkgGrant { via: ["left", "shared"], caps: ["Fs"] },
+        ],
+        [],
+        [core.PkgGrant { via: ["shared", "deep"], allow_ffi: true }],
+        [],
+        [],
+        [],
+    ]
+    let extra_res = resolve_transitive_authority(move extra_pkgs, extra_eg.view_of())
+    assert extra_res[0].ffi_detail.transitive
+    assert extra_res[0].allow_ffi
+    // Diamond + duplicate grants merge by `via[last]` ("shared"), unioning Env, Fs, and Net.
+    assert extra_res[0].ffi_detail.dep
+    let merged_hits: u64 = 0
+    let shared_tail_hits: u64 = 0
+    for g in extra_res[0].transitive_grants {
+        if !g.via.is_empty() && g.via[g.via.len() - 1] == "shared" {
+            shared_tail_hits += 1
+        }
+        if g.via == ["app", "left", "shared"] {
+            merged_hits += 1
+            assert g.caps == ["Env", "Fs", "Net"]
+        }
+    }
+    assert merged_hits == 1
+    assert shared_tail_hits == 1
+    // Pre-seeded `ffi_detail.dep` is preserved even with empty `deps`.
+    assert extra_res[5].ffi_detail.dep
+    assert extra_res[5].allow_ffi
+
+    // `cdepth >= 6` still sets `requires_grants == true`, and `build_pkg_install` preserves it.
+    let chain_pkgs: Vec<core.PkgEntry> = []
+    let chain_eg: Vec<Vec<core.PkgGrant>> = []
+    for i in 0..8u64 {
+        let deps: Vec<core.PkgDep> = if i < 7 {
+            let dcaps: Vec<str> = if i == 6 { ["Fs"] } else { [] }
+            [core.PkgDep { name: "n${i + 1}", source: "workspace", caps: dcaps }]
+        } else {
+            []
+        }
+        chain_pkgs.push(core.PkgEntry {
+            id: if i == 0 { "github:org/chain" } else { "github:org/chain#n$i" },
+            name: "n$i",
+            kind: .Lib,
+            tier: .Community,
+            repo: "org/chain",
+            path: if i == 0 { "" } else { "n$i" },
+            commit: sha.clone(),
+            caps_declared: true,
+            caps: [],
+            deps,
+        })
+        chain_eg.push([])
+    }
+    let chain_res = resolve_transitive_authority(move chain_pkgs, chain_eg.view_of())
+    assert chain_res[0].install.requires_grants
+    let (_, chain_info) = build_pkg_install(chain_res[0], InstallContext { core_release_tag: "v0.0.22" })
+    assert chain_info.requires_grants
+
+    // Target `caps` on pure-intermediate edge, non-FFI `explicit_grants[ci]`, and `apps/*` `.Lib` excluded from `official_by_name`.
+    let edge_pkgs: Vec<core.PkgEntry> = [
+        core.PkgEntry {
+            id: "github:org/e", name: "e", kind: .Lib, tier: .Community, repo: "org/e",
+            caps_declared: true, caps: [],
+            deps: [core.PkgDep { name: "mid", source: "workspace" }],
+        },
+        core.PkgEntry {
+            id: "github:org/e#mid", name: "mid", kind: .Lib, tier: .Community, repo: "org/e", path: "mid",
+            caps_declared: true, caps: [],
+            deps: [core.PkgDep { name: "leaf", source: "workspace" }],
+        },
+        core.PkgEntry {
+            id: "github:org/e#leaf", name: "leaf", kind: .Lib, tier: .Community, repo: "org/e", path: "leaf",
+            caps_declared: true, caps: ["Net"],
+        },
+        core.PkgEntry {
+            id: "github:org/g", name: "g", kind: .Lib, tier: .Community, repo: "org/g",
+            caps_declared: true, caps: [],
+            deps: [core.PkgDep { name: "gm", source: "workspace" }],
+        },
+        core.PkgEntry {
+            id: "github:org/g#gm", name: "gm", kind: .Lib, tier: .Community, repo: "org/g", path: "gm",
+            caps_declared: true, caps: [],
+        },
+        core.PkgEntry {
+            id: "apps/applib", name: "applib", kind: .Lib, tier: .Official, repo: "anomalyco/blood", path: "apps/applib",
+            ffi_detail: core.PkgFfiDetail { direct: true },
+        },
+        core.PkgEntry {
+            id: "github:org/consumer", name: "consumer", kind: .Lib, tier: .Community, repo: "org/consumer",
+            deps: [core.PkgDep { name: "applib", source: "blood" }],
+        },
+    ]
+    let edge_eg: Vec<Vec<core.PkgGrant>> = [
+        [],
+        [],
+        [],
+        [],
+        [core.PkgGrant { via: ["x", "y"], caps: ["Env"] }],
+        [],
+        [],
+    ]
+    let edge_res = resolve_transitive_authority(move edge_pkgs, edge_eg.view_of())
+    assert edge_res[0].install.requires_grants
+    let saw_net = for g in edge_res[0].transitive_grants {
+        if g.caps == ["Net"] { break true }
+    } else {
+        false
+    }
+    assert saw_net
+    assert edge_res[3].install.requires_grants
+    assert !edge_res[6].allow_ffi && !edge_res[6].ffi_detail.dep
+}
+
+test "make_ffi_detail preserves authority across redaction and apply_source_scans handles empty src_files" {
+    let pats = VerifyPatterns.compile()?
+    let rules = parse_denylist("secret-src\n")
+    let parsed = ParsedPackage {
+        name: "native",
+        has_ffi: true,
+        ffi_c_sources: ["c/secret-src.c"],
+        deps: [core.PkgDep { name: "secret-src", source: "path:../secret-src", allow_ffi: true }],
+    }
+    let raw_grants: Vec<core.PkgGrant> = [core.PkgGrant { via: ["a", "secret-src"], allow_ffi: true }]
+    let fd = make_ffi_detail(parsed, raw_grants.view_of(), pats, rules.view_of())
+    assert fd.c_sources.is_empty()
+    assert fd.native_code
+    assert fd.direct && fd.dep && fd.transitive
+
+    let ld_only = ParsedPackage { name: "ld", has_ffi: true, ffi_has_ld_flags: true }
+    let no_grants: Vec<core.PkgGrant> = []
+    let fd_ld = make_ffi_detail(ld_only, no_grants.view_of(), pats, rules.view_of())
+    assert fd_ld.native_code
+
+    // `clean_deps` preserves `path` vs `git` fallback when source is redacted.
+    let raw_deps: Vec<core.PkgDep> = [
+        core.PkgDep { name: "ok1", source: "path:../secret-src" },
+        core.PkgDep { name: "ok2", source: "https://example.com/secret-src.git" },
+    ]
+    let cd = clean_deps(raw_deps.view_of(), pats, rules.view_of())
+    assert cd.len() == 2 && cd[0].source == "path" && cd[1].source == "git"
+
+    // `apply_source_scans` with empty `src_files` and `repo_has_oversized`.
+    let empty_files: Vec<TreeFile> = []
+    let empty_scans: Map<str, SourceScan> = Map.new()
+    let (non_ffi, _) = apply_source_scans(
+        core.PkgEntry { id: "github:a/b", name: "b", kind: .Lib, tier: .Community },
+        empty_files.view_of(), false, "", empty_scans, pats, rules.view_of(),
+    )
+    assert non_ffi.unsafe_status == .None && non_ffi.unsafe_basis == .ManifestNoFfi
+
+    let (with_ffi, _) = apply_source_scans(
+        core.PkgEntry { id: "github:a/c", name: "c", kind: .Lib, tier: .Community, ffi_detail: core.PkgFfiDetail { direct: true } },
+        empty_files.view_of(), false, "", empty_scans, pats, rules.view_of(),
+    )
+    assert with_ffi.unsafe_status == .Unscanned && with_ffi.unsafe_basis == .None
+
+    let (std_e, _) = apply_source_scans(
+        core.PkgEntry { id: "std.empty", name: "std.empty", kind: .Std, tier: .Std },
+        empty_files.view_of(), false, "", empty_scans, pats, rules.view_of(),
+    )
+    assert std_e.unsafe_status == .Unscanned && std_e.unsafe_basis == .None
+
+    let one_oid = "cccccccccccccccccccccccccccccccccccccccc"
+    let one_file: Vec<TreeFile> = [TreeFile { path: "lib.blood", size: 16, oid: one_oid.clone() }]
+    let one_scans: Map<str, SourceScan> = Map.new()
+    one_scans.insert(one_oid, SourceScan { v: PKG_SCAN_VERSION, unsafe_refs: 0 })
+    let (ffi_ok, _) = apply_source_scans(
+        core.PkgEntry { id: "github:a/d", name: "d", kind: .Lib, tier: .Community, ffi_detail: core.PkgFfiDetail { direct: true } },
+        one_file.view_of(), false, "", one_scans, pats, rules.view_of(),
+    )
+    assert ffi_ok.unsafe_status == .None && ffi_ok.unsafe_basis == .SourceScan
+    let (ffi_over, _) = apply_source_scans(
+        core.PkgEntry { id: "github:a/d", name: "d", kind: .Lib, tier: .Community, ffi_detail: core.PkgFfiDetail { direct: true } },
+        one_file.view_of(), true, "", one_scans, pats, rules.view_of(),
+    )
+    assert ffi_over.unsafe_status == .Unscanned && ffi_over.unsafe_basis == .None
+    let (pure_over, _) = apply_source_scans(
+        core.PkgEntry { id: "github:a/e", name: "e", kind: .Lib, tier: .Community },
+        one_file.view_of(), true, "", one_scans, pats, rules.view_of(),
+    )
+    assert pure_over.unsafe_status == .None && pure_over.unsafe_basis == .ManifestNoFfi
+}
+
+test "serve routing, ETag matching, verifier regexes, and check_package_index" {
+    assert resolve_request_target("/packages", "") == .Redirect { location: "/packages/" }
+    assert resolve_request_target("/packages?q=csv", "") == .Redirect { location: "/packages/?q=csv" }
+    assert resolve_request_target("/watch/packages", "/watch") == .Redirect { location: "/watch/packages/" }
+    assert resolve_request_target("/packages/", "") == .File { rel: "packages/index.html", url_path: "/packages/" }
+    assert resolve_request_target("/api/search?q=http", "") == .File { rel: "api/search", url_path: "/api/search" }
+    assert resolve_request_target("/?", "") == .File { rel: "index.html", url_path: "/" }
+    assert resolve_request_target("/%61pi/search", "") == .File { rel: "api/search", url_path: "/api/search" }
+
+    let tag = compute_etag(b"hello")
+    assert etag_matches(tag, tag)
+    assert etag_matches("W/$tag", tag)
+    assert !etag_matches("w/$tag", tag)
+    assert etag_matches("\"other\", $tag", tag)
+    assert etag_matches("*", tag)
+    assert !etag_matches("\"other\"", tag)
+
+    let pats = VerifyPatterns.compile()?
+    assert pats.find_forbidden("caps: [] is a security sandbox").is_some()
+    assert pats.find_forbidden("caps: [] is an OS sandbox").is_some()
+    assert pats.find_forbidden("`caps: []` is a sandbox").is_some()
+    assert pats.find_forbidden("gho_1234567890abcdefghij").is_some()
+    assert pats.find_forbidden("https://user:pass@example.com/repo").is_some()
+    assert pats.find_forbidden("https://example.com:8080?email=a@b.com").is_none()
+    assert pats.find_forbidden("https://example.com:8080#v@1").is_none()
+    assert pats.find_forbidden("(https://example.com:443)@alice").is_none()
+    assert pats.find_forbidden(core.PKG_AUTHORITY_NOTE).is_none()
+
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let site = core.parse_site_url("https://blood-watch.example.com")?
+    let rels = mk_set(["packages/http.md", "packages/github/alice/widget.md"])
+    let valid = mk_test_pkg_index(sha)
+    assert (try check_package_index(valid, site, rels)).is_ok()
+
+    // Orphan / wrong-case / stray files under `packages/` rejected.
+    let orphan_rels = mk_set(["packages/http.md", "packages/github/alice/widget.md", "packages/orphan.md"])
+    assert (try check_package_index(valid, site, orphan_rels)).is_err()
+    let orphan_upper = mk_set(["packages/http.md", "packages/github/alice/widget.md", "packages/orphan.MD"])
+    assert (try check_package_index(valid, site, orphan_upper)).is_err()
+    let wrong_case = mk_set(["packages/http.md", "packages/github/alice/widget.md", "packages/HTTP.md"])
+    assert (try check_package_index(valid, site, wrong_case)).is_err()
+
+    // Community entry with bare `id: "http"`, empty `name`, and foreign `repo_url` rejected.
+    let bad_tier = valid.clone()
+    bad_tier.packages[0].tier = .Community
+    bad_tier.counts = core.compute_pkg_counts(bad_tier.packages.view_of(), 0, 0)
+    assert (try check_package_index(bad_tier, site, rels)).is_err()
+
+    let bad_name = valid.clone()
+    bad_name.packages[0].name = ""
+    assert (try check_package_index(bad_name, site, rels)).is_err()
+
+    let foreign_url = valid.clone()
+    foreign_url.packages[1].repo_url = "https://github.com/evil/widget"
+    assert (try check_package_index(foreign_url, site, rels)).is_err()
+
+    // Invalid core_commit rejected.
+    let bad_oid = valid.clone()
+    bad_oid.core_commit = "not-an-oid"
+    assert (try check_package_index(bad_oid, site, rels)).is_err()
+
+    // Mismatched endpoints rejected.
+    let bad_ep = valid.clone()
+    bad_ep.endpoints.search = "/wrong/search"
+    assert (try check_package_index(bad_ep, site, rels)).is_err()
+
+    // Mismatched github: id rejected.
+    let bad_gid = valid.clone()
+    bad_gid.packages[1].path = "sub"
+    assert (try check_package_index(bad_gid, site, rels)).is_err()
+
+    // Unsafe repo_url / release_url / inspect rejected.
+    let bad_url = valid.clone()
+    bad_url.packages[0].repo_url = "http://github.com/anomalyco/blood"
+    assert (try check_package_index(bad_url, site, rels)).is_err()
+
+    let bad_rel = valid.clone()
+    bad_rel.packages[0].install.release_url = "javascript:alert(1)"
+    assert (try check_package_index(bad_rel, site, rels)).is_err()
+
+    let bad_insp = valid.clone()
+    bad_insp.packages[0].install.inspect = "blood map 'http.*'; id"
+    assert (try check_package_index(bad_insp, site, rels)).is_err()
+
+    // Unsorted dep caps rejected.
+    let bad_dep = valid.clone()
+    bad_dep.packages[0].deps = [core.PkgDep { name: "x", source: "blood", caps: ["Net", "Fs"] }]
+    assert (try check_package_index(bad_dep, site, rels)).is_err()
+
+    // `native_code: true` allowed with `direct: true` and empty lists (e.g. `ld_flags`), rejected when `direct: false`.
+    let ok_nat = valid.clone()
+    ok_nat.packages[0].ffi_detail = core.PkgFfiDetail { direct: true, native_code: true }
+    ok_nat.packages[0].allow_ffi = true
+    ok_nat.packages[0].unsafe_status = .Unscanned
+    ok_nat.packages[0].unsafe_basis = .None
+    ok_nat.counts = core.compute_pkg_counts(ok_nat.packages.view_of(), 0, 0)
+    assert (try check_package_index(ok_nat, site, rels)).is_ok()
+
+    let bad_nat = valid.clone()
+    bad_nat.packages[0].ffi_detail = core.PkgFfiDetail { direct: false, native_code: true }
+    assert (try check_package_index(bad_nat, site, rels)).is_err()
+
+    // Inverse `unsafe_status` / `unsafe_basis` checks.
+    let bad_u1 = valid.clone()
+    bad_u1.packages[0].unsafe_status = .None
+    bad_u1.packages[0].unsafe_basis = .None
+    assert (try check_package_index(bad_u1, site, rels)).is_err()
+
+    let bad_u2 = valid.clone()
+    bad_u2.packages[0].unsafe_status = .Used
+    bad_u2.packages[0].unsafe_basis = .ManifestNoFfi
+    bad_u2.counts = core.compute_pkg_counts(bad_u2.packages.view_of(), 0, 0)
+    assert (try check_package_index(bad_u2, site, rels)).is_err()
+}
+
+test "dispatch_serve_request handles API, content negotiation, ETag/304, redirects, aliases, and 405" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bw-serve-") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let dir = tmp.path()
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let idx = mk_test_pkg_index(sha)
+        let setup: Result<(), CliError> = try {
+            ensure_public_dir(std.path.join(dir, "packages"))?
+            ensure_public_dir(std.path.join(dir, "packages/github/alice"))?
+            write_public_file(std.path.join(dir, "index.html"), b"<html>home</html>")?
+            write_public_file(std.path.join(dir, "llms.txt"), b"# Blood Watch\n")?
+            write_public_file(std.path.join(dir, "packages/index.html"), b"<html>pkgs</html>")?
+            write_public_file(std.path.join(dir, "packages/llms.txt"), b"# Packages\n")?
+            write_public_file(std.path.join(dir, "packages/http.md"), b"# http\n")?
+            write_public_file(std.path.join(dir, "packages/github/alice/widget.md"), b"# widget\n")?
+        }
+        if setup.is_ok() {
+            let idx_opt: Option<core.PkgIndex> = .Some(idx)
+
+            // `/api/search` prefers JSON when `application/json, text/markdown;q=0.5`.
+            let r_json = dispatch_serve_request(ServeRequest {
+                target: "/api/search?q=http",
+                accept: "application/json, text/markdown;q=0.5",
+                dir: dir.clone(),
+            }, idx_opt)
+            assert r_json.status == 200
+            assert r_json.header("Content-Type") == .Some("application/json; charset=utf-8")
+            let etag = r_json.header("ETag") ?? ""
+            assert !etag.is_empty()
+
+            // `ETag` / `304` omits `Content-Type`.
+            let r_304 = dispatch_serve_request(ServeRequest {
+                target: "/api/search?q=http",
+                accept: "application/json",
+                if_none_match: etag,
+                dir: dir.clone(),
+            }, idx_opt)
+            assert r_304.status == 304
+            assert r_304.header("Content-Type").is_none()
+
+            // `/%61pi/search` and `Accept: text/markdown`.
+            let r_enc = dispatch_serve_request(ServeRequest {
+                target: "/%61pi/search?q=http",
+                accept: "text/markdown",
+                dir: dir.clone(),
+            }, idx_opt)
+            assert r_enc.status == 200
+            assert r_enc.header("Content-Type") == .Some("text/markdown; charset=utf-8")
+
+            // `/api/info` JSON and Markdown.
+            let r_info = dispatch_serve_request(ServeRequest {
+                target: "/api/info?id=http",
+                accept: "application/json",
+                dir: dir.clone(),
+            }, idx_opt)
+            assert r_info.status == 200
+            assert r_info.header("Content-Type") == .Some("application/json; charset=utf-8")
+
+            let r_info_md = dispatch_serve_request(ServeRequest {
+                target: "/api/info?id=http",
+                accept: "text/markdown",
+                dir: dir.clone(),
+            }, idx_opt)
+            assert r_info_md.status == 200
+            assert r_info_md.header("Content-Type") == .Some("text/markdown; charset=utf-8")
+
+            // `/packages` `301` includes `Vary: Accept`; with `Accept: text/markdown` returns 200 + CORS.
+            let r_pkg_301 = dispatch_serve_request(ServeRequest {
+                target: "/packages?q=http",
+                dir: dir.clone(),
+            }, idx_opt)
+            assert r_pkg_301.status == 301
+            assert r_pkg_301.header("Location") == .Some("/packages/?q=http")
+            assert r_pkg_301.header("Vary") == .Some("Accept")
+
+            let r_pkg_md = dispatch_serve_request(ServeRequest {
+                target: "/packages",
+                accept: "text/markdown",
+                dir: dir.clone(),
+            }, idx_opt)
+            assert r_pkg_md.status == 200
+            assert r_pkg_md.header("Access-Control-Allow-Origin") == .Some("*")
+
+            // Extensionless `/packages/http` and `/http` gating.
+            let r_ext_302 = dispatch_serve_request(ServeRequest { target: "/packages/http", dir: dir.clone() }, idx_opt)
+            assert r_ext_302.status == 302
+            assert r_ext_302.header("Location") == .Some("/packages/http.md")
+            assert r_ext_302.header("Vary") == .Some("Accept")
+
+            let r_ext_md = dispatch_serve_request(ServeRequest { target: "/packages/http", accept: "text/markdown", dir: dir.clone() }, idx_opt)
+            assert r_ext_md.status == 200
+            assert r_ext_md.header("Vary") == .Some("Accept")
+
+            let r_bare_404 = dispatch_serve_request(ServeRequest { target: "/http", dir: dir.clone() }, idx_opt)
+            assert r_bare_404.status == 404
+            assert r_bare_404.header("Vary") == .Some("Accept")
+
+            // `/http.md.md`, `/http.MD.md`, whitespace-encoded aliases, `/packages/http/`, and `/packages/alice/widget` are 404.
+            assert dispatch_serve_request(ServeRequest { target: "/http.md.md", dir: dir.clone() }, idx_opt).status == 404
+            assert dispatch_serve_request(ServeRequest { target: "/http.MD.md", dir: dir.clone() }, idx_opt).status == 404
+            assert dispatch_serve_request(ServeRequest { target: "/http.md%20.md", dir: dir.clone() }, idx_opt).status == 404
+            assert dispatch_serve_request(ServeRequest { target: "/%20http.md", dir: dir.clone() }, idx_opt).status == 404
+            assert dispatch_serve_request(ServeRequest { target: "/packages/http.md%20", dir: dir.clone() }, idx_opt).status == 404
+            assert dispatch_serve_request(ServeRequest { target: "/packages/http/", dir: dir.clone() }, idx_opt).status == 404
+            assert dispatch_serve_request(ServeRequest { target: "/packages/alice/widget", accept: "text/markdown", dir: dir.clone() }, idx_opt).status == 404
+
+            // `/?` serves `index.html`.
+            let r_root_q = dispatch_serve_request(ServeRequest { target: "/?", dir: dir.clone() }, idx_opt)
+            assert r_root_q.status == 200
+            assert r_root_q.header("Content-Type") == .Some("text/html; charset=utf-8")
+
+            // `POST /api/search` returns 405 JSON with `Allow` and CORS.
+            let r_405 = dispatch_serve_request(ServeRequest {
+                is_get_or_head: false,
+                target: "/api/search",
+                dir: dir.clone(),
+            }, idx_opt)
+            assert r_405.status == 405
+            assert r_405.header("Allow") == .Some("GET, HEAD")
+            assert r_405.header("Content-Type") == .Some("application/json; charset=utf-8")
+            assert r_405.header("Access-Control-Allow-Origin") == .Some("*")
+            let body_405 = std.text.from_utf8_lossy(r_405.body.as_bytes())
+            assert body_405.contains("\"method_not_allowed\"")
+        }
+        tmp.close_quiet()
+        assert setup.is_ok()
+    }
+}

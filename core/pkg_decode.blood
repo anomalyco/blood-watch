@@ -1,0 +1,246 @@
+namespace core
+
+// Compact #bw-data decoder for `/packages/` on wasm32 (reuses `core/decode.blood` Pull helpers
+// so `app.wasm` stays well under 1 MiB under `--opt z`).
+
+
+@inline(never)
+priv fn rd_opt_str(mut p: std.json.Pull) -> Option<str> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        .None
+    } else {
+        .Some(rd_str(mut p)?)
+    }
+}
+
+@inline(never)
+priv fn rd_str_vec(mut p: std.json.Pull) -> Vec<str> fails { std.json.Bad } {
+    enter_arr(mut p)?
+    let out: Vec<str> = []
+    while next_elem(mut p)? {
+        out.push(rd_str(mut p)?)
+    }
+    out
+}
+
+@inline(never)
+priv fn rd_pkg_ffi(mut p: std.json.Pull) -> PkgFfiDetail fails { std.json.Bad } {
+    enter_obj(mut p)?
+    let out = PkgFfiDetail {}
+    let seen: u64 = 0
+    let keys = "direct,dep,transitive,c_sources,libs,frameworks,symbols,native_code"
+    while next_field(mut p, keys, mut seen, 0)? is .Some(idx) {
+        match idx {
+            0 => out.direct = rd_bool(mut p)?
+            1 => out.dep = rd_bool(mut p)?
+            2 => out.transitive = rd_bool(mut p)?
+            3 => out.c_sources = rd_str_vec(mut p)?
+            4 => out.libs = rd_str_vec(mut p)?
+            5 => out.frameworks = rd_str_vec(mut p)?
+            6 => out.symbols = rd_str_vec(mut p)?
+            _ => out.native_code = rd_bool(mut p)?
+        }
+    }
+    out
+}
+
+@inline(never)
+priv fn rd_pkg_install(mut p: std.json.Pull) -> PkgInstall fails { std.json.Bad } {
+    enter_obj(mut p)?
+    let out = PkgInstall {}
+    let seen: u64 = 0
+    let keys = "spec,command_with_flags,blood_install,blood_install_status,brew,release_url,release_version,from_source,inspect,requires_grants"
+    while next_field(mut p, keys, mut seen, 0)? is .Some(idx) {
+        match idx {
+            0 => out.spec = rd_str(mut p)?
+            1 => out.command_with_flags = rd_str(mut p)?
+            2 => out.blood_install = rd_str(mut p)?
+            3 => out.blood_install_status = rd_str(mut p)?
+            4 => out.brew = rd_str(mut p)?
+            5 => out.release_url = rd_str(mut p)?
+            6 => out.release_version = rd_str(mut p)?
+            7 => out.from_source = rd_str(mut p)?
+            8 => out.inspect = rd_str(mut p)?
+            _ => out.requires_grants = rd_bool(mut p)?
+        }
+    }
+    out
+}
+
+@inline(never)
+priv fn rd_pkg_endpoints(mut p: std.json.Pull) -> PkgEndpoints fails { std.json.Bad } {
+    enter_obj(mut p)?
+    let out = PkgEndpoints {}
+    let seen: u64 = 0
+    let keys = "index,data_index,search,info,llms,llms_full,web"
+    while next_field(mut p, keys, mut seen, 0)? is .Some(idx) {
+        let v = rd_str(mut p)?
+        match idx {
+            0 => out.index = v
+            1 => out.data_index = v
+            2 => out.search = v
+            3 => out.info = v
+            4 => out.llms = v
+            5 => out.llms_full = v
+            _ => out.web = v
+        }
+    }
+    out
+}
+
+@inline(never)
+priv fn rd_pkg_counts(mut p: std.json.Pull) -> PkgCounts fails { std.json.Bad } {
+    enter_obj(mut p)?
+    let out = PkgCounts {}
+    let seen: u64 = 0
+    let keys = "total,primary,repos,std,official,anomaly,community,libs,clis,no_ffi,pure,zero_unsafe,tagged,with_api,skipped_mirrors,skipped_members"
+    while next_field(mut p, keys, mut seen, 0)? is .Some(idx) {
+        let v = rd_u64(mut p)?
+        match idx {
+            0 => out.total = v
+            1 => out.primary = v
+            2 => out.repos = v
+            3 => out.std_count = v
+            4 => out.official = v
+            5 => out.anomaly = v
+            6 => out.community = v
+            7 => out.libs = v
+            8 => out.clis = v
+            9 => out.no_ffi = v
+            10 => out.pure = v
+            11 => out.zero_unsafe = v
+            12 => out.tagged = v
+            13 => out.with_api = v
+            14 => out.skipped_mirrors = v
+            _ => out.skipped_members = v
+        }
+    }
+    out
+}
+
+@inline(never)
+priv fn rd_pkg_entry(mut p: std.json.Pull) -> PkgEntry fails { std.json.Bad } {
+    enter_obj(mut p)?
+    let out = PkgEntry {}
+    let seen: u64 = 0
+    // Unknown/stripped fields (deps, transitive_grants, test_caps, prebuilt_targets) are skipped by next_field.
+    // Bits 0..=1 (`id`, `name`) are required (0x3).
+    let keys = "id,name,kind,tier,availability,maturity,category,summary,repo,owner,path,commit,ref,latest_tag,version,toolchain,toolchain_source,toolchain_current,entry,license,stars,pushed_at,archived,primary,repo_packages,lines,files,caps_declared,caps,allow_ffi,ffi_detail,unsafe_status,unsafe_basis,unaudited_crypto,install_cmd,install,topics,api_count,docs_md_url,repo_url"
+    while next_field(mut p, keys, mut seen, 0x3)? is .Some(idx) {
+        match idx {
+            0 => out.id = rd_str(mut p)?
+            1 => out.name = rd_str(mut p)?
+            2 => {
+                let .Some(v) = parse_pkg_kind(rd_str(mut p)?) else { fail bad_at(p.offset(), "PkgKind", .Str) }
+                out.kind = v
+            }
+            3 => {
+                let .Some(v) = parse_pkg_tier(rd_str(mut p)?) else { fail bad_at(p.offset(), "PkgTier", .Str) }
+                out.tier = v
+            }
+            4 => {
+                let .Some(v) = parse_pkg_avail(rd_str(mut p)?) else { fail bad_at(p.offset(), "PkgAvail", .Str) }
+                out.availability = v
+            }
+            5 => {
+                let .Some(v) = parse_pkg_maturity(rd_str(mut p)?) else { fail bad_at(p.offset(), "PkgMaturity", .Str) }
+                out.maturity = v
+            }
+            6 => out.category = rd_str(mut p)?
+            7 => out.summary = rd_str(mut p)?
+            8 => out.repo = rd_str(mut p)?
+            9 => out.owner = rd_str(mut p)?
+            10 => out.path = rd_str(mut p)?
+            11 => out.commit = rd_str(mut p)?
+            12 => out.git_ref = rd_str(mut p)?
+            13 => out.latest_tag = rd_opt_str(mut p)?
+            14 => out.version = rd_str(mut p)?
+            15 => out.toolchain = rd_str(mut p)?
+            16 => {
+                let .Some(v) = parse_toolchain_source(rd_str(mut p)?) else { fail bad_at(p.offset(), "ToolchainSource", .Str) }
+                out.toolchain_source = v
+            }
+            17 => out.toolchain_current = rd_bool(mut p)?
+            18 => out.entry = rd_str(mut p)?
+            19 => out.license = rd_opt_str(mut p)?
+            20 => out.stars = rd_u64(mut p)?
+            21 => out.pushed_at = rd_str(mut p)?
+            22 => out.archived = rd_bool(mut p)?
+            23 => out.primary = rd_bool(mut p)?
+            24 => out.repo_packages = rd_u64(mut p)?
+            25 => out.lines = rd_u64(mut p)?
+            26 => out.files = rd_u64(mut p)?
+            27 => out.caps_declared = rd_bool(mut p)?
+            28 => out.caps = rd_str_vec(mut p)?
+            29 => out.allow_ffi = rd_bool(mut p)?
+            30 => out.ffi_detail = rd_pkg_ffi(mut p)?
+            31 => {
+                let .Some(v) = parse_unsafe_status(rd_str(mut p)?) else { fail bad_at(p.offset(), "UnsafeStatus", .Str) }
+                out.unsafe_status = v
+            }
+            32 => {
+                let .Some(v) = parse_unsafe_basis(rd_str(mut p)?) else { fail bad_at(p.offset(), "UnsafeBasis", .Str) }
+                out.unsafe_basis = v
+            }
+            33 => out.unaudited_crypto = rd_bool(mut p)?
+            34 => out.install_cmd = rd_str(mut p)?
+            35 => out.install = rd_pkg_install(mut p)?
+            36 => out.topics = rd_str_vec(mut p)?
+            37 => out.api_count = rd_u64(mut p)?
+            38 => out.docs_md_url = rd_str(mut p)?
+            _ => out.repo_url = rd_str(mut p)?
+        }
+    }
+    out
+}
+
+/// Decodes a `PkgIndex` JSON payload (typically the slimmed `#bw-data` on `/packages/`).
+///
+/// Skips `test_caps`, `transitive_grants`, `deps`, and `prebuilt_targets` on each entry because
+/// they are unused by the browser client.
+pub fn decode_pkg_index(raw: str) -> PkgIndex fails { std.json.Bad } {
+    decode_pkg_index_bytes(raw)?
+}
+
+priv fn decode_pkg_index_bytes(bytes: [u8]) -> PkgIndex fails { std.json.Bad } {
+    let p = std.json.Pull.new(bytes)
+    enter_obj(mut p)?
+    let out = PkgIndex {
+        schema_version: PKG_SCHEMA_VERSION,
+        format: PKG_FORMAT,
+        authority_note: PKG_AUTHORITY_NOTE,
+        counts: PkgCounts {},
+        packages: [],
+    }
+    let seen: u64 = 0
+    // Requires `schema_version` (0), `format` (1), `authority_note` (7), `counts` (9), and `packages` (10) -> 0x683.
+    let keys = "schema_version,format,generated_at,latest_toolchain,core_repo,core_commit,core_release_tag,authority_note,endpoints,counts,packages"
+    while next_field(mut p, keys, mut seen, 0x683)? is .Some(idx) {
+        match idx {
+            0 => out.schema_version = rd_u64(mut p)?
+            1 => out.format = rd_str(mut p)?
+            2 => out.generated_at = rd_str(mut p)?
+            3 => out.latest_toolchain = rd_str(mut p)?
+            4 => out.core_repo = rd_str(mut p)?
+            5 => out.core_commit = rd_str(mut p)?
+            6 => out.core_release_tag = rd_str(mut p)?
+            7 => out.authority_note = rd_str(mut p)?
+            8 => out.endpoints = rd_pkg_endpoints(mut p)?
+            9 => out.counts = rd_pkg_counts(mut p)?
+            _ => {
+                enter_arr(mut p)?
+                while next_elem(mut p)? {
+                    out.packages.push(rd_pkg_entry(mut p)?)
+                }
+            }
+        }
+    }
+    if !p.at_end() {
+        fail bad_at(p.offset(), "end of input", .Other)
+    }
+    if out.schema_version != PKG_SCHEMA_VERSION || out.format != PKG_FORMAT {
+        fail bad_at(0, PKG_FORMAT, .Str)
+    }
+    out
+}

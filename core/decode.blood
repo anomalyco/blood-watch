@@ -2,8 +2,8 @@ namespace core
 
 // Compact #bw-data decoder for the wasm32 client; swap back to std.json.decode<Data> once derived decoders shrink under --opt z.
 
-priv const KEY_UNKNOWN: u32 = 32
-priv const KEY_END: u32 = 33
+priv const KEY_UNKNOWN: u32 = 64
+priv const KEY_END: u32 = 65
 
 @cold
 priv fn bad_at(at: u64, expected: str, found: std.json.Token) -> std.json.Bad {
@@ -57,7 +57,7 @@ priv fn find_key(raw: [u8], keys: str) -> u32 {
 }
 
 @inline(never)
-priv fn next_field(mut p: std.json.Pull, keys: str, mut seen: u32, required: u32) -> Option<u32> fails { std.json.Bad } {
+priv fn next_field(mut p: std.json.Pull, keys: str, mut seen: u64, required: u64) -> Option<u32> fails { std.json.Bad } {
     loop {
         let idx: u32 = match p.next_field_key()? {
             .Some(raw) => find_key(raw, keys)
@@ -70,8 +70,8 @@ priv fn next_field(mut p: std.json.Pull, keys: str, mut seen: u32, required: u32
             return .None
         }
         if idx < KEY_UNKNOWN {
-            let one: u32 = 1
-            let bit = one << idx
+            let one: u64 = 1
+            let bit = one << idx.to_u64()
             if (seen & bit) != 0 {
                 fail bad_at(p.offset(), "unique field", .Str)
             }
@@ -115,7 +115,7 @@ priv fn zero_totals() -> Totals {
 priv fn rd_group_totals(mut p: std.json.Pull) -> GroupTotals fails { std.json.Bad } {
     enter_obj(mut p)?
     let out = zero_group_totals()
-    let seen: u32 = 0
+    let seen: u64 = 0
     while next_field(mut p, "repos,files,lines,codeLines", mut seen, 0xf)? is .Some(idx) {
         let v = rd_u64(mut p)?
         match idx {
@@ -132,7 +132,7 @@ priv fn rd_groups(mut p: std.json.Pull) -> Groups fails { std.json.Bad } {
     enter_obj(mut p)?
     let z = zero_group_totals()
     let out = Groups { core: z, anomaly: z, community: z }
-    let seen: u32 = 0
+    let seen: u64 = 0
     while next_field(mut p, "core,anomaly,community", mut seen, 0x7)? is .Some(idx) {
         let v = rd_group_totals(mut p)?
         match idx {
@@ -148,7 +148,7 @@ priv fn rd_groups(mut p: std.json.Pull) -> Groups fails { std.json.Bad } {
 priv fn rd_kind_totals(mut p: std.json.Pull) -> KindTotals fails { std.json.Bad } {
     enter_obj(mut p)?
     let out = zero_kind_totals()
-    let seen: u32 = 0
+    let seen: u64 = 0
     while next_field(mut p, "files,lines,codeLines", mut seen, 0x7)? is .Some(idx) {
         let v = rd_u64(mut p)?
         match idx {
@@ -164,7 +164,7 @@ priv fn rd_kinds(mut p: std.json.Pull) -> Kinds fails { std.json.Bad } {
     enter_obj(mut p)?
     let z = zero_kind_totals()
     let out = Kinds { source: z, r#test: z, generated: z, vendor: z }
-    let seen: u32 = 0
+    let seen: u64 = 0
     while next_field(mut p, "source,test,generated,vendor", mut seen, 0xf)? is .Some(idx) {
         let v = rd_kind_totals(mut p)?
         match idx {
@@ -180,7 +180,7 @@ priv fn rd_kinds(mut p: std.json.Pull) -> Kinds fails { std.json.Bad } {
 priv fn rd_repo_creation(mut p: std.json.Pull) -> DailyRepoCreation fails { std.json.Bad } {
     enter_obj(mut p)?
     let out = DailyRepoCreation { date: "", created: 0, cumulative: 0, partial: false }
-    let seen: u32 = 0
+    let seen: u64 = 0
     while next_field(mut p, "date,created,cumulative,partial", mut seen, 0xf)? is .Some(idx) {
         match idx {
             0 => out.date = rd_str(mut p)?
@@ -195,7 +195,7 @@ priv fn rd_repo_creation(mut p: std.json.Pull) -> DailyRepoCreation fails { std.
 priv fn rd_star_point(mut p: std.json.Pull) -> StarPoint fails { std.json.Bad } {
     enter_obj(mut p)?
     let out = StarPoint { at: "", stars: 0 }
-    let seen: u32 = 0
+    let seen: u64 = 0
     while next_field(mut p, "at,stars", mut seen, 0x3)? is .Some(idx) {
         if idx == 0 { out.at = rd_str(mut p)? } else { out.stars = rd_u64(mut p)? }
     }
@@ -205,7 +205,7 @@ priv fn rd_star_point(mut p: std.json.Pull) -> StarPoint fails { std.json.Bad } 
 priv fn rd_release(mut p: std.json.Pull) -> ReleaseEntry fails { std.json.Bad } {
     enter_obj(mut p)?
     let out = ReleaseEntry { tag: "", at: "" }
-    let seen: u32 = 0
+    let seen: u64 = 0
     while next_field(mut p, "tag,at", mut seen, 0x3)? is .Some(idx) {
         let v = rd_str(mut p)?
         if idx == 0 { out.tag = v } else { out.at = v }
@@ -217,7 +217,7 @@ priv fn rd_release(mut p: std.json.Pull) -> ReleaseEntry fails { std.json.Bad } 
 priv fn rd_totals(mut p: std.json.Pull) -> Totals fails { std.json.Bad } {
     enter_obj(mut p)?
     let out = zero_totals()
-    let seen: u32 = 0
+    let seen: u64 = 0
     let keys = "repos,owners,communityOwners,files,lines,codeLines,grossFiles,grossLines,grossCodeLines,duplicateFiles,duplicateLines,preLaunchRepos,newReposSinceLaunch,bloodFirstRepos,coreStars,coreForks"
     while next_field(mut p, keys, mut seen, 0xffff)? is .Some(idx) {
         let v = rd_u64(mut p)?
@@ -253,7 +253,7 @@ priv fn rd_client_point(mut p: std.json.Pull) -> ClientPoint fails { std.json.Ba
         community_lines: 0,
         community_code_lines: 0,
     }
-    let seen: u32 = 0
+    let seen: u64 = 0
     let keys = "date,repos,lines,codeLines,communityLines,communityCodeLines"
     while next_field(mut p, keys, mut seen, 0x3f)? is .Some(idx) {
         if idx == 0 {
@@ -275,7 +275,7 @@ priv fn rd_client_point(mut p: std.json.Pull) -> ClientPoint fails { std.json.Ba
 priv fn rd_max_counts(mut p: std.json.Pull) -> MaxCounts fails { std.json.Bad } {
     enter_obj(mut p)?
     let out = MaxCounts { lines: 0, code_lines: 0 }
-    let seen: u32 = 0
+    let seen: u64 = 0
     while next_field(mut p, "lines,codeLines", mut seen, 0x3)? is .Some(idx) {
         let v = rd_u64(mut p)?
         if idx == 0 { out.lines = v } else { out.code_lines = v }
@@ -324,7 +324,7 @@ priv fn rd_row(mut p: std.json.Pull) -> Row fails { std.json.Bad } {
         contains: [],
         note: "",
     }
-    let seen: u32 = 0
+    let seen: u64 = 0
     let keys = "name,group,description,commit,files,lines,codeLines,stars,createdAt,pushedAt,mostly,contains,note"
     while next_field(mut p, keys, mut seen, 0x1fff)? is .Some(idx) {
         if idx == 1 {
@@ -383,7 +383,7 @@ priv fn decode_data_bytes(bytes: [u8]) -> Data fails { std.json.Bad } {
         release: .None,
         launch: "",
     }
-    let seen: u32 = 0
+    let seen: u64 = 0
     // `release` is index 11 and optional; bits 0..=10 (0x7ff) are required.
     let keys = "groups,kinds,repoCreation,starHistory,date,totals,points,repos,max,core,launch,release"
     while next_field(mut p, keys, mut seen, 0x7ff)? is .Some(idx) {

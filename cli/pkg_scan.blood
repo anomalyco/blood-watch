@@ -1,0 +1,1082 @@
+namespace cmd
+
+/// Cache schema version for `pkg_scans.json.gz`. Bump when `scan_blood_source` changes.
+pub const PKG_SCAN_VERSION: u64 = 3
+
+/// Cached per-blob result of `scan_blood_source`.
+@derive(Eq, std.Show, std.Json)
+pub struct SourceScan {
+    pub v: u64 = PKG_SCAN_VERSION
+    pub ns: str = ""
+    @std.Json(omit_empty: true)
+    pub doc: str = ""
+    pub unsafe_refs: u64 = 0
+    pub api_total: u64 = 0
+    @std.Json(omit_empty: true)
+    pub sigs: Vec<core.PkgApiItem> = []
+}
+
+// ---------------------------------------------------------------------------
+// Shared lexical helpers (comments, strings, raw strings, char literals)
+// ---------------------------------------------------------------------------
+
+priv fn is_blood_ws(b: u8) -> bool {
+    b == ' ' || (b >= 9 && b <= 13)
+}
+
+priv fn is_blood_nl(b: u8) -> bool {
+    b == '\n' || b == '\r'
+}
+
+priv fn is_blood_hws(b: u8) -> bool {
+    is_blood_ws(b) && !is_blood_nl(b)
+}
+
+priv fn skip_line_comment(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && !is_blood_nl(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn skip_bom_and_shebang(s: str) -> u64 {
+    let len = s.len()
+    let i: u64 = if len >= 3 && s.byte(0) == 0xef && s.byte(1) == 0xbb && s.byte(2) == 0xbf {
+        3
+    } else {
+        0
+    }
+    if std.text.matches_at(s, i, "#!") {
+        i = skip_line_comment(s, i)
+        if i < len && s.byte(i) == '\r' { i += 1 }
+        if i < len && s.byte(i) == '\n' { i += 1 }
+    }
+    i
+}
+
+priv fn skip_block_comment_checked(s: str, from: u64) -> (u64, bool) {
+    // `from` points at `/*`.
+    let len = s.len()
+    let i = from + 2
+    let depth: u64 = 1
+    while i < len && depth > 0 {
+        if i + 1 < len && s.byte(i) == '/' && s.byte(i + 1) == '*' {
+            depth += 1
+            i += 2
+        } else if i + 1 < len && s.byte(i) == '*' && s.byte(i + 1) == '/' {
+            depth -= 1
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    (i, depth == 0)
+}
+
+priv fn skip_block_comment(s: str, from: u64) -> u64 {
+    skip_block_comment_checked(s, from).0
+}
+
+priv fn skip_ws_and_comments(s: str, from: u64) -> u64 {
+    let len = s.len()
+    let i = from
+    while i < len {
+        let b = s.byte(i)
+        if is_blood_ws(b) {
+            i += 1
+        } else if b == '/' && i + 1 < len && s.byte(i + 1) == '/' {
+            i = skip_line_comment(s, i)
+        } else if b == '/' && i + 1 < len && s.byte(i + 1) == '*' {
+            i = skip_block_comment(s, i)
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn is_id_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_'
+}
+
+priv fn is_id_cont(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn is_prefixed_string(s: str, at: u64) -> bool {
+    let len = s.len()
+    if at + 1 >= len { return false }
+    let b = s.byte(at)
+    if (b != 'b' && b != 'c') || s.byte(at + 1) != '"' { return false }
+    at == 0 || !is_id_cont(s.byte(at - 1))
+}
+
+priv fn raw_string_hashes(s: str, at: u64) -> Option<(u64, u64)> {
+    // Matches `r"..."`, `r#"..."#`, `r##"..."##`, returning `(hashes, body_start)`.
+    let len = s.len()
+    if at >= len || s.byte(at) != 'r' { return .None }
+    if at > 0 && is_id_cont(s.byte(at - 1)) { return .None }
+    let i = at + 1
+    let hashes: u64 = 0
+    while i < len && s.byte(i) == '#' {
+        hashes += 1
+        i += 1
+    }
+    if i < len && s.byte(i) == '"' {
+        .Some((hashes, i + 1))
+    } else {
+        .None
+    }
+}
+
+priv fn scan_raw_string(s: str, hashes: u64, body_start: u64) -> (u64, u64) {
+    // Returns `(body_end, after_close)`.
+    let len = s.len()
+    let i = body_start
+    while i < len {
+        if s.byte(i) == '"' && hashes < len - i {
+            let ok = for k in 0..hashes {
+                if s.byte(i + 1 + k) != '#' { break false }
+            } else {
+                true
+            }
+            if ok {
+                return (i, i + 1 + hashes)
+            }
+        }
+        i += 1
+    }
+    (len, len)
+}
+
+priv fn skip_escaped_unit(s: str, bs_at: u64) -> u64 {
+    let len = s.len()
+    if bs_at + 1 >= len { return len }
+    if s.byte(bs_at + 1) < 128 { return bs_at + 2 }
+    let j = bs_at + 2
+    while j < len && s.byte(j) >= 128 { j += 1 }
+    j
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u32()) }
+    else if b >= 'a' && b <= 'f' { .Some((b - 'a' + 10).to_u32()) }
+    else if b >= 'A' && b <= 'F' { .Some((b - 'A' + 10).to_u32()) }
+    else { .None }
+}
+
+priv fn char_escape_end(s: str, i: u64) -> Option<u64> {
+    // Matches Blood 0.0.22 `string_escape_bytes`.
+    let len = s.len()
+    if i >= len || len - i < 2 { return .None }
+    let e = s.byte(i + 1)
+    if e == 'x' {
+        if len - i < 4 { return .None }
+        let .Some(hi) = hex_val(s.byte(i + 2)) else { return .None }
+        let .Some(lo) = hex_val(s.byte(i + 3)) else { return .None }
+        if hi * 16 + lo > 127 { return .None }
+        return .Some(i + 4)
+    }
+    if e == 'u' {
+        if len - i < 3 || s.byte(i + 2) != '{' { return .None }
+        let digits = if len - i > 3 && s.byte(i + 3) == '+' { i + 4 } else { i + 3 }
+        let j = digits
+        let n: u32 = 0
+        while j < len {
+            let b = s.byte(j)
+            if b == '}' {
+                if j == digits || (n >= 55296 && n <= 57343) { return .None }
+                return .Some(j + 1)
+            }
+            let .Some(d) = hex_val(b) else { return .None }
+            if n > 69631 { return .None }
+            let next = n * 16 + d
+            if next > 1114111 { return .None }
+            n = next
+            j += 1
+        }
+        return .None
+    }
+    match e {
+        '"' | '\'' | '\\' | 'n' | 'r' | 't' | '0' => .Some(i + 2)
+        _ => .None
+    }
+}
+
+priv fn utf8_scalar_len(s: str, i: u64) -> u64 {
+    let len = s.len()
+    if i >= len { return 0 }
+    let b = s.byte(i)
+    if b < 128 { return 1 }
+    let n: u64 = if b >= 0xc2 && b <= 0xdf {
+        2
+    } else if b >= 0xe0 && b <= 0xef {
+        3
+    } else if b >= 0xf0 && b <= 0xf4 {
+        4
+    } else {
+        return 0
+    }
+    if len - i < n { return 0 }
+    for k in 1..n {
+        let cb = s.byte(i + k)
+        if cb < 0x80 || cb > 0xbf { return 0 }
+    }
+    n
+}
+
+priv fn skip_char_lit(s: str, at: u64) -> u64 {
+    // Matches Blood 0.0.22 `string_char_end`.
+    let len = s.len()
+    let i = at + 1
+    if i >= len { return len }
+    let b = s.byte(i)
+    if b == '\'' || is_blood_nl(b) { return at + 1 }
+    let end = if b == '\\' {
+        match char_escape_end(s, i) {
+            .Some(hi) => hi
+            .None => return at + 1
+        }
+    } else {
+        let step = utf8_scalar_len(s, i)
+        if step == 0 { return at + 1 }
+        i + step
+    }
+    if end < len && s.byte(end) == '\'' { end + 1 } else { at + 1 }
+}
+
+priv fn matches_dot_unsafe(src: str, after_std: u64) -> bool {
+    let p = skip_ws_and_comments(src, after_std)
+    if p >= src.len() || src.byte(p) != '.' { return false }
+    let q = skip_ws_and_comments(src, p + 1)
+    let after = if std.text.matches_at(src, q, "Unsafe") {
+        q + 6
+    } else if std.text.matches_at(src, q, "r#Unsafe") {
+        q + 8
+    } else {
+        return false
+    }
+    after == src.len() || !is_id_cont(src.byte(after))
+}
+
+priv fn skip_balanced_braces_flat(s: str, from: u64) -> u64 {
+    let len = s.len()
+    let i = from
+    let bdepth: u64 = 1
+    let in_str = false
+    while i < len && bdepth > 0 {
+        let b = s.byte(i)
+        if b == '\\' {
+            i = skip_escaped_unit(s, i)
+            continue
+        }
+        if b == '"' {
+            in_str = !in_str
+            i += 1
+            continue
+        }
+        if !in_str {
+            if b == '{' { bdepth += 1 }
+            else if b == '}' { bdepth -= 1 }
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn scan_interp_expr(s: str, from: u64, depth: u64, mut unsafe_refs: u64) -> u64 {
+    let len = s.len()
+    let i = from
+    let bdepth: u64 = 1
+    let prev_was_dot = false
+    while i < len && bdepth > 0 {
+        let b = s.byte(i)
+        if is_blood_ws(b) {
+            i += 1
+            continue
+        }
+        if b == '/' && i + 1 < len && s.byte(i + 1) == '/' {
+            i = skip_line_comment(s, i)
+            continue
+        }
+        if b == '/' && i + 1 < len && s.byte(i + 1) == '*' {
+            i = skip_block_comment(s, i)
+            continue
+        }
+        if b == 'r' {
+            if raw_string_hashes(s, i) is .Some(rh) {
+                i = scan_raw_string(s, rh.0, rh.1).1
+                prev_was_dot = false
+                continue
+            }
+        }
+        if is_prefixed_string(s, i) {
+            i = skip_blood_string(s, i + 1, false, depth, mut unsafe_refs)
+            prev_was_dot = false
+            continue
+        }
+        if b == '"' {
+            i = skip_blood_string(s, i, true, depth, mut unsafe_refs)
+            prev_was_dot = false
+            continue
+        }
+        if b == '\'' {
+            i = skip_char_lit(s, i)
+            prev_was_dot = false
+            continue
+        }
+        if b == '{' {
+            bdepth += 1
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if b == '}' {
+            bdepth -= 1
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if b == '.' {
+            prev_was_dot = true
+            i += 1
+            continue
+        }
+        if is_id_start(b) {
+            if b == 'r' && i + 2 < len && s.byte(i + 1) == '#' && is_id_start(s.byte(i + 2)) {
+                i += 2
+            }
+            let bare_start = i
+            while i < len && is_id_cont(s.byte(i)) { i += 1 }
+            let bare = s[bare_start..i]
+            if bare == "std" && !prev_was_dot && matches_dot_unsafe(s, i) {
+                unsafe_refs += 1
+            }
+            prev_was_dot = false
+            continue
+        }
+        prev_was_dot = false
+        i += 1
+    }
+    i
+}
+
+priv fn skip_blood_string(s: str, quote_at: u64, allow_interp: bool, depth: u64, mut unsafe_refs: u64) -> u64 {
+    let len = s.len()
+    let is_block = std.text.matches_at(s, quote_at, "\"\"\"")
+    let i = if is_block { quote_at + 3 } else { quote_at + 1 }
+    while i < len {
+        let b = s.byte(i)
+        if b == '\\' {
+            i = skip_escaped_unit(s, i)
+            continue
+        }
+        if is_block {
+            if std.text.matches_at(s, i, "\"\"\"") {
+                return i + 3
+            }
+        } else if b == '"' {
+            return i + 1
+        }
+        if allow_interp && b == '$' && i + 1 < len {
+            let nb = s.byte(i + 1)
+            if nb == '$' {
+                i += 2
+                continue
+            }
+            if nb == '{' {
+                if depth < 130 {
+                    i = scan_interp_expr(s, i + 2, depth + 1, mut unsafe_refs)
+                } else {
+                    i = skip_balanced_braces_flat(s, i + 2)
+                }
+                continue
+            }
+        }
+        i += 1
+    }
+    len
+}
+
+priv fn skip_attr(src: str, at: u64, mut unsafe_refs: u64) -> u64 {
+    let len = src.len()
+    let i = at + 1
+    while i < len && (is_id_cont(src.byte(i)) || src.byte(i) == '.') { i += 1 }
+    if i < len && src.byte(i) == '(' {
+        let ad: u64 = 1
+        i += 1
+        while i < len && ad > 0 {
+            let ab = src.byte(i)
+            if ab == '/' && i + 1 < len && src.byte(i + 1) == '/' {
+                i = skip_line_comment(src, i)
+                continue
+            }
+            if ab == '/' && i + 1 < len && src.byte(i + 1) == '*' {
+                i = skip_block_comment(src, i)
+                continue
+            }
+            if ab == 'r' {
+                if raw_string_hashes(src, i) is .Some(rh) {
+                    i = scan_raw_string(src, rh.0, rh.1).1
+                    continue
+                }
+            }
+            if is_prefixed_string(src, i) {
+                i = skip_blood_string(src, i + 1, false, 0, mut unsafe_refs)
+                continue
+            }
+            if ab == '"' {
+                i = skip_blood_string(src, i, true, 0, mut unsafe_refs)
+                continue
+            }
+            if ab == '\'' {
+                i = skip_char_lit(src, i)
+                continue
+            }
+            if ab == '(' { ad += 1 }
+            else if ab == ')' { ad -= 1 }
+            i += 1
+        }
+    }
+    i
+}
+
+priv fn first_sentence(raw: str, max_chars: u64) -> str {
+    let s = core.collapse_ws(raw)
+    if s.is_empty() { return "" }
+    let len = s.len()
+    let in_tick = false
+    let cut = len
+    for i in 0..len {
+        let b = s.byte(i)
+        if b == '`' {
+            in_tick = !in_tick
+        } else if !in_tick && b == '.' && i >= 12 {
+            let next_ok = i + 1 == len || s.byte(i + 1) == ' '
+            // Avoid cutting on `e.g.`, `i.e.`, or `vs.` (with a non-identifier boundary before).
+            let prev_abbrev =
+                (i >= 3 && std.text.matches_at(s, i - 3, "e.g.") && (i == 3 || !is_id_cont(s.byte(i - 4)))) ||
+                (i >= 3 && std.text.matches_at(s, i - 3, "i.e.") && (i == 3 || !is_id_cont(s.byte(i - 4)))) ||
+                (i >= 2 && std.text.matches_at(s, i - 2, "vs.") && (i == 2 || !is_id_cont(s.byte(i - 3))))
+            if next_ok && !prev_abbrev {
+                cut = i + 1
+                break
+            }
+        }
+    }
+    let chosen = s[0..cut].trim()
+    if std.text.char_count(chosen) <= max_chars {
+        chosen.clone()
+    } else {
+        let t = truncate_chars(chosen, max_chars.saturating_sub(1)).trim().clone()
+        "$t…"
+    }
+}
+
+priv fn has_crypto_keyword(low: str) -> bool {
+    low.contains("crypto") || low.contains("tls") || low.contains("cipher") ||
+        low.contains("signature") || low.contains("hash") || low.contains("blake3") ||
+        low.contains("jwt") || low.contains("bls") || low.contains("kzg") ||
+        low.contains("secp256k1") || low.contains("merkle") || low.contains("key") ||
+        low.contains("security")
+}
+
+priv fn summarize_doc_lines(lines: [str], max_chars: u64) -> (str, bool) {
+    let paras: Vec<str> = []
+    let cur = ""
+    let unaudited = false
+    for raw in lines {
+        let t = raw.trim()
+        if t.is_empty() {
+            if !cur.is_empty() {
+                paras.push(cur.clone())
+                cur = ""
+            }
+        } else {
+            if !cur.is_empty() { std.text.push_byte(mut cur, ' ') }
+            cur.push(t)
+        }
+    }
+    if !cur.is_empty() { paras.push(cur) }
+    let picked = ""
+    for p in paras {
+        let low = std.text.ascii_lower_str(p)
+        if low.contains("unaudited") {
+            if has_crypto_keyword(low) {
+                unaudited = true
+            }
+            if low.contains("do not use") || low.contains("don't use") || low.contains("pre-alpha") || low.contains("warning") {
+                continue
+            }
+        }
+        if picked.is_empty() {
+            picked = first_sentence(p, max_chars)
+        }
+    }
+    if picked.is_empty() && !paras.is_empty() {
+        picked = first_sentence(paras[0], max_chars)
+    }
+    (picked, unaudited)
+}
+
+// ---------------------------------------------------------------------------
+// Blood source scanner (`std.Unsafe` + compact top-level `pub` signatures)
+// ---------------------------------------------------------------------------
+
+priv fn tidy_sig_spacing(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let i: u64 = 0
+    let len = s.len()
+    while i < len {
+        if std.text.matches_at(s, i, "( ") {
+            std.text.push_byte(mut out, '(')
+            i += 2
+            continue
+        }
+        if std.text.matches_at(s, i, ", )") {
+            std.text.push_byte(mut out, ')')
+            i += 3
+            continue
+        }
+        if std.text.matches_at(s, i, " )") {
+            std.text.push_byte(mut out, ')')
+            i += 2
+            continue
+        }
+        if std.text.matches_at(s, i, " ,") {
+            std.text.push_byte(mut out, ',')
+            i += 2
+            continue
+        }
+        let b = s.byte(i)
+        if b < 128 {
+            std.text.push_byte(mut out, b)
+            i += 1
+        } else {
+            let j = i + 1
+            while j < len && s.byte(j) >= 128 { j += 1 }
+            out.push(s[i..j])
+            i = j
+        }
+    }
+    out
+}
+
+priv fn push_sig_space(mut out: str) {
+    if !out.is_empty() && out.byte(out.len() - 1) != ' ' {
+        std.text.push_byte(mut out, ' ')
+    }
+}
+
+priv fn ends_with_word(s: str, word: str) -> bool {
+    let t = s.trim()
+    if !t.ends_with(word) { return false }
+    let start = t.len() - word.len()
+    start == 0 || !is_id_cont(t.byte(start - 1))
+}
+
+priv fn extract_enum_variants(src: str, brace_at: u64) -> str {
+    let len = src.len()
+    let i = brace_at + 1
+    let depth: u64 = 1
+    let pdepth: u64 = 0
+    let names: Vec<str> = []
+    let at_item = true
+    let dummy: u64 = 0
+    while i < len && depth > 0 {
+        let b = src.byte(i)
+        if b == '/' && i + 1 < len && src.byte(i + 1) == '/' {
+            i = skip_line_comment(src, i)
+            continue
+        }
+        if b == '/' && i + 1 < len && src.byte(i + 1) == '*' {
+            i = skip_block_comment(src, i)
+            continue
+        }
+        if b == 'r' {
+            if raw_string_hashes(src, i) is .Some(rh) {
+                i = scan_raw_string(src, rh.0, rh.1).1
+                continue
+            }
+        }
+        if is_prefixed_string(src, i) {
+            i = skip_blood_string(src, i + 1, false, 0, mut dummy)
+            continue
+        }
+        if b == '"' {
+            i = skip_blood_string(src, i, true, 0, mut dummy)
+            continue
+        }
+        if b == '\'' { i = skip_char_lit(src, i); continue }
+        if b == '{' { depth += 1; i += 1; continue }
+        if b == '}' {
+            depth -= 1
+            if depth == 1 && pdepth == 0 { at_item = true }
+            i += 1
+            continue
+        }
+        if b == '(' { pdepth += 1; i += 1; continue }
+        if b == ')' {
+            if pdepth > 0 { pdepth -= 1 }
+            i += 1
+            continue
+        }
+        if depth == 1 && pdepth == 0 {
+            if is_blood_nl(b) || b == ',' || b == ';' {
+                at_item = true
+                i += 1
+                continue
+            }
+            if b == '@' {
+                i = skip_attr(src, i, mut dummy)
+                at_item = true
+                continue
+            }
+            if at_item && is_id_start(b) {
+                let start = i
+                if b == 'r' && i + 2 < len && src.byte(i + 1) == '#' && is_id_start(src.byte(i + 2)) {
+                    i += 2
+                }
+                while i < len && is_id_cont(src.byte(i)) { i += 1 }
+                let nm = src[start..i].clone()
+                if names.len() >= 8 {
+                    return ""
+                }
+                names.push(nm)
+                at_item = false
+                continue
+            }
+        }
+        i += 1
+    }
+    if names.is_empty() { return "" }
+    let joined = std.text.join(names, ", ")
+    if joined.len() > 110 { "" } else { " { $joined }" }
+}
+
+priv fn extract_pub_sig(src: str, pub_at: u64) -> Option<str> {
+    let len = src.len()
+    let p = pub_at + 3
+    while p < len && is_blood_hws(src.byte(p)) { p += 1 }
+    if p >= len || !is_id_start(src.byte(p)) { return .None }
+    let kw_start = p
+    while p < len && is_id_cont(src.byte(p)) { p += 1 }
+    let kw = src[kw_start..p]
+    let kind = kw.clone()
+    let is_extern_fn = false
+    if kw == "linear" {
+        let q = p
+        while q < len && is_blood_hws(src.byte(q)) { q += 1 }
+        let k2s = q
+        while q < len && is_id_cont(src.byte(q)) { q += 1 }
+        let kw2 = src[k2s..q]
+        if kw2 == "struct" || kw2 == "enum" {
+            kind = kw2.clone()
+        } else {
+            return .None
+        }
+    } else if kw == "shareable" {
+        let q = p
+        while q < len && is_blood_hws(src.byte(q)) { q += 1 }
+        let k2s = q
+        while q < len && is_id_cont(src.byte(q)) { q += 1 }
+        let kw2 = src[k2s..q]
+        if kw2 == "service" {
+            kind = "service"
+        } else if kw2 == "extern" {
+            let r = q
+            while r < len && is_blood_hws(src.byte(r)) { r += 1 }
+            let k3s = r
+            while r < len && is_id_cont(src.byte(r)) { r += 1 }
+            if src[k3s..r] == "service" {
+                kind = "service"
+            } else {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    } else if kw == "extern" {
+        let q = p
+        while q < len && is_blood_hws(src.byte(q)) { q += 1 }
+        let k2s = q
+        while q < len && is_id_cont(src.byte(q)) { q += 1 }
+        let kw2 = src[k2s..q]
+        if kw2 == "fn" {
+            kind = "fn"
+            is_extern_fn = true
+        } else if kw2 == "service" {
+            kind = "service"
+        } else {
+            return .None
+        }
+    } else if kw != "fn" && kw != "struct" && kw != "enum" && kw != "trait" &&
+        kw != "service" && kw != "layer" && kw != "type" && kw != "const" && kw != "bundle"
+    {
+        return .None
+    }
+
+    let out = std.text.with_capacity(128)
+    let i = pub_at
+    let pdepth: u64 = 0
+    let bdepth: u64 = 0
+    let effect_brace: u64 = 0
+    let saw_rparen = false
+    let max_len: u64 = 240
+    let limit = std.num.min(len, pub_at + 2048)
+    let body_brace: Option<u64> = .None
+    let dummy: u64 = 0
+
+    while i < limit {
+        let b = src.byte(i)
+        if b == '/' && i + 1 < len && src.byte(i + 1) == '/' {
+            i = skip_line_comment(src, i)
+            push_sig_space(mut out)
+            continue
+        }
+        if b == '/' && i + 1 < len && src.byte(i + 1) == '*' {
+            i = skip_block_comment(src, i)
+            push_sig_space(mut out)
+            continue
+        }
+        if b == 'r' {
+            if raw_string_hashes(src, i) is .Some(rh) {
+                let after = scan_raw_string(src, rh.0, rh.1).1
+                if out.len() >= max_len {
+                    out.push(" …")
+                    break
+                }
+                out.push("r\"…\"")
+                i = after
+                continue
+            }
+        }
+        if is_prefixed_string(src, i) {
+            let after = skip_blood_string(src, i + 1, false, 0, mut dummy)
+            if out.len() + (after - i) <= max_len {
+                out.push(src[i..after])
+            } else if out.len() < max_len {
+                out.push("\"…\"")
+            } else {
+                out.push(" …")
+                break
+            }
+            i = after
+            continue
+        }
+        if b == '"' {
+            let after = skip_blood_string(src, i, true, 0, mut dummy)
+            if out.len() + (after - i) <= max_len {
+                out.push(src[i..after])
+            } else if out.len() < max_len {
+                out.push("\"…\"")
+            } else {
+                out.push(" …")
+                break
+            }
+            i = after
+            continue
+        }
+        if b == '\'' {
+            let after = skip_char_lit(src, i)
+            if out.len() + (after - i) <= max_len {
+                out.push(src[i..after])
+            } else {
+                out.push(" …")
+                break
+            }
+            i = after
+            continue
+        }
+        if is_blood_nl(b) {
+            if pdepth == 0 && bdepth == 0 && effect_brace == 0 &&
+                (kind == "type" || kind == "const" || kind == "bundle" || (is_extern_fn && saw_rparen))
+            {
+                break
+            }
+            push_sig_space(mut out)
+            if b == '\r' && i + 1 < limit && src.byte(i + 1) == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if is_blood_ws(b) {
+            push_sig_space(mut out)
+            i += 1
+            continue
+        }
+        if b == ';' && pdepth == 0 && bdepth == 0 && effect_brace == 0 {
+            break
+        }
+        if b == '=' && pdepth == 0 && bdepth == 0 && effect_brace == 0 &&
+            (kind == "const" || kind == "bundle" || is_extern_fn)
+        {
+            break
+        }
+        if b == '(' { pdepth += 1 }
+        else if b == ')' && pdepth > 0 {
+            pdepth -= 1
+            if pdepth == 0 { saw_rparen = true }
+        } else if b == '[' { bdepth += 1 }
+        else if b == ']' && bdepth > 0 { bdepth -= 1 }
+        else if b == '{' {
+            if effect_brace > 0 {
+                effect_brace += 1
+            } else if pdepth == 0 && bdepth == 0 {
+                if (kind == "fn" || kind == "layer" || kind == "type") &&
+                    (ends_with_word(out, "needs") || ends_with_word(out, "fails") || ends_with_word(out, "from"))
+                {
+                    effect_brace = 1
+                } else {
+                    body_brace = .Some(i)
+                    break
+                }
+            }
+        } else if b == '}' {
+            if effect_brace > 0 {
+                effect_brace -= 1
+            } else if pdepth == 0 && bdepth == 0 {
+                break
+            }
+        }
+        if out.len() >= max_len {
+            out.push(" …")
+            break
+        }
+        if b < 128 {
+            std.text.push_byte(mut out, b)
+            i += 1
+        } else {
+            let j = i + 1
+            while j < len && src.byte(j) >= 128 { j += 1 }
+            if out.len() + (j - i) > max_len {
+                out.push(" …")
+                break
+            }
+            out.push(src[i..j])
+            i = j
+        }
+    }
+
+    let sig = tidy_sig_spacing(core.collapse_ws(out))
+    if sig.is_empty() { return .None }
+    if kind == "enum" {
+        if body_brace is .Some(bb) {
+            let vars = extract_enum_variants(src, bb)
+            if !vars.is_empty() && sig.len() + vars.len() <= 200 {
+                return .Some("$sig$vars")
+            }
+        }
+    }
+    .Some(sig)
+}
+
+/// Scans one `.blood` source file for `namespace`, leading `///` doc, `std.Unsafe` references
+/// (outside comments, strings, and `service std.Unsafe` itself), and compact top-level `pub` items.
+pub fn scan_blood_source(src: str, max_sigs: u64) -> SourceScan {
+    let scan = SourceScan { v: PKG_SCAN_VERSION }
+    let len = src.len()
+    let i: u64 = skip_bom_and_shebang(src)
+    let depth: u64 = 0
+    let unsafe_refs: u64 = 0
+    let pending_doc: Vec<str> = []
+    let saw_item = false
+    let line_had_content = false
+    let at_decl_start = true
+    let prev_word = ""
+    let prev_word_was_member = false
+    let prev_was_dot = false
+
+    while i < len {
+        let b = src.byte(i)
+        if is_blood_nl(b) {
+            if !line_had_content && depth == 0 && !pending_doc.is_empty() {
+                if !saw_item && scan.doc.is_empty() {
+                    scan.doc = summarize_doc_lines(pending_doc.view_of(), 200).0
+                }
+                pending_doc.clear()
+            }
+            line_had_content = false
+            at_decl_start = true
+            prev_word = ""
+            prev_word_was_member = false
+            if b == '\r' && i + 1 < len && src.byte(i + 1) == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if is_blood_ws(b) {
+            i += 1
+            continue
+        }
+        if b == '/' && i + 1 < len && src.byte(i + 1) == '/' {
+            let is_doc = i + 2 < len && src.byte(i + 2) == '/' && !(i + 3 < len && src.byte(i + 3) == '/')
+            let end = skip_line_comment(src, i)
+            if is_doc && depth == 0 && !line_had_content {
+                let start = if i + 3 < end && src.byte(i + 3) == ' ' { i + 4 } else { i + 3 }
+                pending_doc.push(src[start..end].trim().clone())
+            }
+            line_had_content = true
+            at_decl_start = false
+            i = end
+            continue
+        }
+        if b == '/' && i + 1 < len && src.byte(i + 1) == '*' {
+            i = skip_block_comment(src, i)
+            line_had_content = true
+            continue
+        }
+        if b == 'r' {
+            if raw_string_hashes(src, i) is .Some(rh) {
+                i = scan_raw_string(src, rh.0, rh.1).1
+                line_had_content = true
+                at_decl_start = false
+                prev_word = ""
+                prev_word_was_member = false
+                prev_was_dot = false
+                continue
+            }
+        }
+        if is_prefixed_string(src, i) {
+            i = skip_blood_string(src, i + 1, false, 0, mut unsafe_refs)
+            line_had_content = true
+            at_decl_start = false
+            prev_word = ""
+            prev_word_was_member = false
+            prev_was_dot = false
+            continue
+        }
+        if b == '"' {
+            i = skip_blood_string(src, i, true, 0, mut unsafe_refs)
+            line_had_content = true
+            at_decl_start = false
+            prev_word = ""
+            prev_word_was_member = false
+            prev_was_dot = false
+            continue
+        }
+        if b == '\'' {
+            i = skip_char_lit(src, i)
+            line_had_content = true
+            at_decl_start = false
+            prev_word = ""
+            prev_word_was_member = false
+            prev_was_dot = false
+            continue
+        }
+        if b == '{' {
+            depth += 1
+            line_had_content = true
+            at_decl_start = false
+            prev_word = ""
+            prev_word_was_member = false
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if b == '}' {
+            if depth > 0 { depth -= 1 }
+            line_had_content = true
+            at_decl_start = false
+            prev_word = ""
+            prev_word_was_member = false
+            prev_was_dot = false
+            i += 1
+            continue
+        }
+        if depth == 0 && b == '@' && at_decl_start {
+            // Preserve `pending_doc` and `at_decl_start` across attributes (including same-line `@attr pub ...`).
+            i = skip_attr(src, i, mut unsafe_refs)
+            line_had_content = true
+            prev_word = ""
+            prev_word_was_member = false
+            prev_was_dot = false
+            continue
+        }
+        if b == '.' {
+            if depth == 0 && at_decl_start {
+                pending_doc.clear()
+            }
+            line_had_content = true
+            at_decl_start = false
+            prev_word = ""
+            prev_word_was_member = false
+            prev_was_dot = true
+            i += 1
+            continue
+        }
+        if is_id_start(b) {
+            let start = i
+            let is_decl = at_decl_start
+            if b == 'r' && i + 2 < len && src.byte(i + 1) == '#' && is_id_start(src.byte(i + 2)) {
+                i += 2
+            }
+            let bare_start = i
+            while i < len && is_id_cont(src.byte(i)) { i += 1 }
+            let word = src[start..i]
+            let bare = src[bare_start..i]
+            line_had_content = true
+            at_decl_start = false
+
+            // Check `std.Unsafe` outside comments/strings (skipping top-level `service std.Unsafe` and `foo.std.Unsafe`).
+            let is_service_decl = depth == 0 && prev_word == "service" && !prev_word_was_member
+            if bare == "std" && !prev_was_dot && !is_service_decl && matches_dot_unsafe(src, i) {
+                unsafe_refs += 1
+            }
+
+            if depth == 0 && is_decl && word == "namespace" && scan.ns.is_empty() {
+                if !pending_doc.is_empty() && scan.doc.is_empty() {
+                    scan.doc = summarize_doc_lines(pending_doc.view_of(), 200).0
+                }
+                pending_doc.clear()
+                let q = i
+                while q < len && is_blood_hws(src.byte(q)) { q += 1 }
+                let ns_start = q
+                while q < len && (is_id_cont(src.byte(q)) || src.byte(q) == '.' || src.byte(q) == '#') { q += 1 }
+                scan.ns = src[ns_start..q].clone()
+                saw_item = true
+                prev_word = "namespace"
+                prev_word_was_member = false
+                prev_was_dot = false
+                i = q
+                continue
+            }
+
+            if depth == 0 && is_decl && word == "pub" && i < len && is_blood_hws(src.byte(i)) {
+                if extract_pub_sig(src, start) is .Some(sig) {
+                    scan.api_total += 1
+                    if scan.sigs.len() < max_sigs {
+                        let doc = if pending_doc.is_empty() { "" } else { summarize_doc_lines(pending_doc.view_of(), 140).0 }
+                        scan.sigs.push(core.PkgApiItem { sig, doc })
+                    }
+                }
+                pending_doc.clear()
+                saw_item = true
+            } else if depth == 0 && is_decl {
+                pending_doc.clear()
+                saw_item = true
+            }
+            prev_word = word.clone()
+            prev_word_was_member = prev_was_dot
+            prev_was_dot = false
+            continue
+        }
+        if depth == 0 && at_decl_start {
+            pending_doc.clear()
+        }
+        line_had_content = true
+        at_decl_start = false
+        prev_word = ""
+        prev_word_was_member = false
+        prev_was_dot = false
+        i += 1
+    }
+    if !saw_item && scan.doc.is_empty() && !pending_doc.is_empty() {
+        scan.doc = summarize_doc_lines(pending_doc.view_of(), 200).0
+    }
+    scan.unsafe_refs = unsafe_refs
+    scan
+}
