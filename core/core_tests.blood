@@ -369,6 +369,9 @@ test "day one index, escaping, IDs, targets, and 10-day deltas" {
     let site = parse_site_url("https://example.org/")?
     let h1 = make_history(s, 1)
     let html = render_index(s, h1, site, "body{}", "/assets/boot.0123456789.js", "/assets/app.0123456789.wasm")
+    let g_pos = html.find("id=\"growth\"") ?? html.len()
+    let b_pos = html.find("id=\"breakdown\"") ?? html.len()
+    assert g_pos < b_pos
 
     assert html.contains("data-chart=\"repos\"")
     assert html.contains("class=\"bar partial\"")
@@ -409,6 +412,7 @@ test "day one index, escaping, IDs, targets, and 10-day deltas" {
     assert html10.contains("class=\"trace community\"")
     assert html10.contains("+1,000 lines · +1 repo")
     let d10 = client_data(s, h10)
+    assert initial_chart(d10) == .Lines
     let code_plot = series(d10, .Lines, .CodeLines)
     assert reading(code_plot, 9).value.contains("${fmt_u64(s.totals.code_lines)} code lines · +900")
     assert code_plot.points[9].community == s.groups.community.code_lines
@@ -438,16 +442,20 @@ test "hero fit at digit boundary and chart variants including empty" {
     assert markup(growth_lead(d2, .Lines, .Lines)).contains("+1,000")
     assert markup(growth_lead(d2, .Lines, .CodeLines)).contains("+900")
     assert markup(graph(d2, series(d2, .Stars, .Lines))).contains("id=\"wash\"")
+    assert initial_chart(d2) == .Repos
+    assert chart_options(d2)[0].0 == "repos"
     let rp = series(d2, .Repos, .Lines)
     assert reading(rp, rp.points.len() - 1).value.contains("so far")
     assert markup(graph(d2, rp)).contains("v0.0.22")
 
     d2.repo_creation = []
+    assert initial_chart(d2) == .Lines
     d2.points = []
     d2.star_history = []
     let empty_r = series(d2, .Repos, .Lines)
     assert reading(empty_r, 0).value == "No samples yet"
     assert markup(growth_lead(d2, .Repos, .Lines)).contains("no creation dates yet.")
+    assert initial_chart(d2) == .Repos
     assert markup(graph(d2, series(d2, .Lines, .Lines))).contains("No daily line snapshots yet.")
 }
 
