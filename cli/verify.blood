@@ -16,6 +16,8 @@ pub struct VerifyOpts {
     /// Optional private substring denylist (auto-loads .local/denylist.txt when present)
     @cli.Command(long: "denylist", env: "BLOOD_WATCH_DENYLIST", value_name: "PATH")
     pub denylist_path: Option<str>
+    /// Fail if package directory outputs (`index.json`, `packages/`) are missing
+    pub require_packages: bool = false
 }
 
 /// Default `VerifyOpts` populated from environment variables (used by `update`).
@@ -24,6 +26,7 @@ pub fn VerifyOpts.from_env() -> VerifyOpts needs { std.sys.Env } {
         dist_dir: std.sys.Env.var_non_empty("DIST_DIR") ?? "dist",
         site_url: std.sys.Env.var_non_empty("SITE_URL") ?? DEFAULT_SITE_URL,
         denylist_path: std.sys.Env.var_non_empty("BLOOD_WATCH_DENYLIST"),
+        require_packages: false,
     }
 }
 
@@ -33,6 +36,7 @@ pub struct VerifyReport {
     pub files: u64
     pub total_bytes: u64
     pub repos: u64
+    pub packages: u64
     pub lines: u64
     pub history_days: u64
     pub og_bytes: u64
@@ -57,14 +61,15 @@ priv fn compile_ascii_re(pattern: str) -> regex.Matcher fails { CliError } {
 
 /// Compiles all verifier regular expressions once.
 pub fn VerifyPatterns.compile() -> VerifyPatterns fails { CliError } {
-    let specs: [(str, str); 7] = [
+    let specs: [(str, str); 8] = [
         ("local home path", r#"(?:^|[\s"'(:=,\[{>`])/(?:Users|home)/[A-Za-z0-9._-]"#),
         ("local/file url", r#"file:///|http://127\.0\.0\.1|http://localhost:[0-9]"#),
         ("tailnet host", r#"(?i)\.ts\.net\b"#),
-        ("credential marker", r#"ghp_[A-Za-z0-9]{20}|github_pat_[A-Za-z0-9_]{20}|CLOUDFLARE_API_TOKEN"#),
+        ("credential marker", r#"gh[pousr]_[A-Za-z0-9]{20}|github_pat_[A-Za-z0-9_]{20}|CLOUDFLARE_API_TOKEN|https?://[^/\s:@"'<>?#)\\]+:[^/\s@"'<>?#)\\]+@[A-Za-z0-9.-]+"#),
         ("session id", r#"\bses_[A-Za-z0-9]{12,}\b"#),
         ("automation id", r#"\baut_[A-Za-z0-9]{12,}\b"#),
         ("local directory path", r#"\.local/"#),
+        ("false sandbox claim", r#"(?i)`?caps:\s*\[\s*\]`?\s+(?:is|provides|acts as)\s+(?:an?\s+)?(?:security\s+|os\s+)?sandbox"#),
     ]
     let forbidden: Vec<(str, regex.Matcher)> = Vec.with_capacity(specs.len())
     for sp in specs {
@@ -317,9 +322,21 @@ pub fn check_html(
     rel_files: Set<str>,
     require_bundle: bool,
 ) fails { CliError } {
+    check_html_named(pats, "index.html", html, base, expected_lines, rel_files, require_bundle)?
+}
+
+priv fn check_html_named(
+    pats: VerifyPatterns,
+    label: str,
+    html: str,
+    base: str,
+    expected_lines: u64,
+    rel_files: Set<str>,
+    require_bundle: bool,
+) fails { CliError } {
     let headline = core.fmt_u64(expected_lines)
     if !html.contains(headline) {
-        fail .Fail { msg: "index.html missing headline line count: $headline" }
+        fail .Fail { msg: "$label missing headline line count: $headline" }
     }
     let prefix = if base.is_empty() { "/" } else { "$base/" }
     let html_lower = std.text.ascii_lower_str(html)
@@ -420,10 +437,10 @@ pub fn check_html(
 
     if require_bundle {
         if !saw_boot {
-            fail .Fail { msg: "index.html does not reference an assets/boot.*.js bundle" }
+            fail .Fail { msg: "$label does not reference an assets/boot.*.js bundle" }
         }
         if !saw_wasm {
-            fail .Fail { msg: "index.html does not reference an assets/app.*.wasm bundle via data-wasm" }
+            fail .Fail { msg: "$label does not reference an assets/app.*.wasm bundle via data-wasm" }
         }
     }
 }
@@ -506,6 +523,189 @@ priv fn check_snapshot_invariants(snap: core.Snapshot, hist: core.HistoryFile) f
     }
     if last.lines != snap.totals.lines {
         fail .Fail { msg: "history last lines (${last.lines}) != snapshot lines (${snap.totals.lines})" }
+    }
+}
+
+priv fn check_caps_sorted_canonical(caps: [str], label: str) fails { CliError } {
+    for i in 0..caps.len() {
+        let c = caps[i]
+        let .Some(canon) = core.canonical_cap(c) else {
+            fail .Fail { msg: "unknown capability '$c' in $label" }
+        }
+        if canon != c {
+            fail .Fail { msg: "non-canonical capability '$c' in $label" }
+        }
+        if i > 0 && std.text.cmp(caps[i - 1], c) != .Less {
+            fail .Fail { msg: "unsorted or duplicate capability '$c' in $label" }
+        }
+    }
+}
+
+/// Validates `index.json` / `data/packages.json` invariants and companion `.md` / HTML files.
+pub fn check_package_index(
+    idx: core.PkgIndex,
+    site: core.SiteUrl,
+    rel_set: Set<str>,
+) fails { CliError } {
+    if idx.schema_version != core.PKG_SCHEMA_VERSION {
+        fail .Fail { msg: "unexpected package index schema_version: ${idx.schema_version}" }
+    }
+    if idx.format != core.PKG_FORMAT {
+        fail .Fail { msg: "unexpected package index format: ${idx.format}" }
+    }
+    if !is_valid_oid(idx.core_commit) {
+        fail .Fail { msg: "invalid core_commit OID in package index: ${idx.core_commit}" }
+    }
+    let want_endpoints = core.PkgEndpoints {
+        index: site.path("/index.json"),
+        data_index: site.path("/data/packages.json"),
+        search: site.path("/api/search"),
+        info: site.path("/api/info"),
+        llms: site.path("/packages/llms.txt"),
+        llms_full: site.path("/packages/llms-full.txt"),
+        web: site.path("/packages/"),
+    }
+    if idx.endpoints != want_endpoints {
+        fail .Fail { msg: "package index endpoints do not match site base '${site.base}'" }
+    }
+    let note_l = std.text.ascii_lower_str(idx.authority_note)
+    if !note_l.contains("not a security") || !note_l.contains("sandbox") {
+        fail .Fail { msg: "package index authority_note must state caps: [] is not a security sandbox" }
+    }
+    let want_counts = core.compute_pkg_counts(idx.packages.view_of(), idx.counts.skipped_mirrors, idx.counts.skipped_members)
+    if idx.counts != want_counts {
+        fail .Fail { msg: "package index counts mismatch (got total=${idx.counts.total}, expected ${want_counts.total})" }
+    }
+    let seen_id: Set<str> = Set.new()
+    let seen_md: Set<str> = Set.new()
+    let seen_md_exact: Set<str> = Set.new()
+    for p in idx.packages {
+        if p.id.is_empty() || !seen_id.insert(std.text.ascii_lower_str(p.id)) {
+            fail .Fail { msg: "empty or duplicate package id: ${p.id}" }
+        }
+        if p.name.is_empty() {
+            fail .Fail { msg: "empty package name for ${p.id}" }
+        }
+        let is_gh_id = p.id.starts_with("github:")
+        if is_gh_id != (p.tier == .Community || p.tier == .Anomaly) {
+            fail .Fail { msg: "package id/tier mismatch for ${p.id}" }
+        }
+        if (p.tier == .Std) != (p.kind == .Std) {
+            fail .Fail { msg: "package std tier/kind mismatch for ${p.id}" }
+        }
+        if p.tier == .Std && (p.repo != idx.core_repo || (p.id != "std" && (!p.id.starts_with("std.") || p.id.len() <= 4 || !core.is_valid_pkg_name(p.id)))) {
+            fail .Fail { msg: "invalid std package id or repo for ${p.id}: ${p.repo}" }
+        }
+        if p.tier == .Official && (is_gh_id || p.id == "std" || p.id.starts_with("std.") || p.repo != idx.core_repo) {
+            fail .Fail { msg: "invalid official package id or repo for ${p.id}: ${p.repo}" }
+        }
+        if !is_valid_repo(p.repo) || !core.is_safe_repo_slug(p.repo) {
+            fail .Fail { msg: "invalid repo on package ${p.id}: ${p.repo}" }
+        }
+        if is_gh_id {
+            let want_id = if p.path.is_empty() { "github:${p.repo}" } else { "github:${p.repo}#${p.path}" }
+            if p.id != want_id {
+                fail .Fail { msg: "github package id mismatch for ${p.id}: expected $want_id" }
+            }
+        }
+        if !is_valid_oid(p.commit) {
+            fail .Fail { msg: "invalid commit OID on package ${p.id}: ${p.commit}" }
+        }
+        if !core.is_safe_https_url(p.repo_url) {
+            fail .Fail { msg: "unsafe repo_url on package ${p.id}: ${p.repo_url}" }
+        }
+        let want_repo_url = "https://github.com/${p.repo}"
+        let rurl_low = std.text.ascii_lower_str(p.repo_url)
+        let has_traversal = p.repo_url.contains("/../") || p.repo_url.ends_with("/..") ||
+            p.repo_url.contains("/..?") || p.repo_url.contains("/..#") || rurl_low.contains("%2e")
+        if has_traversal || (p.repo_url != want_repo_url && !p.repo_url.starts_with("$want_repo_url/")) {
+            fail .Fail { msg: "repo_url does not match repo ${p.repo} on package ${p.id}: ${p.repo_url}" }
+        }
+        if !p.install.release_url.is_empty() && !core.is_safe_https_url(p.install.release_url) {
+            fail .Fail { msg: "unsafe release_url on package ${p.id}: ${p.install.release_url}" }
+        }
+        let .Some(rel) = core.pkg_md_rel_path(p.id) else {
+            fail .Fail { msg: "unsafe package id for docs_md_url: ${p.id}" }
+        }
+        let want_url = site.path("/$rel")
+        if p.docs_md_url != want_url {
+            fail .Fail { msg: "docs_md_url mismatch for ${p.id}: got ${p.docs_md_url}, expected $want_url" }
+        }
+        if !seen_md.insert(std.text.ascii_lower_str(rel)) {
+            fail .Fail { msg: "duplicate docs_md_url (case-insensitive): $rel" }
+        }
+        let _ = seen_md_exact.insert(rel.clone())
+        if !rel_set.contains(rel) {
+            fail .Fail { msg: "missing package markdown file: dist/$rel" }
+        }
+        if !p.caps_declared && !p.caps.is_empty() {
+            fail .Fail { msg: "package ${p.id} has caps_declared=false with non-empty caps" }
+        }
+        check_caps_sorted_canonical(p.caps.view_of(), "${p.id}.caps")?
+        check_caps_sorted_canonical(p.test_caps.view_of(), "${p.id}.test_caps")?
+        for d in p.deps {
+            check_caps_sorted_canonical(d.caps.view_of(), "${p.id}.deps.${d.name}")?
+        }
+        let want_ffi = p.ffi_detail.direct || p.ffi_detail.dep || p.ffi_detail.transitive
+        if p.allow_ffi != want_ffi {
+            fail .Fail { msg: "allow_ffi mismatch for ${p.id}" }
+        }
+        let want_native = !p.ffi_detail.c_sources.is_empty() || !p.ffi_detail.libs.is_empty() || !p.ffi_detail.frameworks.is_empty()
+        if want_native && !p.ffi_detail.native_code {
+            fail .Fail { msg: "ffi_detail.native_code must be true for ${p.id}" }
+        }
+        if p.ffi_detail.native_code && !p.ffi_detail.direct {
+            fail .Fail { msg: "ffi_detail.native_code requires ffi_detail.direct for ${p.id}" }
+        }
+        if p.unsafe_status == .Unscanned && p.unsafe_basis != .None {
+            fail .Fail { msg: "unscanned package ${p.id} must have unsafe_basis=none" }
+        }
+        if p.unsafe_status != .Unscanned && p.unsafe_basis == .None {
+            fail .Fail { msg: "package ${p.id} with known unsafe_status must not have unsafe_basis=none" }
+        }
+        if p.unsafe_status == .Used && p.unsafe_basis != .SourceScan {
+            fail .Fail { msg: "package ${p.id} with unsafe_status=used must have unsafe_basis=source_scan" }
+        }
+        if p.unsafe_basis == .ManifestNoFfi && (p.ffi_detail.direct || p.tier == .Std) {
+            fail .Fail { msg: "invalid manifest_no_ffi unsafe_basis for ${p.id}" }
+        }
+        for g in p.transitive_grants {
+            if g.via.len() < 2 {
+                fail .Fail { msg: "transitive_grants.via must have >= 2 entries for ${p.id}" }
+            }
+            check_caps_sorted_canonical(g.caps.view_of(), "${p.id}.transitive_grants")?
+        }
+        if p.kind == .Std && !p.install_cmd.is_empty() {
+            fail .Fail { msg: "std entry ${p.id} must have empty install_cmd" }
+        }
+        if !p.install.blood_install_status.is_empty() && p.install.blood_install_status != "planned" {
+            fail .Fail { msg: "unexpected blood_install_status for ${p.id}: ${p.install.blood_install_status}" }
+        }
+        if !p.install.blood_install.is_empty() && p.install.blood_install_status != "planned" {
+            fail .Fail { msg: "blood_install for ${p.id} must be labeled planned while unshipped" }
+        }
+        let allow_compound = p.kind == .Cli && p.install_cmd == p.install.from_source
+        if !core.is_safe_install_command(p.install_cmd, allow_compound) ||
+            !core.is_safe_install_command(p.install.command_with_flags, false) ||
+            !core.is_safe_install_command(p.install.blood_install, false) ||
+            !core.is_safe_install_command(p.install.brew, false) ||
+            !core.is_safe_install_command(p.install.from_source, true)
+        {
+            fail .Fail { msg: "unsafe shell metacharacter in install command for ${p.id}" }
+        }
+        if !p.install.inspect.is_empty() && !core.is_safe_inspect_command(p.install.inspect) {
+            fail .Fail { msg: "unsafe inspect command for ${p.id}" }
+        }
+    }
+    for rel in rel_set.items_view() {
+        if rel.starts_with("packages/") &&
+            rel != "packages/index.html" &&
+            rel != "packages/llms.txt" &&
+            rel != "packages/llms-full.txt" &&
+            !seen_md_exact.contains(rel)
+        {
+            fail .Fail { msg: "unexpected or orphan package file: dist/$rel" }
+        }
     }
 }
 
@@ -598,13 +798,57 @@ pub fn verify_dist(opts: VerifyOpts) -> VerifyReport needs { std.sys.Fs } fails 
     let hist = read_json<core.HistoryFile>(std.path.join(opts.dist_dir, "data/history.json"))?
     check_snapshot_invariants(snap, hist)?
 
+    let headers_text = read_text(std.path.join(opts.dist_dir, "_headers"))?
+    if headers_text != core.render_headers_file() {
+        fail .Fail { msg: "dist/_headers does not match rendered headers" }
+    }
+
     check_csv(read_text(std.path.join(opts.dist_dir, "data/repos.csv"))?, snap.totals.repos)?
     check_html(pats, read_text(std.path.join(opts.dist_dir, "index.html"))?, site.base, snap.totals.lines, rel_set, true)?
+
+    let has_pkg_file = for rel in files {
+        if rel.starts_with("packages/") { break true }
+    } else {
+        false
+    }
+    let has_pkg_out = opts.require_packages || rel_set.contains("index.json") ||
+        rel_set.contains("data/packages.json") || has_pkg_file
+    let pkg_count: u64 = 0
+    if has_pkg_out {
+        let pkg_reqs: [str; 5] = [
+            "index.json", "data/packages.json", "packages/index.html",
+            "packages/llms.txt", "packages/llms-full.txt",
+        ]
+        for req in pkg_reqs {
+            if !rel_set.contains(req) {
+                fail .Fail { msg: "missing required package file: dist/$req" }
+            }
+        }
+        let idx_bytes = read_bytes(std.path.join(opts.dist_dir, "index.json"))?
+        let data_pkg_bytes = read_bytes(std.path.join(opts.dist_dir, "data/packages.json"))?
+        if !std.bytes.eq(idx_bytes, data_pkg_bytes) {
+            fail .Fail { msg: "dist/index.json and dist/data/packages.json differ" }
+        }
+        let pkg_idx = decode_json<core.PkgIndex>(idx_bytes, "index.json")?
+        check_package_index(pkg_idx, site, rel_set)?
+        check_html_named(pats, "packages/index.html", read_text(std.path.join(opts.dist_dir, "packages/index.html"))?, site.base, pkg_idx.counts.total, rel_set, true)?
+        let sitemap = read_text(std.path.join(opts.dist_dir, "sitemap.xml"))?
+        let want_loc = "<loc>${core.escape(site.full)}/packages/</loc>"
+        if !sitemap.contains(want_loc) {
+            fail .Fail { msg: "sitemap.xml missing $want_loc when packages are built" }
+        }
+        let root_llms = read_text(std.path.join(opts.dist_dir, "llms.txt"))?
+        if !root_llms.contains("${site.full}/packages/llms.txt") || !root_llms.contains("${site.full}/index.json") {
+            fail .Fail { msg: "llms.txt must link ${site.full}/index.json and ${site.full}/packages/llms.txt when packages are built" }
+        }
+        pkg_count = pkg_idx.packages.len()
+    }
 
     VerifyReport {
         files: files.len(),
         total_bytes,
         repos: snap.totals.repos,
+        packages: pkg_count,
         lines: snap.totals.lines,
         history_days: hist.points.len(),
         og_bytes: og_buf.len(),
@@ -625,5 +869,6 @@ pub fn run_verify(move opts: VerifyOpts) needs { std.sys.Fs, std.sys.Stdio } fai
         }
     }
     let r = verify_dist(opts)?
-    cli_println("verify ok: ${r.files} files, ${round_kb(r.total_bytes)} KB, ${r.repos} repos, ${core.fmt_u64(r.lines)} lines, ${r.history_days} history day(s), og.png ${round_kb(r.og_bytes)} KB, wasm ${round_kb(r.wasm_bytes)} KB (0 imports)")?
+    let pkg_part = if r.packages > 0 { ", ${r.packages} packages" } else { "" }
+    cli_println("verify ok: ${r.files} files, ${round_kb(r.total_bytes)} KB, ${r.repos} repos$pkg_part, ${core.fmt_u64(r.lines)} lines, ${r.history_days} history day(s), og.png ${round_kb(r.og_bytes)} KB, wasm ${round_kb(r.wasm_bytes)} KB (0 imports)")?
 }

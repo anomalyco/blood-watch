@@ -177,17 +177,21 @@ priv fn render_metadata(s: Snapshot, site: SiteUrl) -> str {
     out
 }
 
-priv fn corner(s: Snapshot) -> Node {
+priv fn corner(s: Snapshot, site: SiteUrl, has_packages: bool) -> Node {
     let hm = if s.captured_at.len() >= 16 { s.captured_at[11..16].clone() } else { "00:00" }
     let link_attrs: Vec<Attr> = [attr("href", LANGUAGE_URL)]
     push_external(mut link_attrs)
-    h("div", [attr("class", "bs-corner")], [
+    let items: Vec<Child> = [
         el(h("time", [attr("datetime", s.captured_at), attr("title", s.captured_at)], [
             el(h("span", [], [txt("updated ")])),
             txt("${fmt_day(s.captured_at)}, $hm UTC"),
         ])),
-        el(h("a", move link_attrs, [txt("blood-lang.org "), el(arrow_icon())])),
-    ])
+    ]
+    if has_packages {
+        items.push(el(h("a", [attr("href", site.path("/packages/"))], [txt("packages")])))
+    }
+    items.push(el(h("a", move link_attrs, [txt("blood-lang.org "), el(arrow_icon())])))
+    h("div", [attr("class", "bs-corner")], move items)
 }
 
 priv fn method_items(s: Snapshot) -> Vec<(str, str)> {
@@ -230,7 +234,7 @@ priv fn method_items(s: Snapshot) -> Vec<(str, str)> {
     ]
 }
 
-priv fn footer(d: Data, site: SiteUrl) -> Node {
+priv fn footer(d: Data, site: SiteUrl, has_packages: bool) -> Node {
     let lang_attrs: Vec<Attr> = [attr("href", LANGUAGE_URL)]
     push_external(mut lang_attrs)
     let gh_attrs: Vec<Attr> = [attr("href", "https://github.com/${d.core}")]
@@ -243,22 +247,29 @@ priv fn footer(d: Data, site: SiteUrl) -> Node {
         ], [
             el(h("span", [attr("class", "bs-sig-mark"), attr("aria-hidden", "true")], [])),
         ])),
-        el(h("p", [attr("class", "bs-colophon")], [
-            txt("©2026 "),
-            el(h("a", [attr("href", "https://anoma.ly")], [txt("anomaly")])),
-            txt(" · "),
-            el(h("a", move lang_attrs, [txt("blood-lang.org")])),
-            txt(" · "),
-            el(h("a", move gh_attrs, [txt("github")])),
-            txt(" · "),
-            el(h("a", [attr("href", site.path("/data/repos.csv"))], [txt("csv")])),
-            txt(" · "),
-            el(h("a", [attr("href", site.path("/data/latest.json"))], [txt("json")])),
-            txt(" · "),
-            el(h("a", [attr("href", site.path("/data/history.json"))], [txt("history")])),
-            txt(" · "),
-            el(h("a", [attr("href", site.path("/llms.txt"))], [txt("llms.txt")])),
-        ])),
+        el(h("p", [attr("class", "bs-colophon")], {
+            let col: Vec<Child> = [
+                txt("©2026 "),
+                el(h("a", [attr("href", "https://anoma.ly")], [txt("anomaly")])),
+                txt(" · "),
+            ]
+            if has_packages {
+                col.push(el(h("a", [attr("href", site.path("/packages/"))], [txt("packages")])))
+                col.push(txt(" · "))
+            }
+            col.push(el(h("a", move lang_attrs, [txt("blood-lang.org")])))
+            col.push(txt(" · "))
+            col.push(el(h("a", move gh_attrs, [txt("github")])))
+            col.push(txt(" · "))
+            col.push(el(h("a", [attr("href", site.path("/data/repos.csv"))], [txt("csv")])))
+            col.push(txt(" · "))
+            col.push(el(h("a", [attr("href", site.path("/data/latest.json"))], [txt("json")])))
+            col.push(txt(" · "))
+            col.push(el(h("a", [attr("href", site.path("/data/history.json"))], [txt("history")])))
+            col.push(txt(" · "))
+            col.push(el(h("a", [attr("href", site.path("/llms.txt"))], [txt("llms.txt")])))
+            col
+        })),
     ])
 }
 
@@ -267,6 +278,11 @@ priv fn footer(d: Data, site: SiteUrl) -> Node {
 /// `css` is passed through `rewrite_css(css, site.base)` (idempotent for already-rewritten CSS).
 /// `boot_src` and `wasm_src` should already include `site.base` (e.g. `"/assets/boot.<hash>.js"`).
 pub fn render_index(s: Snapshot, hist: HistoryFile, site: SiteUrl, css: str, boot_src: str, wasm_src: str) -> str {
+    render_index_with_packages(s, hist, site, css, boot_src, wasm_src, false)
+}
+
+/// Renders the complete prerendered `index.html`, optionally linking to `/packages/`.
+pub fn render_index_with_packages(s: Snapshot, hist: HistoryFile, site: SiteUrl, css: str, boot_src: str, wasm_src: str, has_packages: bool) -> str {
     let data = client_data(s, hist)
     let items = method_items(s)
     let dl_children: Vec<Child> = Vec.with_capacity(items.len())
@@ -286,7 +302,7 @@ pub fn render_index(s: Snapshot, hist: HistoryFile, site: SiteUrl, css: str, boo
 
     let base = site.base
     let main_node = h("main", [attr("class", "bs-wide-main")], [
-        el(hero(data, base)),
+        el(hero_with_packages(data, base, has_packages)),
         el(breakdown(data, base)),
         el(growth_section(data, base)),
         el(repos_section(data, base)),
@@ -294,9 +310,9 @@ pub fn render_index(s: Snapshot, hist: HistoryFile, site: SiteUrl, css: str, boo
     ])
 
     let parts: Vec<Node> = sheet_ink()
-    parts.push(corner(s))
+    parts.push(corner(s, site, has_packages))
     parts.push(move main_node)
-    parts.push(footer(data, site))
+    parts.push(footer(data, site, has_packages))
 
     let payload = json_script_escape(std.json.encode(data))
     let boot = escape(safe_url(boot_src))
@@ -321,10 +337,19 @@ pub fn render_index(s: Snapshot, hist: HistoryFile, site: SiteUrl, css: str, boo
 
 /// Renders `(llms.txt, llms-full.txt)` for `s` and `site`.
 pub fn render_docs(s: Snapshot, site: SiteUrl) -> (str, str) {
+    render_docs_with_packages(s, site, .None)
+}
+
+/// Renders `(llms.txt, llms-full.txt)`, including the package directory section when `pkg_counts` is present.
+pub fn render_docs_with_packages(s: Snapshot, site: SiteUrl, pkg_counts: Option<PkgCounts>) -> (str, str) {
     let root = site.full
     let data_sec = "## Data\n\n- [Latest snapshot]($root/data/latest.json): Counts, public repositories, sampled stars and releases.\n- [Daily history]($root/data/history.json): One aggregate point per collection date in UTC.\n- [Repository CSV]($root/data/repos.csv): Full repository counts with commit links."
+    let pkg_sec = match pkg_counts {
+        .Some(pc) => "## Packages (agent-first, $PKG_FORMAT)\n\n- [Package index JSON]($root/index.json): ${fmt_u64(pc.total)} indexed entries (${pc.std_count} std, ${pc.official} official, ${pc.anomaly} other Anomaly, ${pc.community} community) across ${fmt_u64(pc.repos)} public repos.\n- [Package catalog (llms.txt)]($root/packages/llms.txt): Endpoints, filter contract, std, all official pkg/* and apps/*, and top community packages.\n- [Full package catalog]($root/packages/llms-full.txt): Every indexed package on one line with install command, caps, FFI, std.Unsafe and Markdown URL.\n- Live endpoints (blood-watch serve): `$root/api/search?q=...`, `$root/api/info?id=...`, `$root/<pkg>.md`, and `Accept: text/markdown`.\n- [Package directory web UI]($root/packages/): Dark-mode searchable directory.\n\n"
+        .None => ""
+    }
     let summary = "# Blood Watch\n\n> ${meta(s).social}"
-    let short = "$summary\n\n$data_sec\n\n## Optional\n\n- [Full notes]($root/llms-full.txt): Snapshot breakdown, top repositories, schema and counting method.\n- [Blood Watch]($root/): Interactive charts and searchable repository index.\n- [Blood]($LANGUAGE_URL): Programming language documentation.\n"
+    let short = "$summary\n\n$pkg_sec$data_sec\n\n## Optional\n\n- [Full notes]($root/llms-full.txt): Snapshot breakdown, top repositories, schema and counting method.\n- [Blood Watch]($root/): Interactive charts and searchable repository index.\n- [Blood]($LANGUAGE_URL): Programming language documentation.\n"
 
     let idxs: Vec<u64> = Vec.with_capacity(s.repos.len())
     for i in 0..s.repos.len() {
@@ -366,7 +391,7 @@ pub fn render_docs(s: Snapshot, site: SiteUrl) -> (str, str) {
         if i > 0 { std.text.push_byte(mut full, '\n') }
         full.push("- [${r.name}](${repo_url(r.name, r.commit)}): ${quantity(r.lines, "line")}, ${quantity(r.code_lines, "code line")}, ${quantity(r.stars, "star")}.")
     }
-    full.push("\n\n$data_sec\n\n## Schema ${s.schema_version}\n\n")
+    full.push("\n\n$pkg_sec$data_sec\n\n## Schema ${s.schema_version}\n\n")
     full.push("Snapshot: date and capturedAt are UTC. totals, groups and kinds report deduplicated lines, codeLines and files. core contains repository metadata, areas and releases. coverage records limits and exclusions. repoCreation counts current repositories by creation date. starHistory contains sampled GitHub timestamps and cumulative counts. repos contains one record per default branch at its recorded commit.\n\n")
     full.push("History: points contains daily totals, owner groups, file kinds, coreStars and coreForks. A repeat collection replaces that UTC day's point.\n\n")
     full.push("CSV: one row per repository. Counts are before deduplication. blood_share is a fraction from 0 to 1. shared_lines counts lines in files also present in another repo. shared_with names a matching repo, prioritizing Anomaly for substantial matches.\n\n")
@@ -395,7 +420,17 @@ pub fn render_robots(site: SiteUrl) -> str {
 
 /// Renders `sitemap.xml` with `s.date` as `<lastmod>`.
 pub fn render_sitemap(s: Snapshot, site: SiteUrl) -> str {
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><url><loc>${escape(site.full)}/</loc><lastmod>${escape(s.date)}</lastmod></url></urlset>\n"
+    render_sitemap_with_packages(s, site, false)
+}
+
+/// Renders `sitemap.xml`, including `/packages/` when `has_packages` is `true`.
+pub fn render_sitemap_with_packages(s: Snapshot, site: SiteUrl, has_packages: bool) -> str {
+    let pkg_url = if has_packages {
+        "<url><loc>${escape(site.full)}/packages/</loc><lastmod>${escape(s.date)}</lastmod></url>"
+    } else {
+        ""
+    }
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><url><loc>${escape(site.full)}/</loc><lastmod>${escape(s.date)}</lastmod></url>$pkg_url</urlset>\n"
 }
 
 
@@ -446,13 +481,42 @@ pub fn headers_for(path: str, status: u16, is_https: bool) -> Vec<(str, str)> {
     push_security_headers(mut out, is_https)
     if status >= 400 {
         out.push(("Cache-Control", "public, max-age=0, must-revalidate"))
+        if path.starts_with("/api/") {
+            out.push(("Access-Control-Allow-Origin", "*"))
+        }
         return out
     }
-    if path == "/" || path == "/index.html" || path == "/404.html" {
+    let has_body = status != 304 && status != 204
+    if path == "/" || path == "/index.html" || path == "/404.html" ||
+        path == "/packages/" || path == "/packages/index.html"
+    {
         out.push(("Cache-Control", "public, max-age=0, must-revalidate"))
+    } else if path == "/index.json" {
+        out.push(("Cache-Control", "public, max-age=300, must-revalidate"))
+        out.push(("Access-Control-Allow-Origin", "*"))
+        if has_body {
+            out.push(("Content-Type", "application/json; charset=utf-8"))
+        }
+    } else if path == "/llms.txt" || path == "/llms-full.txt" ||
+        path == "/packages/llms.txt" || path == "/packages/llms-full.txt"
+    {
+        out.push(("Cache-Control", "public, max-age=300, must-revalidate"))
+        out.push(("Access-Control-Allow-Origin", "*"))
+        if has_body {
+            out.push(("Content-Type", "text/plain; charset=utf-8"))
+        }
+    } else if path.starts_with("/api/") {
+        out.push(("Cache-Control", "public, max-age=60, must-revalidate"))
+        out.push(("Access-Control-Allow-Origin", "*"))
+    } else if path.ends_with(".md") {
+        out.push(("Cache-Control", "public, max-age=300, must-revalidate"))
+        out.push(("Access-Control-Allow-Origin", "*"))
+        if has_body {
+            out.push(("Content-Type", "text/markdown; charset=utf-8"))
+        }
     } else if path.starts_with("/assets/") {
         out.push(("Cache-Control", "public, max-age=31536000, immutable"))
-        if path.ends_with(".wasm") {
+        if has_body && path.ends_with(".wasm") {
             out.push(("Content-Type", "application/wasm"))
         }
     } else if path.starts_with("/fonts/") {
@@ -460,10 +524,10 @@ pub fn headers_for(path: str, status: u16, is_https: bool) -> Vec<(str, str)> {
     } else if path.starts_with("/data/") {
         out.push(("Cache-Control", "public, max-age=300, must-revalidate"))
         out.push(("Access-Control-Allow-Origin", "*"))
-        if path == "/data/repos.csv" {
+        if has_body && path == "/data/repos.csv" {
             out.push(("Content-Type", "text/csv; charset=utf-8"))
             out.push(("Content-Disposition", "attachment; filename=\"blood-watch-repos.csv\""))
-        } else if path.ends_with(".json") {
+        } else if has_body && path.ends_with(".json") {
             out.push(("Content-Type", "application/json; charset=utf-8"))
         }
     } else if path == "/og.png" {
@@ -483,6 +547,14 @@ pub fn render_headers_file() -> str {
     out.push("\n/\n  Cache-Control: public, max-age=0, must-revalidate\n")
     out.push("\n/index.html\n  Cache-Control: public, max-age=0, must-revalidate\n")
     out.push("\n/404.html\n  Cache-Control: public, max-age=0, must-revalidate\n")
+    out.push("\n/packages/\n  Cache-Control: public, max-age=0, must-revalidate\n")
+    out.push("\n/packages/index.html\n  Cache-Control: public, max-age=0, must-revalidate\n")
+    out.push("\n/index.json\n  Cache-Control: public, max-age=300, must-revalidate\n  Access-Control-Allow-Origin: *\n  Content-Type: application/json; charset=utf-8\n")
+    out.push("\n/llms.txt\n  Cache-Control: public, max-age=300, must-revalidate\n  Access-Control-Allow-Origin: *\n  Content-Type: text/plain; charset=utf-8\n")
+    out.push("\n/llms-full.txt\n  Cache-Control: public, max-age=300, must-revalidate\n  Access-Control-Allow-Origin: *\n  Content-Type: text/plain; charset=utf-8\n")
+    out.push("\n/packages/llms.txt\n  Cache-Control: public, max-age=300, must-revalidate\n  Access-Control-Allow-Origin: *\n  Content-Type: text/plain; charset=utf-8\n")
+    out.push("\n/packages/llms-full.txt\n  Cache-Control: public, max-age=300, must-revalidate\n  Access-Control-Allow-Origin: *\n  Content-Type: text/plain; charset=utf-8\n")
+    out.push("\n/packages/*.md\n  Cache-Control: public, max-age=300, must-revalidate\n  Access-Control-Allow-Origin: *\n  Content-Type: text/markdown; charset=utf-8\n")
     out.push("\n/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n")
     out.push("\n/assets/*.wasm\n  Content-Type: application/wasm\n")
     out.push("\n/fonts/*\n  Cache-Control: public, max-age=604800\n")

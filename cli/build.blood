@@ -113,6 +113,17 @@ priv fn ensure_public_dir(path: str) needs { std.sys.Fs } fails { CliError } {
     std.sys.set_file_mode(fd, 0o755) catch { e => fail cli_io_err("chmod dir", e) }
 }
 
+/// Ensures `dir` and every ancestor beneath `root` exist with mode `0755`, caching created dirs.
+priv fn ensure_public_dir_tree(root: str, dir: str, mut seen: Set<str>) needs { std.sys.Fs } fails { CliError } {
+    if dir == root || seen.contains(dir) { return }
+    let parent = std.path.parent(dir) ?? ""
+    if !parent.is_empty() && parent.len() > root.len() && parent.starts_with(with_trailing_slash(root)) {
+        ensure_public_dir_tree(root, parent, mut seen)?
+    }
+    ensure_public_dir(dir)?
+    let _ = seen.insert(dir.clone())
+}
+
 /// Writes `bytes` to `path` with mode `0644` (Blood 0.0.22 `Fs.write` creates `0600` files).
 pub fn write_public_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { CliError } {
     let os_path = std.path.OsPath.from_str(path)
@@ -255,6 +266,7 @@ pub struct BuildOpts {
 pub struct BuildReport {
     pub date: str
     pub repos: u64
+    pub packages: u64
     pub boot_rel: str
     pub wasm_rel: str
 }
@@ -371,9 +383,36 @@ pub fn build_site(opts: BuildOpts) -> BuildReport needs { std.sys.Fs, std.sys.En
     let wasm_rel = "assets/app.${sha256_hex10(wasm_bytes)}.wasm"
     let css = core.rewrite_css(read_text(std.path.join(root, "assets/styles.css"))?, site.base)
 
-    let index_html = core.render_index(snap, hist, site, css, site.path("/$boot_rel"), site.path("/$wasm_rel"))
+    let pkgs_path = std.path.join(data, "packages.json")
+    let has_pkgs = std.sys.Fs.exists(pkgs_path) catch { e => fail cli_io_err("stat", e) }
+    let pkg_index_opt: Option<core.PkgIndex> = if has_pkgs {
+        let raw_idx = read_json<core.PkgIndex>(pkgs_path)?
+        if raw_idx.schema_version != core.PKG_SCHEMA_VERSION || raw_idx.format != core.PKG_FORMAT {
+            fail .Fail { msg: "unexpected package index format in $pkgs_path" }
+        }
+        .Some(core.prefix_pkg_index(raw_idx, site))
+    } else {
+        .None
+    }
+    let pkg_api_map: Map<str, Vec<core.PkgApiItem>> = if has_pkgs {
+        let api_path = std.path.join(data, "packages-api.json.gz")
+        match read_gzip_if_exists(api_path)? {
+            .Some(raw) => decode_json<Map<str, Vec<core.PkgApiItem>>>(raw, api_path)?
+            .None => Map.new()
+        }
+    } else {
+        Map.new()
+    }
+    let pkg_counts_opt: Option<core.PkgCounts> = match pkg_index_opt {
+        .Some(pi) => .Some(pi.counts.clone())
+        .None => .None
+    }
+
+    let boot_url = site.path("/$boot_rel")
+    let wasm_url = site.path("/$wasm_rel")
+    let index_html = core.render_index_with_packages(snap, hist, site, css, boot_url, wasm_url, has_pkgs)
     let missing_html = core.render_missing(site, css)
-    let docs = core.render_docs(snap, site)
+    let docs = core.render_docs_with_packages(snap, site, pkg_counts_opt)
 
     std.sys.Fs.remove_tree(dist) catch { e => fail cli_io_err("remove dist", e) }
     ensure_public_dir(dist)?
@@ -394,7 +433,40 @@ pub fn build_site(opts: BuildOpts) -> BuildReport needs { std.sys.Fs, std.sys.En
     write_public_text(std.path.join(dist, "llms-full.txt"), docs.1)?
     write_public_text(std.path.join(dist, "site.webmanifest"), core.render_manifest(site))?
     write_public_text(std.path.join(dist, "robots.txt"), core.render_robots(site))?
-    write_public_text(std.path.join(dist, "sitemap.xml"), core.render_sitemap(snap, site))?
+    write_public_text(std.path.join(dist, "sitemap.xml"), core.render_sitemap_with_packages(snap, site, has_pkgs))?
+
+    let pkg_count: u64 = 0
+    if pkg_index_opt is .Some(pkg_idx) {
+        pkg_count = pkg_idx.packages.len()
+        let pkg_json = std.json.encode(pkg_idx)
+        write_public_text(std.path.join(dist, "index.json"), pkg_json)?
+        write_public_text(std.path.join(dist, "data/packages.json"), pkg_json)?
+        ensure_public_dir(std.path.join(dist, "packages"))?
+        let pkg_html = core.render_packages_page(pkg_idx, site, css, boot_url, wasm_url)
+        write_public_text(std.path.join(dist, "packages/index.html"), pkg_html)?
+        let pkg_docs = core.render_pkg_llms(pkg_idx, site)
+        write_public_text(std.path.join(dist, "packages/llms.txt"), pkg_docs.0)?
+        write_public_text(std.path.join(dist, "packages/llms-full.txt"), pkg_docs.1)?
+        let created_dirs: Set<str> = Set.new()
+        let _ = created_dirs.insert(std.path.join(dist, "packages"))
+        let seen_md: Set<str> = Set.new()
+        for p in pkg_idx.packages {
+            let .Some(rel) = core.pkg_md_rel_path(p.id) else {
+                fail .Fail { msg: "unsafe package id for markdown output: ${p.id}" }
+            }
+            if !seen_md.insert(std.text.ascii_lower_str(rel)) {
+                fail .Fail { msg: "duplicate markdown output path: $rel" }
+            }
+            let full_path = std.path.join(dist, rel)
+            let parent = std.path.parent(full_path) ?? ""
+            if !parent.is_empty() {
+                ensure_public_dir_tree(dist, parent, mut created_dirs)?
+            }
+            let apis = pkg_api_map.lookup(p.id) ?? []
+            let md = core.render_pkg_md(p, apis.view_of(), pkg_idx, site)
+            write_public_text(full_path, md)?
+        }
+    }
 
     let static_dir = std.path.join(root, "static")
     for rel in static_allowlist() {
@@ -408,6 +480,7 @@ pub fn build_site(opts: BuildOpts) -> BuildReport needs { std.sys.Fs, std.sys.En
     BuildReport {
         date: snap.date.clone(),
         repos: snap.repos.len(),
+        packages: pkg_count,
         boot_rel,
         wasm_rel,
     }
@@ -425,5 +498,6 @@ pub fn run_build(args: BuildArgs) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
         skip_og: args.skip_og || skip_env,
         build_wasm: args.build_wasm,
     })?
-    cli_println("Built Blood Watch: ${rep.date}, ${rep.repos} repos, ${rep.boot_rel}, ${rep.wasm_rel}")?
+    let pkg_msg = if rep.packages > 0 { ", ${rep.packages} packages" } else { "" }
+    cli_println("Built Blood Watch: ${rep.date}, ${rep.repos} repos$pkg_msg, ${rep.boot_rel}, ${rep.wasm_rel}")?
 }

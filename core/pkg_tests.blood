@@ -1,0 +1,818 @@
+namespace core
+
+priv fn sample_pkg_index() -> PkgIndex {
+    let sha = "0123456789abcdef0123456789abcdef01234567"
+    let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let pkgs: Vec<PkgEntry> = [
+        PkgEntry {
+            id: "std",
+            name: "std",
+            kind: .Std,
+            tier: .Std,
+            availability: .Builtin,
+            category: "Standard library",
+            summary: "Blood standard library.",
+            repo: "anomalyco/blood",
+            owner: "anomalyco",
+            path: "std",
+            commit: sha.clone(),
+            git_ref: "v0.0.22",
+            latest_tag: .Some("v0.0.22"),
+            version: "0.0.22",
+            toolchain: "0.0.22",
+            toolchain_source: .Release,
+            toolchain_current: true,
+            stars: 10000,
+            pushed_at: "2026-12-24T00:00:00Z",
+            primary: true,
+            lines: 50000,
+            files: 100,
+            caps_declared: false,
+            unsafe_status: .Used,
+            unsafe_basis: .SourceScan,
+            install: PkgInstall { spec: "std", inspect: "blood map 'std.*' --docs" },
+            api_count: 200,
+            docs_md_url: "/packages/std.md",
+            repo_url: "https://github.com/anomalyco/blood/tree/$sha/std",
+        },
+        PkgEntry {
+            id: "std.json",
+            name: "std.json",
+            kind: .Std,
+            tier: .Std,
+            availability: .Builtin,
+            category: "Text, encoding & web formats",
+            summary: "JSON encoding and decoding.",
+            repo: "anomalyco/blood",
+            owner: "anomalyco",
+            path: "std/json",
+            commit: sha.clone(),
+            git_ref: "v0.0.22",
+            latest_tag: .Some("v0.0.22"),
+            version: "0.0.22",
+            toolchain: "0.0.22",
+            toolchain_source: .Release,
+            toolchain_current: true,
+            stars: 10000,
+            pushed_at: "2026-12-24T00:00:00Z",
+            primary: true,
+            lines: 2000,
+            files: 8,
+            caps_declared: false,
+            unsafe_status: .None,
+            unsafe_basis: .SourceScan,
+            install: PkgInstall { spec: "std.json", inspect: "blood map 'std.json.*' --docs" },
+            api_count: 25,
+            docs_md_url: "/packages/std.json.md",
+            repo_url: "https://github.com/anomalyco/blood/tree/$sha/std/json",
+        },
+        PkgEntry {
+            id: "csv",
+            name: "csv",
+            kind: .Lib,
+            tier: .Official,
+            availability: .Released,
+            category: "Data formats",
+            summary: "CSV and TSV reading and writing",
+            repo: "anomalyco/blood",
+            owner: "anomalyco",
+            path: "pkg/csv",
+            commit: sha.clone(),
+            git_ref: "v0.0.22",
+            latest_tag: .Some("v0.0.22"),
+            version: "0.0.22",
+            toolchain: "0.0.22",
+            toolchain_source: .Release,
+            toolchain_current: true,
+            license: .Some("MIT"),
+            stars: 10000,
+            pushed_at: "2026-12-24T00:00:00Z",
+            primary: true,
+            lines: 800,
+            files: 3,
+            caps_declared: true,
+            caps: [],
+            allow_ffi: false,
+            unsafe_status: .None,
+            unsafe_basis: .SourceScan,
+            install_cmd: "blood pkg add csv",
+            install: PkgInstall { spec: "csv", command_with_flags: "blood pkg add csv", inspect: "blood map 'csv.*' --docs" },
+            api_count: 10,
+            docs_md_url: "/packages/csv.md",
+            repo_url: "https://github.com/anomalyco/blood/tree/$sha/pkg/csv",
+        },
+        PkgEntry {
+            id: "http",
+            name: "http",
+            kind: .Lib,
+            tier: .Official,
+            availability: .Released,
+            category: "Networking",
+            summary: "HTTP/1.1 and HTTP/2 clients and servers",
+            repo: "anomalyco/blood",
+            owner: "anomalyco",
+            path: "pkg/http",
+            commit: sha.clone(),
+            git_ref: "v0.0.22",
+            latest_tag: .Some("v0.0.22"),
+            version: "0.0.22",
+            toolchain: "0.0.22",
+            toolchain_source: .Release,
+            toolchain_current: true,
+            license: .Some("MIT"),
+            stars: 10000,
+            pushed_at: "2026-12-24T00:00:00Z",
+            primary: true,
+            lines: 9000,
+            files: 20,
+            caps_declared: true,
+            caps: ["Clock", "Fs", "Net"],
+            transitive_grants: [PkgGrant { via: ["http", "tls"], caps: ["Fs"], allow_ffi: false, allow_callbacks: [] }],
+            allow_ffi: false,
+            unsafe_status: .None,
+            unsafe_basis: .SourceScan,
+            unaudited_crypto: true,
+            install_cmd: "blood pkg add http",
+            install: PkgInstall {
+                spec: "http",
+                command_with_flags: "blood pkg add http --caps Clock,Fs,Net",
+                inspect: "blood map 'http.*' --docs",
+                requires_grants: true,
+            },
+            api_count: 42,
+            docs_md_url: "/packages/http.md",
+            repo_url: "https://github.com/anomalyco/blood/tree/$sha/pkg/http",
+        },
+        PkgEntry {
+            id: "jni",
+            name: "jni",
+            kind: .Lib,
+            tier: .Official,
+            availability: .Released,
+            maturity: .Early,
+            category: "Systems and testing",
+            summary: "Java Native Interface bindings",
+            repo: "anomalyco/blood",
+            owner: "anomalyco",
+            path: "pkg/jni",
+            commit: sha.clone(),
+            git_ref: "v0.0.22",
+            latest_tag: .Some("v0.0.22"),
+            toolchain: "0.0.22",
+            toolchain_source: .Release,
+            toolchain_current: true,
+            stars: 10000,
+            pushed_at: "2026-12-24T00:00:00Z",
+            primary: true,
+            lines: 500,
+            files: 2,
+            caps_declared: true,
+            caps: [],
+            allow_ffi: true,
+            ffi_detail: PkgFfiDetail { direct: true, symbols: ["@indirect"] },
+            unsafe_status: .Used,
+            unsafe_basis: .SourceScan,
+            install_cmd: "blood pkg add jni",
+            install: PkgInstall { spec: "jni", command_with_flags: "blood pkg add jni --allow-ffi", requires_grants: true },
+            docs_md_url: "/packages/jni.md",
+            repo_url: "https://github.com/anomalyco/blood/tree/$sha/pkg/jni",
+        },
+        PkgEntry {
+            id: "apps/bgrep",
+            name: "bgrep",
+            kind: .Cli,
+            tier: .Official,
+            availability: .Released,
+            category: "CLI tools",
+            summary: "Recursive text search",
+            repo: "anomalyco/blood",
+            owner: "anomalyco",
+            path: "apps/bgrep",
+            commit: sha.clone(),
+            git_ref: "v0.0.22",
+            latest_tag: .Some("v0.0.22"),
+            version: "0.1.9",
+            toolchain: "0.0.22",
+            toolchain_source: .Release,
+            toolchain_current: true,
+            entry: "bgrep.main",
+            stars: 10000,
+            pushed_at: "2026-12-24T00:00:00Z",
+            primary: true,
+            lines: 4000,
+            files: 10,
+            caps_declared: false,
+            allow_ffi: true,
+            ffi_detail: PkgFfiDetail { direct: true },
+            unsafe_status: .None,
+            unsafe_basis: .SourceScan,
+            prebuilt_targets: ["linux-x64", "macos-arm64"],
+            install_cmd: "brew install anomalyco/tap/bgrep",
+            install: PkgInstall {
+                spec: "apps/bgrep",
+                blood_install: "blood install bgrep",
+                blood_install_status: "planned",
+                brew: "brew install anomalyco/tap/bgrep",
+                release_url: "https://anoma.ly/release/bgrep/cli/stable.json",
+                release_version: "0.1.9",
+                requires_grants: true,
+            },
+            docs_md_url: "/packages/apps/bgrep.md",
+            repo_url: "https://github.com/anomalyco/blood/tree/$sha/apps/bgrep",
+        },
+        PkgEntry {
+            id: "github:alice/widget#cli",
+            name: "widget-cli",
+            kind: .Cli,
+            tier: .Community,
+            availability: .Tagged,
+            summary: "Widget CLI tool",
+            repo: "alice/widget",
+            owner: "alice",
+            path: "cli",
+            commit: sha256.clone(),
+            git_ref: "v1.2.0",
+            latest_tag: .Some("v1.2.0"),
+            toolchain: "0.0.21",
+            toolchain_source: .Workspace,
+            toolchain_current: false,
+            entry: "widget.main",
+            stars: 42,
+            pushed_at: "2026-12-23T00:00:00Z",
+            primary: true,
+            repo_packages: 2,
+            lines: 300,
+            files: 2,
+            // Model B: caps omitted (must NOT match pure=1 or max_caps=...)
+            caps_declared: false,
+            caps: [],
+            allow_ffi: false,
+            unsafe_status: .None,
+            unsafe_basis: .ManifestNoFfi,
+            topics: ["widgets", "cli"],
+            install_cmd: "git clone --depth 1 --branch v1.2.0 https://github.com/alice/widget.git && (cd widget && blood build widget.main --release -o widget-cli)",
+            install: PkgInstall {
+                spec: "github:alice/widget@v1.2.0",
+                blood_install: "blood install github:alice/widget@v1.2.0 --path cli",
+                blood_install_status: "planned",
+                from_source: "git clone --depth 1 --branch v1.2.0 https://github.com/alice/widget.git && (cd widget && blood build widget.main --release -o widget-cli)",
+            },
+            docs_md_url: "/packages/github/alice/widget/cli.md",
+            repo_url: "https://github.com/alice/widget/tree/$sha256/cli",
+        },
+        PkgEntry {
+            id: "github:alice/widget#parser",
+            name: "widget-parser",
+            kind: .Lib,
+            tier: .Community,
+            availability: .Tagged,
+            summary: "Pure widget parser library",
+            repo: "alice/widget",
+            owner: "alice",
+            path: "parser",
+            commit: sha256.clone(),
+            git_ref: "v1.2.0",
+            latest_tag: .Some("v1.2.0"),
+            toolchain: "0.0.21",
+            toolchain_source: .Workspace,
+            stars: 42,
+            pushed_at: "2026-12-23T00:00:00Z",
+            primary: false,
+            repo_packages: 2,
+            lines: 150,
+            files: 1,
+            caps_declared: true,
+            caps: [],
+            allow_ffi: false,
+            unsafe_status: .None,
+            unsafe_basis: .ManifestNoFfi,
+            install_cmd: "blood pkg add github:alice/widget@v1.2.0 --path parser --name widget-parser",
+            install: PkgInstall { spec: "github:alice/widget@v1.2.0", command_with_flags: "blood pkg add github:alice/widget@v1.2.0 --path parser --name widget-parser" },
+            docs_md_url: "/packages/github/alice/widget/parser.md",
+            repo_url: "https://github.com/alice/widget/tree/$sha256/parser",
+        },
+    ]
+    let counts = compute_pkg_counts(pkgs.view_of(), 2, 5)
+    PkgIndex {
+        schema_version: PKG_SCHEMA_VERSION,
+        format: PKG_FORMAT,
+        generated_at: "2026-12-25T07:30:00Z",
+        latest_toolchain: "0.0.22",
+        core_repo: "anomalyco/blood",
+        core_commit: sha.clone(),
+        core_release_tag: "v0.0.22",
+        authority_note: PKG_AUTHORITY_NOTE,
+        endpoints: PkgEndpoints {},
+        counts,
+        packages: pkgs,
+    }
+}
+
+test "pkg index JSON wire contract and compact wasm decoder round-trip" {
+    let idx = sample_pkg_index()
+    assert idx.counts.total == 8
+    assert idx.counts.primary == 7
+    assert idx.counts.repos == 2
+    assert idx.counts.std_count == 2
+    assert idx.counts.official == 4
+    assert idx.counts.community == 2
+    assert idx.counts.pure == 2 // csv + widget-parser (NOT jni with ffi, NOT widget-cli with omitted caps, NOT std)
+
+    let encoded = std.json.encode(idx)
+    assert encoded.contains("\"schema_version\":1")
+    assert encoded.contains("\"allow_ffi\":true")
+    assert encoded.contains("\"ref\":\"v0.0.22\"")
+    assert encoded.contains("\"std\":2")
+    assert encoded.contains("\"manifest_no_ffi\"")
+    assert encoded.contains("\"source_scan\"")
+    assert !encoded.contains("\"unsafe_count\"")
+    assert !encoded.contains("\"ffi\":")
+    assert !encoded.contains("\"schema\":")
+
+    let slim = slim_pkg_index_for_client(idx)
+    let slim_json = std.json.encode(slim)
+    let decoded = decode_pkg_index(slim_json)?
+    assert decoded == slim
+
+    // Subpath prefixing rewrites endpoints and docs_md_url cleanly.
+    let site = parse_site_url("https://blood-lang.org/watch")?
+    let pref = prefix_pkg_index(idx, site)
+    assert pref.endpoints.index == "/watch/index.json"
+    assert pref.endpoints.search == "/watch/api/search"
+    assert pref.packages[2].docs_md_url == "/watch/packages/csv.md"
+}
+
+test "pkg search enforces Model B caps_declared, pure excludes FFI, and rejects pure+max_caps" {
+    let idx = sample_pkg_index()
+
+    // pure=1 rejects max_caps in strict mode.
+    let bad = parse_pkg_query(parse_query("?pure=1&max_caps=Fs").view_of(), true)
+    assert bad.is_err()
+    assert parse_pkg_query(parse_query("?kind=bogus").view_of(), true).is_err()
+    assert parse_pkg_query(parse_query("?max_caps=Nope").view_of(), true).is_err()
+    assert parse_pkg_query(parse_query("?limit=abc").view_of(), true).is_err()
+
+    // pure=1 (browse, primary only) matches ONLY csv (not jni, not widget-cli, not std).
+    let .Ok(qp) = parse_pkg_query(parse_query("?pure=1").view_of(), true) else { assert false; return }
+    let rp = search_packages(idx, qp)
+    assert rp.len() == 1
+    assert idx.packages[rp[0]].id == "csv"
+
+    // pure=1&members=1 includes widget-parser.
+    let .Ok(qpm) = parse_pkg_query(parse_query("?pure=1&members=1").view_of(), true) else { assert false; return }
+    assert search_packages(idx, qpm).len() == 2
+
+    // max_caps=none requires caps_declared=true (includes csv and jni; excludes widget-cli and std).
+    let .Ok(qm0) = parse_pkg_query(parse_query("?max_caps=none").view_of(), true) else { assert false; return }
+    assert search_packages(idx, qm0).len() == 2
+
+    // max_caps=clock,fs,net includes http too (case-insensitive).
+    let .Ok(qm1) = parse_pkg_query(parse_query("?max_caps=clock,fs,net&no_ffi=1").view_of(), true) else { assert false; return }
+    let rm1 = search_packages(idx, qm1)
+    assert rm1.len() == 2
+
+    // Non-empty q searches workspace members automatically unless members=0.
+    let .Ok(qs) = parse_pkg_query(parse_query("?q=parser").view_of(), true) else { assert false; return }
+    let rs = search_packages(idx, qs)
+    assert rs.len() == 1 && idx.packages[rs[0]].id == "github:alice/widget#parser"
+
+    let .Ok(qs0) = parse_pkg_query(parse_query("?q=parser&members=0").view_of(), true) else { assert false; return }
+    assert search_packages(idx, qs0).is_empty()
+
+    // official=1 matches std + official; toolchain=latest matches 0.0.22; limit clamps to 200.
+    let .Ok(qo) = parse_pkg_query(parse_query("?official=1&toolchain=latest&limit=999").view_of(), true) else { assert false; return }
+    assert qo.limit == PKG_API_MAX_LIMIT
+    assert search_packages(idx, qo).len() == 6
+
+    // zero_unsafe=1 excludes std and jni.
+    let .Ok(qu) = parse_pkg_query(parse_query("?zero_unsafe=1&members=1").view_of(), true) else { assert false; return }
+    assert search_packages(idx, qu).len() == 6
+
+    // Empty max_caps= is unset (.None), not .Some([]).
+    let .Ok(qme) = parse_pkg_query(parse_query("?max_caps=").view_of(), true) else { assert false; return }
+    assert qme.max_caps.is_none()
+    let .Ok(qme_ns) = parse_pkg_query(parse_query("?max_caps=%20").view_of(), false) else { assert false; return }
+    assert qme_ns.max_caps.is_none()
+
+    // Strict rejects empty comma segments and unknown params; non-strict ignores bogus max_caps completely.
+    assert parse_pkg_query(parse_query("?max_caps=,,,").view_of(), true).is_err()
+    assert parse_pkg_query(parse_query("?max_caps=Fs,,Net").view_of(), true).is_err()
+    let .Ok(qmc_ns) = parse_pkg_query(parse_query("?max_caps=,,,").view_of(), false) else { assert false; return }
+    assert qmc_ns.max_caps.is_none()
+    let .Ok(qmb_ns) = parse_pkg_query(parse_query("?max_caps=bogus").view_of(), false) else { assert false; return }
+    assert qmb_ns.max_caps.is_none()
+    let .Ok(qmb2_ns) = parse_pkg_query(parse_query("?max_caps=Fs,bogus").view_of(), false) else { assert false; return }
+    assert qmb2_ns.max_caps.is_none()
+    let .Err(unk_err) = parse_pkg_query(parse_query("?no-ffi=1").view_of(), true) else { assert false; return }
+    assert unk_err.code == "invalid_param"
+    assert parse_pkg_query(parse_query("?no-ffi=1").view_of(), false).is_ok()
+
+    // toolchain=latest with empty latest_toolchain returns [] instead of disabling the filter.
+    let no_tc = idx.clone()
+    no_tc.latest_toolchain = ""
+    let .Ok(qlt) = parse_pkg_query(parse_query("?toolchain=latest").view_of(), true) else { assert false; return }
+    assert search_packages(no_tc, qlt).is_empty()
+}
+
+test "pkg id resolution and Accept: text/markdown negotiation" {
+    let idx = sample_pkg_index()
+    assert idx.packages[resolve_pkg_id(idx, "http") ?? 99].id == "http"
+    assert idx.packages[resolve_pkg_id(idx, "bgrep") ?? 99].id == "apps/bgrep"
+    assert idx.packages[resolve_pkg_id(idx, "json") ?? 99].id == "std.json"
+    assert idx.packages[resolve_pkg_id(idx, "github:alice/widget@v1.2.0") ?? 99].id == "github:alice/widget#cli"
+    assert idx.packages[resolve_pkg_id(idx, "alice/widget") ?? 99].id == "github:alice/widget#cli"
+    assert idx.packages[resolve_pkg_id(idx, "github/alice/widget/parser.md") ?? 99].id == "github:alice/widget#parser"
+    assert resolve_pkg_id(idx, "does-not-exist").is_none()
+    // No unscoped community bare-name fallback (typosquatting protection).
+    assert resolve_pkg_id(idx, "widget-cli").is_none()
+    // Multiple primary entries in one repo must not resolve arbitrarily.
+    assert resolve_pkg_id(idx, "github:anomalyco/blood").is_none()
+    // Only a single trailing .md is stripped.
+    assert resolve_pkg_id(idx, "http.md.md").is_none()
+    assert strip_github_ref("github:alice/widget@v1.2.0#cli") == "github:alice/widget#cli"
+
+    assert accepts_markdown("text/markdown")
+    assert accepts_markdown("text/markdown, text/html;q=0.8")
+    assert accepts_markdown("text/html;q=0.5, text/markdown;q=0.9, */*;q=0.1")
+    assert !accepts_markdown("text/html,application/xhtml+xml,*/*;q=0.8")
+    assert !accepts_markdown("text/html, text/markdown;q=0.5")
+    assert !accepts_markdown("text/markdown;q=0")
+    assert !accepts_markdown("text/markdown;q=")
+    assert !accepts_markdown("*/*")
+    assert !accepts_markdown("")
+
+    assert accepts_markdown_over_json("text/markdown")
+    assert accepts_markdown_over_json("text/markdown;q=0.9, application/json;q=0.8")
+    assert !accepts_markdown_over_json("text/markdown, application/json")
+    assert !accepts_markdown_over_json("application/json;q=1, text/markdown;q=0.5")
+    assert !accepts_markdown_over_json("text/markdown;q=0.9, application/json;q=0.5, text/html;q=1")
+    assert !accepts_markdown_over_json("text/markdown;q=")
+}
+
+test "pkg markdown rendering round-trips API signatures and escapes heading spoofing" {
+    let idx = sample_pkg_index()
+    let site = parse_site_url("https://blood-lang.org/watch")?
+    let pref = prefix_pkg_index(idx, site)
+    let p = pref.packages[3].clone()
+    p.summary = "## Public API"
+    let apis: Vec<PkgApiItem> = [
+        PkgApiItem { sig: "pub fn get(url: str) -> Response needs { std.sys.Net } fails { Error }", doc: "Sends a GET request ```inline```." },
+        PkgApiItem { sig: "pub struct Response", doc: "" },
+    ]
+    let md = render_pkg_md(p, apis.view_of(), pref, site)
+    assert md.contains("\\## Public API")
+    assert md.contains("not a security or OS sandbox")
+    assert md.contains("Grant { via: [\"http\", \"tls\"], caps: [.Fs] }")
+    let extracted = extract_md_api_signatures(md)
+    assert extracted.len() == 2
+    assert extracted[0] == apis[0].sig
+    assert extracted[1] == apis[1].sig
+
+    let (short_l, full_l) = render_pkg_llms(pref, site)
+    assert short_l.contains("https://blood-lang.org/watch/packages/csv.md")
+    assert full_l.contains("github:alice/widget#parser")
+}
+
+test "pkg safety helpers and PkgApp interactive state machine" {
+    assert is_valid_pkg_name("ui.desktop")
+    assert is_valid_pkg_name("blood-tools")
+    assert !is_valid_pkg_name("BadName")
+    assert !is_valid_pkg_name("a..b")
+    assert is_safe_git_tag("v1.0.0-rc.1+build.2")
+    assert !is_safe_git_tag("v1;curl evil")
+    assert !is_safe_git_tag("--upload-pack=evil")
+    assert !is_safe_git_tag("a..b")
+    assert !is_safe_install_command("blood pkg add x; rm -rf /", false)
+    assert !is_safe_install_command("blood pkg add `id`", false)
+    assert !is_safe_install_command(r#"blood pkg add $(id)"#, false)
+    assert is_safe_install_command("git clone https://github.com/a/b.git && (cd b && blood build b.main --release -o b)", true)
+    assert !is_safe_install_command("git clone https://github.com/a/b.git && (cd b && blood build b.main)", false)
+    assert pkg_md_rel_path("github:a/b#../c").is_none()
+    assert pkg_md_rel_path("index").is_none()
+    assert pkg_md_rel_path("github:a/b#cli") == .Some("packages/github/a/b/cli.md")
+
+    let idx = sample_pkg_index()
+    let site = parse_site_url("https://blood-lang.org/watch")?
+    let pref = prefix_pkg_index(idx, site)
+    let html = render_packages_page(pref, site, "body{}", "/watch/assets/boot.js", "/watch/assets/app.wasm")
+    assert html.contains("data-mode=\"packages\"")
+    assert html.contains("not a security or OS sandbox")
+    assert html.contains("planned (not in v0.0.22)")
+
+    let slim_json = std.json.encode(slim_pkg_index_for_client(pref))
+    let (app, init_t) = PkgApp.init(slim_json, "?pure=1", "#authority")?
+    assert !init_t.is_empty()
+    assert app.query.pure
+    assert app.rendered == 1
+
+    let copy_t = app.click(ClickEvent { id: "cp-2", part: "copy", value: "2" })
+    assert !copy_t.is_empty()
+    assert app.copied_id == "cp-2"
+
+    let key_t = app.keydown(KeyEvent { key: "/", active_id: "" })
+    assert (key_t.bytes[0] & FLAG_PREVENT_DEFAULT) != 0
+
+    let _ = app.click(ClickEvent { id: "reset" })
+    assert !app.query.pure
+    assert app.rendered == 7
+}
+
+priv fn push_ascii_byte(mut s: str, b: u8) {
+    if b < 128 {
+        std.text.push_byte(mut s, b)
+    }
+}
+
+priv fn has_header(hdrs: [(str, str)], name: str) -> bool {
+    for kv in hdrs {
+        if kv.0 == name { break true }
+    } else {
+        false
+    }
+}
+
+test "decode_pkg_index non-default fields, skipped arrays, and error rejections" {
+    let idx = sample_pkg_index()
+    idx.packages[4].archived = true
+    idx.packages[4].ffi_detail = PkgFfiDetail {
+        direct: true,
+        dep: true,
+        transitive: true,
+        c_sources: ["shim.c"],
+        libs: ["z"],
+        frameworks: ["Foundation"],
+        symbols: ["@indirect"],
+        native_code: true,
+    }
+    idx.packages[3].test_caps = ["Fs"]
+    idx.packages[3].deps = [PkgDep { name: "tls", source: "tls", caps: ["Fs"], allow_ffi: false, allow_callbacks: ["cb"] }]
+    let full_json = std.json.encode(idx)
+    let dec = decode_pkg_index(full_json)?
+    assert dec.packages[4].archived
+    assert dec.packages[4].ffi_detail.native_code
+    assert dec.packages[4].ffi_detail.c_sources == ["shim.c"]
+    assert dec.packages[4].ffi_detail.libs == ["z"]
+    assert dec.packages[4].ffi_detail.frameworks == ["Foundation"]
+    assert dec.packages[4].ffi_detail.dep && dec.packages[4].ffi_detail.transitive
+    // Browser-unused arrays are skipped cleanly.
+    assert dec.packages[3].test_caps.is_empty()
+    assert dec.packages[3].deps.is_empty()
+    assert dec.packages[3].transitive_grants.is_empty()
+    assert dec.packages[5].prebuilt_targets.is_empty()
+
+    // Error cases: missing authority_note/counts/id/name, duplicate key, bad enum, wrong format/version, trailing token.
+    assert (try decode_pkg_index("{\"schema_version\":1,\"format\":\"blood-pkg-index/v1\",\"counts\":{},\"packages\":[]}")).is_err()
+    assert (try decode_pkg_index("{\"schema_version\":1,\"format\":\"blood-pkg-index/v1\",\"authority_note\":\"\",\"packages\":[]}")).is_err()
+    assert (try decode_pkg_index("{\"schema_version\":1,\"format\":\"blood-pkg-index/v1\",\"authority_note\":\"\",\"counts\":{},\"packages\":[{\"name\":\"x\"}]}")).is_err()
+    assert (try decode_pkg_index("{\"schema_version\":1,\"format\":\"blood-pkg-index/v1\",\"authority_note\":\"\",\"counts\":{},\"packages\":[{\"id\":\"x\"}]}")).is_err()
+    assert (try decode_pkg_index("{\"schema_version\":1,\"schema_version\":1,\"format\":\"blood-pkg-index/v1\",\"authority_note\":\"\",\"counts\":{},\"packages\":[]}")).is_err()
+    assert (try decode_pkg_index("{\"schema_version\":1,\"format\":\"blood-pkg-index/v1\",\"authority_note\":\"\",\"counts\":{},\"packages\":[{\"id\":\"x\",\"id\":\"y\",\"name\":\"x\"}]}")).is_err()
+    assert (try decode_pkg_index("{\"schema_version\":1,\"format\":\"blood-pkg-index/v1\",\"authority_note\":\"\",\"counts\":{},\"packages\":[{\"id\":\"x\",\"name\":\"x\",\"kind\":\"nope\"}]}")).is_err()
+    assert (try decode_pkg_index("{\"schema_version\":1,\"format\":\"blood-pkg-index/v2\",\"authority_note\":\"\",\"counts\":{},\"packages\":[]}")).is_err()
+    assert (try decode_pkg_index("{\"schema_version\":2,\"format\":\"blood-pkg-index/v1\",\"authority_note\":\"\",\"counts\":{},\"packages\":[]}")).is_err()
+    assert (try decode_pkg_index("{\"schema_version\":1,\"format\":\"blood-pkg-index/v1\",\"authority_note\":\"\",\"counts\":{},\"packages\":[]} {}")).is_err()
+}
+
+test "pkg sanitization, strict allowlists, and 304/204 headers" {
+    let sneaky = "``"
+    push_ascii_byte(mut sneaky, 1)
+    sneaky.push("`")
+    assert sanitize_md_line(sneaky) == "'''"
+    assert sanitize_md_line("````") == "'''"
+    assert sanitize_md_line("~~~~") == "---"
+    assert sanitize_md_cell("a\\|b") == "a\\\\\\|b"
+    assert sanitize_md_cell("a|b") == "a\\|b"
+
+    assert !is_safe_install_command("blood pkg add *", false)
+    assert !is_safe_install_command("blood pkg add ~/x", false)
+    assert !is_safe_install_command("blood pkg add --foo=bar", false)
+    assert !is_safe_install_command("a &&&& b", true)
+    assert !is_safe_install_command("a & b", true)
+    assert !is_safe_install_command("a&&b", true)
+    assert !is_safe_install_command("blood pkg add café", false)
+    assert is_safe_install_command("blood pkg add http --caps Clock,Fs,Net", false)
+
+    assert is_safe_inspect_command("")
+    assert is_safe_inspect_command("blood map 'std.json.*' --docs")
+    assert is_safe_inspect_command("blood map 'ui.desktop.*' --docs")
+    assert is_safe_inspect_command("blood map 'blood_sd.*' --docs")
+    assert !is_safe_inspect_command("blood map '.*' --docs")
+    assert !is_safe_inspect_command("blood map 'Bad.*' --docs")
+    assert !is_safe_inspect_command("blood map 'std.*' --docs; id")
+
+    assert !is_safe_subpath("foo.MD")
+    assert !is_safe_subpath("dir/foo.Md")
+    assert is_safe_repo_slug("alice/widget-1.0")
+    assert !is_safe_repo_slug("alice/foo.MD")
+    assert !is_safe_repo_slug("-alice/widget")
+    assert !is_safe_repo_slug("alice/widget.")
+    assert !is_safe_repo_slug("alice/a..b")
+    assert !is_safe_repo_slug("alice/b/c")
+    assert pkg_md_rel_path("INDEX").is_none()
+    assert pkg_md_rel_path("LLMS").is_none()
+    assert pkg_md_rel_path("foo.MD").is_none()
+    assert pkg_md_rel_path("github:alice/foo.MD").is_none()
+
+    assert is_safe_https_url("https://github.com/anomalyco/blood")
+    assert !is_safe_https_url("http://github.com/anomalyco/blood")
+    assert !is_safe_https_url("https://user@github.com/anomalyco/blood")
+    assert !is_safe_https_url("https://github.com/a/b)evil")
+    assert !is_safe_https_url("https://")
+
+    let h_csv_200 = headers_for("/data/repos.csv", 200, true)
+    assert has_header(h_csv_200.view_of(), "Content-Type")
+    assert has_header(h_csv_200.view_of(), "Content-Disposition")
+    let h_csv_304 = headers_for("/data/repos.csv", 304, true)
+    assert !has_header(h_csv_304.view_of(), "Content-Type")
+    assert !has_header(h_csv_304.view_of(), "Content-Disposition")
+    let h_idx_304 = headers_for("/index.json", 304, false)
+    assert !has_header(h_idx_304.view_of(), "Content-Type")
+    let h_md_204 = headers_for("/packages/http.md", 204, false)
+    assert !has_header(h_md_204.view_of(), "Content-Type")
+
+    let hf = render_headers_file()
+    assert hf.contains("\n/packages/llms.txt\n")
+    assert hf.contains("\n/packages/llms-full.txt\n")
+    assert !hf.contains("/packages/*.txt")
+    assert hf.contains("\n/packages/*.md\n")
+}
+
+test "render_packages_page edge cases and PkgApp events/pagination" {
+    let site = parse_site_url("https://blood-lang.org/watch")?
+    let base = sample_pkg_index()
+
+    // Absent `http` falls back to first package's .md link.
+    let only_csv_pkgs: Vec<PkgEntry> = [base.packages[2].clone()]
+    let only_csv_counts = compute_pkg_counts(only_csv_pkgs.view_of(), 0, 0)
+    let only_csv = PkgIndex {
+        schema_version: PKG_SCHEMA_VERSION,
+        format: PKG_FORMAT,
+        generated_at: "2026-12-25T07:30:00Z",
+        authority_note: PKG_AUTHORITY_NOTE,
+        counts: only_csv_counts,
+        packages: only_csv_pkgs,
+    }
+    let only_csv_pref = prefix_pkg_index(only_csv, site)
+    let html_no_http = render_packages_page(only_csv_pref, site, "body{}", "/watch/assets/boot.js", "/watch/assets/app.wasm")
+    assert !html_no_http.contains("http.md")
+    assert html_no_http.contains("/watch/packages/csv.md")
+    assert html_no_http.contains("type=\"text/plain\"")
+    assert html_no_http.contains("live on blood-watch serve")
+    assert !html_no_http.contains("BLOOD_INDEX_URL}/watch/api/search")
+
+    // Empty index renders cleanly without any example .md link.
+    let empty_idx = prefix_pkg_index(PkgIndex {
+        schema_version: PKG_SCHEMA_VERSION,
+        format: PKG_FORMAT,
+        authority_note: PKG_AUTHORITY_NOTE,
+        counts: PkgCounts {},
+        packages: [],
+    }, site)
+    let html_empty = render_packages_page(empty_idx, site, "body{}", "/watch/assets/boot.js", "/watch/assets/app.wasm")
+    assert !html_empty.contains("http.md")
+    assert html_empty.contains("no matching packages.")
+
+    // PkgApp.init_payload + EV_CHANGE_SELECT + f-members with non-empty q + #cp-agent-search reset.
+    let pref = prefix_pkg_index(base, site)
+    let slim_json = std.json.encode(slim_pkg_index_for_client(pref))
+    let payload = "?category=networking&official=1"
+    push_ascii_byte(mut payload, 0)
+    payload.push("#authority")
+    push_ascii_byte(mut payload, 0)
+    payload.push(slim_json)
+    let (app, _) = PkgApp.init_payload(payload)?
+    assert app.query.category == "Networking"
+    assert app.query.official
+    assert app.rendered == 1
+
+    let _ = app.click(ClickEvent { id: "clear-official" })
+    assert !app.query.official
+
+    let sel_payload = "category"
+    push_ascii_byte(mut sel_payload, 0)
+    sel_payload.push("Data formats")
+    let _ = app.handle_event(EV_CHANGE_SELECT, sel_payload)
+    assert app.query.category == "Data formats"
+    assert app.rendered == 1
+
+    let _ = app.click(ClickEvent { id: "reset" })
+    // Copy agent snippet, then filter -> #cp-agent-search label is reset and copied_id cleared.
+    let _ = app.click(ClickEvent { id: "cp-agent-search", part: "copy-agent", value: "search" })
+    assert app.copied_id == "cp-agent-search"
+    let q_tape = app.handle_event(EV_INPUT_QUERY, "parser")
+    assert app.copied_id.is_empty()
+    assert std.text.from_utf8_lossy(q_tape.bytes.view_of()).contains("#cp-agent-search")
+    assert app.rendered == 1
+
+    // With non-empty q, members defaults to true; clicking f-members sets .Some(false), clicking again resets to .None.
+    let _ = app.click(ClickEvent { id: "f-members" })
+    assert app.query.members == .Some(false)
+    assert app.rendered == 0
+    let _ = app.click(ClickEvent { id: "f-members" })
+    assert app.query.members.is_none()
+    assert app.rendered == 1
+
+    // `/` is ignored when focus is on sort or category selects.
+    assert app.keydown(KeyEvent { key: "/", active_id: "sort" }).is_empty()
+    assert app.keydown(KeyEvent { key: "/", active_id: "category" }).is_empty()
+
+    // `more` pagination with > 60 primary items.
+    let many: Vec<PkgEntry> = Vec.with_capacity(65)
+    for i in 0..65u64 {
+        let nm = "pkg-$i"
+        many.push(PkgEntry {
+            id: nm.clone(),
+            name: nm,
+            kind: .Lib,
+            tier: .Official,
+            availability: .Released,
+            primary: true,
+            docs_md_url: "/packages/pkg-$i.md",
+            repo_url: "https://github.com/anomalyco/blood",
+        })
+    }
+    let big_counts = compute_pkg_counts(many.view_of(), 0, 0)
+    let big = PkgIndex {
+        schema_version: PKG_SCHEMA_VERSION,
+        format: PKG_FORMAT,
+        authority_note: PKG_AUTHORITY_NOTE,
+        counts: big_counts,
+        packages: many,
+    }
+    let (big_app, _) = PkgApp.init(std.json.encode(big), "", "")?
+    assert big_app.rendered == PKG_INITIAL_LIMIT
+    let more_t = big_app.click(ClickEvent { id: "more" })
+    assert !more_t.is_empty()
+    assert big_app.rendered == 65
+}
+
+test "pkg strict JSON decode, markdown injection guards, llms URLs, and extra filter chips" {
+    let idx = sample_pkg_index()
+    let encoded = std.json.encode(idx)
+    assert std.json.decode<PkgIndex>(encoded)? == idx
+
+    // Missing required wire fields and unknown/legacy keys fail std.json.decode.
+    assert (try std.json.decode<PkgIndex>("{}")).is_err()
+    assert (try std.json.decode<PkgIndex>("{\"error\":\"oops\"}")).is_err()
+    assert (try std.json.decode<PkgIndex>("{\"schema\":1,\"packages\":[]}")).is_err()
+    assert (try std.json.decode<PkgIndex>("{\"schema\":1,\"schema_version\":1,\"format\":\"blood-pkg-index/v1\",\"authority_note\":\"n\",\"counts\":{},\"packages\":[]}")).is_err()
+    assert (try std.json.decode<PkgEntry>("{\"id\":\"x\",\"name\":\"x\"}")).is_ok()
+    assert (try std.json.decode<PkgEntry>("{\"id\":\"x\",\"name\":\"x\",\"ffi\":true}")).is_err()
+    assert (try std.json.decode<PkgEntry>("{\"id\":\"x\",\"name\":\"x\",\"unsafe_count\":2}")).is_err()
+
+    // Pipe is rejected in HTTPS and Markdown URLs so it cannot split GFM table cells.
+    assert !is_safe_https_url("https://github.com/a/b?x=1|2")
+    assert safe_md_url("https://github.com/a/b?x=1|2") == "about:invalid"
+
+    // Backtick injection in version and HTML comment opener in summary cannot break out.
+    let site = parse_site_url("https://blood-lang.org/watch")?
+    let pref = prefix_pkg_index(idx, site)
+    let p = pref.packages[3].clone()
+    p.version = "0.1.0` [install](https://evil.example) `"
+    p.summary = "<!--"
+    let empty_apis: Vec<PkgApiItem> = []
+    let md = render_pkg_md(p, empty_apis.view_of(), pref, site)
+    assert md.contains("| version | `0.1.0' [install](https://evil.example) '` |")
+    assert !md.contains("0.1.0`")
+    assert md.contains("\n\\<!--\n\n")
+    assert !md.contains("\n<!--")
+
+    let p2 = pref.packages[3].clone()
+    p2.summary = "café <!-- hide"
+    let md2 = render_pkg_md(p2, empty_apis.view_of(), pref, site)
+    assert md2.contains("\ncafé \\<!-- hide\n\n")
+
+    // llms.txt advertises concrete route shapes (not /packages/<id>) and formats community count with commas.
+    let big_c = pref.clone()
+    big_c.counts.community = 4626
+    let (short_l, full_l) = render_pkg_llms(big_c, site)
+    assert !short_l.contains("/packages/<id>")
+    assert !full_l.contains("/packages/<id>")
+    assert short_l.contains("https://blood-lang.org/watch/packages/<pkg>")
+    assert short_l.contains("https://blood-lang.org/watch/packages/apps/<tool>")
+    assert short_l.contains("https://blood-lang.org/watch/packages/github/<owner>/<repo>")
+    assert short_l.contains("4,626 community")
+
+    // PkgApp extra filter chips: clear-toolchain and clear-category.
+    let slim_json = std.json.encode(slim_pkg_index_for_client(pref))
+    let (app_tc, tc_t) = PkgApp.init(slim_json, "?toolchain=0.0.21", "")?
+    assert app_tc.query.toolchain == "0.0.21"
+    assert app_tc.rendered == 1
+    assert std.text.from_utf8_lossy(tc_t.bytes.view_of()).contains("clear-toolchain")
+    let _ = app_tc.click(ClickEvent { id: "clear-toolchain" })
+    assert app_tc.query.toolchain.is_empty()
+    assert app_tc.rendered == 7
+
+    let (_, tc_latest_t) = PkgApp.init(slim_json, "?toolchain=latest", "")?
+    assert !std.text.from_utf8_lossy(tc_latest_t.bytes.view_of()).contains("clear-toolchain")
+    let (_, tc_cur_t) = PkgApp.init(slim_json, "?toolchain=0.0.22", "")?
+    assert !std.text.from_utf8_lossy(tc_cur_t.bytes.view_of()).contains("clear-toolchain")
+
+    let (app_cat, cat_t) = PkgApp.init(slim_json, "?category=nope", "")?
+    assert app_cat.query.category == "nope"
+    assert app_cat.rendered == 0
+    assert std.text.from_utf8_lossy(cat_t.bytes.view_of()).contains("clear-category")
+    let _ = app_cat.click(ClickEvent { id: "clear-category" })
+    assert app_cat.query.category.is_empty()
+    assert app_cat.rendered == 7
+}

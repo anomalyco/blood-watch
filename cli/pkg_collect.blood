@@ -1,0 +1,2152 @@
+namespace cmd
+
+priv const MAX_MANIFEST_BYTES: u64 = 256 * 1024
+priv const MAX_CORE_SRC_BYTES: u64 = 2 * 1024 * 1024
+priv const MAX_ANOM_SRC_BYTES: u64 = 1024 * 1024
+priv const MAX_COMM_SRC_BYTES: u64 = 256 * 1024
+priv const MAX_COMM_FFI_FILE_BYTES: u64 = 512 * 1024
+priv const MAX_COMM_FFI_PKG_BYTES: u64 = 1024 * 1024
+priv const MAX_COMM_FFI_PKG_FILES: u64 = 64
+priv const MAX_SIGS_PER_FILE: u64 = 120
+priv const MAX_SIGS_OFFICIAL: u64 = 200
+priv const MAX_SIGS_STD_ROOT: u64 = 120
+priv const MAX_SIGS_COMMUNITY: u64 = 80
+priv const FALLBACK_TOOLCHAIN: str = "0.0.22"
+
+/// Build the agent-first `blood-pkg-index/v1` package index from a Blood Watch snapshot and cache.
+@derive(cli.Command, Eq, std.Show)
+pub struct PackagesOpts {
+    /// Snapshot directory containing `latest.json` (writes `packages.json` and `packages-api.json.gz`)
+    @cli.Command(env: "DATA_DIR", default: "data", value_name: "DIR")
+    pub data_dir: str
+    /// Cache directory containing `trees.json.gz` and `blobs.json.gz`
+    @cli.Command(env: "CACHE_DIR", default: ".local/cache", value_name: "DIR")
+    pub cache_dir: str
+    /// Parallel `gh api graphql` workers for visibility/tag/topic checks
+    @cli.Command(default: "6", value_name: "N")
+    pub gql_workers: u64
+    /// Parallel anonymous `git fetch` workers for manifests and source scans
+    @cli.Command(default: "24", value_name: "N")
+    pub blob_workers: u64
+    /// Max indexed workspace members per community repo (0 = unlimited)
+    @cli.Command(default: "12", value_name: "N")
+    pub max_per_repo: u64
+    /// Max non-FFI source files scanned per community repo for API signatures
+    @cli.Command(default: "32", value_name: "N")
+    pub max_repo_scan_files: u64
+    /// Max non-FFI source KiB scanned per community repo for API signatures
+    @cli.Command(default: "512", value_name: "KIB")
+    pub max_repo_scan_kb: u64
+    /// Skip fetching new `.blood` source blobs (still uses cached scans)
+    pub skip_source_scan: bool
+    /// Rebuild strictly from cached metadata/manifests/scans with no network calls
+    pub offline: bool
+    /// Optional private substring denylist (auto-loads `.local/denylist.txt` when present)
+    @cli.Command(long: "denylist", env: "BLOOD_WATCH_DENYLIST", value_name: "PATH")
+    pub denylist_path: Option<str>
+}
+
+/// Default `PackagesOpts` populated from environment variables (used by `update --with-packages`).
+pub fn PackagesOpts.from_env() -> PackagesOpts needs { std.sys.Env } {
+    PackagesOpts {
+        data_dir: std.sys.Env.var_non_empty("DATA_DIR") ?? "data",
+        cache_dir: std.sys.Env.var_non_empty("CACHE_DIR") ?? ".local/cache",
+        gql_workers: 6,
+        blob_workers: 24,
+        max_per_repo: 12,
+        max_repo_scan_files: 32,
+        max_repo_scan_kb: 512,
+        skip_source_scan: false,
+        offline: false,
+        denylist_path: std.sys.Env.var_non_empty("BLOOD_WATCH_DENYLIST"),
+    }
+}
+
+/// Validates domain bounds on parsed `PackagesOpts`.
+pub fn PackagesOpts.validate(opts: PackagesOpts) fails { CliError } {
+    if opts.gql_workers == 0 { fail .Usage { msg: "--gql-workers must be at least 1" } }
+    if opts.blob_workers == 0 { fail .Usage { msg: "--blob-workers must be at least 1" } }
+    if opts.data_dir.is_empty() { fail .Usage { msg: "--data-dir must not be empty" } }
+    if opts.cache_dir.is_empty() { fail .Usage { msg: "--cache-dir must not be empty" } }
+}
+
+/// Cached first-party release/catalog metadata (`pkg_core.json.gz`).
+@derive(Eq, std.Show, std.Json)
+priv struct CorePkgMeta {
+    pub core_commit: str = ""
+    pub readme_commit: str = ""
+    pub tools_commit: str = ""
+    pub release_tag: str = ""
+    pub pkg_readme: str = ""
+    pub tools: Vec<ToolReleaseSpec> = []
+    pub release_paths: Vec<str> = []
+    pub tap_formulas: Vec<str> = []
+    pub stable_releases: Map<str, StableRelease> = Map.new()
+}
+
+@derive(Eq, std.Show, std.Json)
+priv struct ReleaseTreeResp {
+    pub truncated: Option<bool> = .None
+    pub paths: Option<Vec<str>> = .None
+}
+
+priv fn pkg_log(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[packages] $msg")
+}
+
+priv fn load_gzip_json_or<T: std.Json>(path: str, move fallback: T) -> T needs { std.sys.Fs, std.sys.Stdio } {
+    let raw_res = try read_gzip_if_exists(path)
+    let .Ok(opt) = raw_res else {
+        pkg_log("warn: failed to read cache $path; starting fresh")
+        return fallback
+    }
+    let .Some(raw) = opt else { return fallback }
+    std.json.decode_bytes<T>(raw) catch {
+        e => {
+            pkg_log("warn: ignoring invalid cache $path: ${e.format()}")
+            fallback
+        }
+    }
+}
+
+priv fn save_gzip_json<T: std.Json>(path: str, value: T) needs { std.sys.Fs } fails { CliError } {
+    let encoded = std.json.encode(value)
+    write_gzip_atomic(path, encoded)?
+}
+
+priv fn pick_release_tag_from(entries: [core.ReleaseEntry]) -> Option<str> {
+    if entries.is_empty() { return .None }
+    let tags: Vec<str> = Vec.with_capacity(entries.len())
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        tags.push(entries[i].tag.clone())
+    }
+    pick_best_tag(tags.view_of())
+}
+
+priv fn latest_release_tag(releases: [core.ReleaseEntry], snap: core.Snapshot) -> (str, str) {
+    let best_opt: Option<str> = match pick_release_tag_from(snap.core.releases.view_of()) {
+        .Some(t) => .Some(t)
+        .None => pick_release_tag_from(releases)
+    }
+    let .Some(best) = best_opt else {
+        return ("v$FALLBACK_TOOLCHAIN", FALLBACK_TOOLCHAIN)
+    }
+    if best.is_empty() || !core.is_safe_git_tag(best) {
+        return ("v$FALLBACK_TOOLCHAIN", FALLBACK_TOOLCHAIN)
+    }
+    let norm = normalize_toolchain_ver(best)
+    let tc = if !norm.is_empty() {
+        norm
+    } else if best.starts_with("v") && best.len() > 1 {
+        best[1..best.len()].clone()
+    } else {
+        best.clone()
+    }
+    (best, tc)
+}
+
+priv fn run_gh_text(args: [str], timeout_secs: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd = make_gh_cmd(args, timeout_secs)
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    if exit_code(out.status) != 0 { return .None }
+    .Some(out.stdout)
+}
+
+priv fn is_safe_release_probe_name(nm: str) -> bool {
+    !nm.is_empty() && !nm.contains("/") && !nm.contains("..") &&
+        core.is_safe_subpath(nm) && core.is_safe_shell_token(nm)
+}
+
+priv fn fetch_core_meta(
+    core_commit: str,
+    release_tag: str,
+    anomaly_names: [str],
+    cached: CorePkgMeta,
+    offline: bool,
+) -> CorePkgMeta needs { std.sys.Process, std.sys.Stdio } {
+    if offline {
+        return cached.clone()
+    }
+    let meta = cached.clone()
+    if meta.readme_commit != core_commit || meta.pkg_readme.is_empty() {
+        let args: Vec<str> = [
+            "api", "-H", "Accept: application/vnd.github.raw",
+            "repos/$CORE_REPO/contents/pkg/README.md?ref=$core_commit",
+        ]
+        if run_gh_text(args.view_of(), 30) is .Some(txt) {
+            if !txt.trim().is_empty() {
+                meta.pkg_readme = txt
+                meta.readme_commit = core_commit.clone()
+            } else {
+                pkg_log("warn: pkg/README.md at $core_commit was empty (keeping cached)")
+            }
+        } else {
+            pkg_log("warn: could not fetch pkg/README.md at $core_commit (keeping cached)")
+        }
+    }
+    if meta.tools_commit != core_commit {
+        let targs: Vec<str> = [
+            "api", "-H", "Accept: application/vnd.github.raw",
+            "repos/$CORE_REPO/contents/.github/release/tools.json?ref=$core_commit",
+        ]
+        if run_gh_text(targs.view_of(), 30) is .Some(txt) {
+            match try parse_tools_json(txt) {
+                .Ok(ts) => {
+                    meta.tools = ts
+                    meta.tools_commit = core_commit.clone()
+                }
+                .Err(e) => pkg_log("warn: invalid tools.json: ${e.format()}")
+            }
+        } else {
+            pkg_log("warn: could not fetch tools.json at $core_commit (keeping cached)")
+        }
+    }
+    if meta.readme_commit == core_commit && meta.tools_commit == core_commit {
+        meta.core_commit = core_commit.clone()
+    }
+
+    if meta.release_tag != release_tag || meta.release_paths.is_empty() {
+        let jq = "{truncated: .truncated, paths: [.tree[] | select(.type==\"blob\" and .mode!=\"120000\" and ((.path|endswith(\"package.blood\")) or (.path|startswith(\"std/\")))) | .path]}"
+        let rargs: Vec<str> = [
+            "api", "repos/$CORE_REPO/git/trees/$release_tag?recursive=1", "--jq", jq,
+        ]
+        if run_gh_text(rargs.view_of(), 45) is .Some(txt) {
+            match try std.json.decode<ReleaseTreeResp>(txt) {
+                .Ok(rt) => {
+                    if rt.truncated != .Some(false) {
+                        pkg_log("warn: $release_tag tree was truncated or missing truncated flag")
+                    } else if rt.paths is .Some(ps) && !ps.is_empty() {
+                        meta.release_paths = ps
+                        meta.release_tag = release_tag.clone()
+                    } else {
+                        pkg_log("warn: $release_tag tree returned empty paths")
+                    }
+                }
+                .Err(e) => pkg_log("warn: invalid release tree JSON: ${e.format()}")
+            }
+        } else {
+            pkg_log("warn: could not fetch $release_tag tree (keeping cached)")
+        }
+    }
+
+    // Fetch Homebrew tap formula names (root `*.rb` files in anomalyco/homebrew-tap).
+    let tap_args: Vec<str> = [
+        "api", "repos/$CORE_ORG/homebrew-tap/contents",
+        "--jq", "[.[].name | select(endswith(\".rb\")) | rtrimstr(\".rb\")]",
+    ]
+    if run_gh_text(tap_args.view_of(), 30) is .Some(txt) {
+        if (try std.json.decode<Vec<str>>(txt)) is .Ok(fs) {
+            meta.tap_formulas = core.sort_dedup_strs(move fs)
+        }
+    } else {
+        pkg_log("warn: could not fetch homebrew-tap contents (keeping cached)")
+    }
+
+    // Fetch live `anoma.ly/release/<tool>/cli/stable.json` for official tools + verified public anomalyco repos.
+    let probe_names: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for t in meta.tools {
+        if is_safe_release_probe_name(t.tool) && seen.insert(t.tool.clone()) {
+            probe_names.push(t.tool.clone())
+        }
+    }
+    for an in anomaly_names {
+        if is_safe_release_probe_name(an) && seen.insert(an.clone()) {
+            probe_names.push(an.clone())
+        }
+    }
+    if !probe_names.is_empty() {
+        let cmds: Vec<std.sys.Command> = Vec.with_capacity(probe_names.len())
+        for nm in probe_names {
+            let cmd = std.sys.command("curl")
+            std.sys.arg(mut cmd, "-s")
+            std.sys.arg(mut cmd, "--proto")
+            std.sys.arg(mut cmd, "=https")
+            std.sys.arg(mut cmd, "--max-redirs")
+            std.sys.arg(mut cmd, "0")
+            std.sys.arg(mut cmd, "--max-filesize")
+            std.sys.arg(mut cmd, "1048576")
+            std.sys.arg(mut cmd, "--max-time")
+            std.sys.arg(mut cmd, "8")
+            std.sys.arg(mut cmd, "-w")
+            std.sys.arg(mut cmd, "\n%{http_code}")
+            std.sys.arg(mut cmd, "https://anoma.ly/release/$nm/cli/stable.json")
+            std.sys.timeout(mut cmd, 12 * SEC_NS)
+            cmds.push(cmd)
+        }
+        if (try std.sys.run_capture_batch(cmds, 8)) is .Ok(outs) {
+            for i in 0..outs.len() {
+                let bo = outs[i]
+                if bo.spawn.is_none() && !bo.timed_out && exit_code(bo.status) == 0 {
+                    let raw = std.text.from_utf8_lossy(bo.stdout)
+                    let last_nl: Option<u64> = .None
+                    for bi in 0..raw.len() {
+                        if raw.byte(bi) == '\n' { last_nl = .Some(bi) }
+                    }
+                    if last_nl is .Some(nl) {
+                        let body = raw[0..nl]
+                        let code = raw[(nl + 1)..raw.len()].trim()
+                        let nm = probe_names[i]
+                        if code == "200" {
+                            if parse_stable_release_json(body, nm) is .Some(sr) {
+                                meta.stable_releases.insert(nm.clone(), sr)
+                            } else {
+                                let _ = meta.stable_releases.remove(nm)
+                            }
+                        } else if code == "404" || code == "410" {
+                            let _ = meta.stable_releases.remove(nm)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    meta
+}
+
+priv fn make_pkg_gql_cmd(chunk: [str]) -> Option<std.sys.Command> {
+    let q = build_pkg_gql_query(chunk)
+    if q.is_empty() { return .None }
+    let args: Vec<str> = ["api", "graphql", "-f", "query=$q"]
+    .Some(make_gh_cmd(args.view_of(), 60))
+}
+
+priv fn eval_pkg_gql(bo: std.sys.BytesOutput, chunk: [str]) -> PkgGqlOutcome {
+    if bo.spawn is .Some(se) { return .Transient { reason: se.kind.message() } }
+    if bo.timed_out { return .Transient { reason: "timeout" } }
+    let stdout = std.text.from_utf8_lossy(bo.stdout)
+    if stdout.trim().is_empty() {
+        let err = truncate_chars(std.text.from_utf8_lossy(bo.stderr).trim(), 160)
+        return .Transient { reason: if err.is_empty() { "empty response" } else { err } }
+    }
+    parse_pkg_gql_batch(stdout, chunk)
+}
+
+priv fn fetch_pkg_repo_meta(
+    names: [str],
+    workers: u64,
+) -> (Map<str, PkgRepoMeta>, u64, u64, Vec<str>) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let out: Map<str, PkgRepoMeta> = Map.with_capacity(names.len())
+    let unavail: Vec<str> = []
+    let dropped: u64 = 0
+    let failed: u64 = 0
+    if names.is_empty() { return (out, 0, 0, unavail) }
+    let w = if workers == 0 { 1 } else { workers }
+    let ordered: Vec<str> = Vec.with_capacity(names.len())
+    for n in names { ordered.push(n.clone()) }
+    ordered.sort_by { a, b => std.text.cmp(std.text.ascii_lower_str(a), std.text.ascii_lower_str(b)) }
+
+    let ranges: Vec<(u64, u64)> = []
+    let cmds: Vec<std.sys.Command> = []
+    let i: u64 = 0
+    while i < ordered.len() {
+        let end = std.num.min(i + GQL_BATCH_SIZE, ordered.len())
+        let chunk = ordered.slice(i, end)
+        if make_pkg_gql_cmd(chunk.view_of()) is .Some(cmd) {
+            cmds.push(cmd)
+            ranges.push((i, end))
+        } else {
+            dropped += chunk.len()
+        }
+        i = end
+    }
+
+    let retry_repos: Vec<str> = []
+    if !cmds.is_empty() {
+        match try std.sys.run_capture_batch(cmds, w) {
+            .Err(e) => {
+                pkg_log("graphql batch error (will retry): ${e.kind.message()}")
+                for r in ranges {
+                    let chunk = ordered.slice(r.0, r.1)
+                    for n in chunk { retry_repos.push(n.clone()) }
+                }
+            }
+            .Ok(outs) => {
+                for bi in 0..outs.len() {
+                    let r = ranges[bi]
+                    let chunk = ordered.slice(r.0, r.1)
+                    match eval_pkg_gql(outs[bi], chunk.view_of()) {
+                        .Ok { metas, unavailable, transient } => {
+                            for m in metas { out.insert(m.name.clone(), m.clone()) }
+                            dropped += unavailable.len()
+                            for u in unavailable { unavail.push(u.clone()) }
+                            for t in transient { retry_repos.push(t.clone()) }
+                        }
+                        .Transient { reason } => {
+                            pkg_log("graphql batch ${r.0} transient: $reason")
+                            for t in chunk { retry_repos.push(t.clone()) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !retry_repos.is_empty() {
+        sleep_secs(2)
+        let r_ranges: Vec<(u64, u64)> = []
+        let r_cmds: Vec<std.sys.Command> = []
+        let ri: u64 = 0
+        while ri < retry_repos.len() {
+            let end = std.num.min(ri + 25, retry_repos.len())
+            let chunk = retry_repos.slice(ri, end)
+            if make_pkg_gql_cmd(chunk.view_of()) is .Some(cmd) {
+                r_cmds.push(cmd)
+                r_ranges.push((ri, end))
+            } else {
+                dropped += chunk.len()
+            }
+            ri = end
+        }
+        if !r_cmds.is_empty() {
+            match try std.sys.run_capture_batch(r_cmds, std.num.min(w, 3u64)) {
+                .Err(_) => {
+                    for r in r_ranges { failed += r.1 - r.0 }
+                }
+                .Ok(outs) => {
+                    for bi in 0..outs.len() {
+                        let r = r_ranges[bi]
+                        let chunk = retry_repos.slice(r.0, r.1)
+                        match eval_pkg_gql(outs[bi], chunk.view_of()) {
+                            .Ok { metas, unavailable, transient } => {
+                                for m in metas { out.insert(m.name.clone(), m.clone()) }
+                                dropped += unavailable.len()
+                                for u in unavailable { unavail.push(u.clone()) }
+                                failed += transient.len()
+                            }
+                            .Transient { .. } => { failed += chunk.len() }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (out, dropped, failed, unavail)
+}
+
+@derive(Copy, Eq)
+priv enum BlobFetchMode {
+    Manifests
+    SourceScan
+}
+
+priv fn stream_cat_file_pkg(
+    tmp_dir: str,
+    git_env: Vec<str>,
+    job: BlobJob,
+    mode: BlobFetchMode,
+    mut manifests: Map<str, str>,
+    mut scans: Map<str, SourceScan>,
+    mut wrote_any: bool,
+) -> u64 needs { std.sys.Process } fails { CliError } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "cat-file")
+    std.sys.arg(mut cmd, "--batch")
+    std.sys.in_dir(mut cmd, tmp_dir)
+    cmd.env = .Some(git_env.clone())
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        e => fail cli_io_err("git cat-file spawn", e)
+    }
+    let res = try stream_cat_file_pkg_loop(mut child, job, mode, mut manifests, mut scans, mut wrote_any)
+    match res {
+        .Err(e) => {
+            child.abort()
+            fail e
+        }
+        .Ok(got) => {
+            child.close_stdin()
+            let ex = child.close_exit() catch { e => fail cli_io_err("git cat-file wait", e) }
+            if exit_code(ex) != 0 {
+                fail .Fail { msg: "git cat-file exited non-zero" }
+            }
+            got
+        }
+    }
+}
+
+priv fn stream_cat_file_pkg_loop(
+    mut child: std.sys.IoChild,
+    job: BlobJob,
+    mode: BlobFetchMode,
+    mut manifests: Map<str, str>,
+    mut scans: Map<str, SourceScan>,
+    mut wrote_any: bool,
+) -> u64 fails { CliError } {
+    let buf = std.bytes.Bytes.with_capacity(65_536)
+    let req = std.bytes.Bytes.with_capacity(80)
+    let got: u64 = 0
+    for i in 0..job.oids.len() {
+        let oid = job.oids[i]
+        let expect = job.sizes[i]
+        req.clear()
+        req.push_str(oid)
+        req.push_byte('\n')
+        child.write_all(req.view_of()) catch { e => fail cli_io_err("git cat-file write", e) }
+        loop {
+            match parse_cat_file_frame(buf.view_of(), oid, expect) {
+                .Err { msg } => fail .Fail { msg }
+                .Ok { data_start, data_end, consumed } => {
+                    let slice = buf.view_of()[data_start..data_end]
+                    if std.bytes.count_byte(slice, 0) == 0 {
+                        if (try std.text.from_utf8_slice(slice)) is .Ok(text) {
+                            match mode {
+                                .Manifests => {
+                                    if slice.len() <= MAX_MANIFEST_BYTES {
+                                        manifests.insert(oid.clone(), text.clone())
+                                        wrote_any = true
+                                        got += 1
+                                    }
+                                }
+                                .SourceScan => {
+                                    let sc = scan_blood_source(text, MAX_SIGS_PER_FILE)
+                                    scans.insert(oid.clone(), sc)
+                                    wrote_any = true
+                                    got += 1
+                                }
+                            }
+                        }
+                    }
+                    buf.consume(consumed)
+                    break
+                }
+                .NeedMore => {
+                    let n = child.read_stdout_within(mut buf, 30 * SEC_NS) catch {
+                        e => fail cli_io_err("git cat-file read", e)
+                    }
+                    if n == 0 {
+                        fail .Fail { msg: "short blob read for $oid" }
+                    }
+                }
+            }
+        }
+    }
+    got
+}
+
+priv fn fetch_pkg_blobs_parallel(
+    label: str,
+    need: [(str, Vec<(str, u64)>)],
+    workers: u64,
+    mode: BlobFetchMode,
+    cache_path: str,
+    mut manifests: Map<str, str>,
+    mut scans: Map<str, SourceScan>,
+) -> (u64, u64, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let total = need.len()
+    if total == 0 { return (0, 0, false) }
+    let w = if workers == 0 { 1 } else { workers }
+    let counts: Vec<(str, u64)> = Vec.with_capacity(total)
+    for item in need { counts.push((item.0.clone(), item.1.len())) }
+    let order = order_blob_jobs_lpt(counts.view_of())
+    let git_env = build_anon_git_env()
+    let wave_size: u64 = if w > 200 { w } else { 200 }
+    let start: u64 = 0
+    let done: u64 = 0
+    let fetched: u64 = 0
+    let failed_repos: u64 = 0
+    let core_failed = false
+    let dirty = false
+    let since_save: u64 = 0
+
+    while start < total {
+        let end = std.num.min(start + wave_size, total)
+        let wave = fetch_anon_git_wave(need, order.view_of(), start, end, w, git_env, "[packages]")
+        failed_repos += wave.failed.len()
+        for fr in wave.failed {
+            if fr == CORE_REPO { core_failed = true }
+        }
+
+        let before_len = match mode {
+            .Manifests => manifests.len()
+            .SourceScan => scans.len()
+        }
+        let wave_got: u64 = 0
+        let wave_wrote = false
+        for j in 0..wave.jobs.len() {
+            if wave.ok[j] {
+                match try stream_cat_file_pkg(wave.dirs[j], git_env, wave.jobs[j], mode, mut manifests, mut scans, mut wave_wrote) {
+                    .Ok(g) => { wave_got += g }
+                    .Err(e) => {
+                        failed_repos += 1
+                        if wave.jobs[j].repo == CORE_REPO { core_failed = true }
+                        pkg_log("  $label read failed for ${wave.jobs[j].repo}: ${e.message()}")
+                    }
+                }
+            }
+        }
+        cleanup_wave_dirs(wave.dirs.view_of(), "[packages]")
+        let after_len = match mode {
+            .Manifests => manifests.len()
+            .SourceScan => scans.len()
+        }
+        if after_len != before_len || wave_got > 0 || wave_wrote {
+            dirty = true
+        }
+        fetched += wave_got
+        let step = end - start
+        done += step
+        since_save += step
+        pkg_log("  $label $done/$total repos (+$wave_got blobs, $failed_repos failed)")
+
+        if dirty && (end == total || since_save >= 400) {
+            let save_res = match mode {
+                .Manifests => try save_gzip_json(cache_path, manifests)
+                .SourceScan => try save_gzip_json(cache_path, scans)
+            }
+            match save_res {
+                .Ok(_) => {
+                    dirty = false
+                    since_save = 0
+                }
+                .Err(e) => pkg_log("  warn: cache save failed ($cache_path): ${e.message()}")
+            }
+        }
+        start = end
+    }
+    (fetched, failed_repos, core_failed)
+}
+
+priv fn dir_of_manifest(path: str, leaf_len: u64) -> str {
+    if path.len() <= leaf_len {
+        ""
+    } else {
+        // Strip trailing `/<leaf>`.
+        path[0..(path.len() - leaf_len - 1)].clone()
+    }
+}
+
+priv fn parent_dir_str(dir: str) -> Option<str> {
+    if dir.is_empty() { return .None }
+    let last: Option<u64> = .None
+    for i in 0..dir.len() {
+        if dir.byte(i) == '/' { last = .Some(i) }
+    }
+    match last {
+        .Some(pos) => .Some(dir[0..pos].clone())
+        .None => .Some("")
+    }
+}
+
+priv fn path_depth(p: str) -> u64 {
+    if p.is_empty() { return 0 }
+    let d: u64 = 1
+    for i in 0..p.len() {
+        if p.byte(i) == '/' { d += 1 }
+    }
+    d
+}
+
+priv fn find_owning_dir(file_path: str, pkg_dirs: Set<str>) -> Option<str> {
+    let cur = parent_dir_str(file_path) ?? ""
+    loop {
+        if pkg_dirs.contains(cur) {
+            return .Some(cur)
+        }
+        let .Some(next) = parent_dir_str(cur) else { return .None }
+        cur = next
+    }
+}
+
+priv fn find_enclosing_ws(dir: str, ws_map: Map<str, ParsedWorkspace>) -> Option<(str, ParsedWorkspace)> {
+    let cur = dir.clone()
+    loop {
+        if ws_map.lookup(cur) is .Some(ws) {
+            return .Some((cur, ws))
+        }
+        let .Some(next) = parent_dir_str(cur) else { return .None }
+        cur = next
+    }
+}
+
+priv fn is_entry_like_file(path: str, pkg_name: str) -> bool {
+    let base = std.text.ascii_lower_str(path_basename(path))
+    if !base.ends_with(".blood") { return false }
+    let stem = base[0..(base.len() - 6)]
+    let leaf = std.text.ascii_lower_str(pkg_name)
+    stem == "lib" || stem == "mod" || stem == "api" || stem == "core" ||
+        stem == "types" || stem == "index" || stem == leaf
+}
+
+priv fn sort_source_files(move files: Vec<TreeFile>, pkg_name: str) -> Vec<TreeFile> {
+    files.sort_by { a, b =>
+        let ia: u64 = if is_internal_api_path(a.path, "") { 1 } else { 0 }
+        let ib: u64 = if is_internal_api_path(b.path, "") { 1 } else { 0 }
+        if ia != ib {
+            if ia < ib { .Less } else { .Greater }
+        } else {
+            let da = path_depth(a.path)
+            let db = path_depth(b.path)
+            if da != db {
+                if da < db { .Less } else { .Greater }
+            } else {
+                let ea: u64 = if is_entry_like_file(a.path, pkg_name) { 0 } else { 1 }
+                let eb: u64 = if is_entry_like_file(b.path, pkg_name) { 0 } else { 1 }
+                if ea != eb {
+                    if ea < eb { .Less } else { .Greater }
+                } else {
+                    std.text.cmp(a.path, b.path)
+                }
+            }
+        }
+    }
+    files
+}
+
+priv fn is_forbidden_or_denied(pats: VerifyPatterns, rules: [(u64, str)], s: str) -> bool {
+    hits_denylist(s, rules) || pats.find_forbidden(s).is_some()
+}
+
+priv fn clean_text(pats: VerifyPatterns, rules: [(u64, str)], raw: str) -> str {
+    let s = sanitize_public_text(pats, raw)
+    if s.is_empty() || hits_denylist(s, rules) { "" } else { s }
+}
+
+priv fn clean_opt_text(pats: VerifyPatterns, rules: [(u64, str)], opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(raw) => {
+            let c = clean_text(pats, rules, raw)
+            if c.is_empty() { .None } else { .Some(c) }
+        }
+        .None => .None
+    }
+}
+
+priv fn clean_entry_symbol(pats: VerifyPatterns, rules: [(u64, str)], raw: str) -> str {
+    if !raw.is_empty() && core.is_safe_entry_symbol(raw) && !is_forbidden_or_denied(pats, rules, raw) {
+        raw.clone()
+    } else {
+        ""
+    }
+}
+
+priv fn clean_list(pats: VerifyPatterns, rules: [(u64, str)], items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for it in items {
+        let c = clean_text(pats, rules, it)
+        if !c.is_empty() { out.push(c) }
+    }
+    out
+}
+
+priv fn sum_file_lines(files: [TreeFile], blobs: Map<str, Option<BlobEntry>>) -> u64 {
+    let total: u64 = 0
+    for f in files {
+        if blobs.lookup(f.oid) is .Some(opt) && opt is .Some(be) {
+            total += be.lines
+        }
+    }
+    total
+}
+
+priv fn make_repo_tree_url(repo: str, commit: str, path: str) -> str {
+    if path.is_empty() {
+        "https://github.com/$repo/tree/$commit"
+    } else if path.ends_with(".blood") {
+        "https://github.com/$repo/blob/$commit/$path"
+    } else {
+        "https://github.com/$repo/tree/$commit/$path"
+    }
+}
+
+priv fn scan_is_fresh(scans: Map<str, SourceScan>, oid: str) -> bool {
+    match scans.get_view_str(oid) {
+        .Some(sc) => sc.v == PKG_SCAN_VERSION
+        .None => false
+    }
+}
+
+priv fn collect_build_dir_entries(files: [TreeFile], rel_build: str) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let prefix = if rel_build.is_empty() { "" } else { "$rel_build/" }
+    for f in files {
+        let rest = if prefix.is_empty() {
+            f.path.clone()
+        } else if f.path.starts_with(prefix) {
+            f.path[prefix.len()..f.path.len()].clone()
+        } else {
+            continue
+        }
+        if rest.is_empty() { continue }
+        let slash = rest.find("/") ?? rest.len()
+        let seg = rest[0..slash].clone()
+        if !seg.is_empty() && seen.insert(seg.clone()) {
+            out.push(seg)
+        }
+    }
+    out
+}
+
+priv struct PendingPkg {
+    pub entry: core.PkgEntry
+    pub explicit_grants: Vec<core.PkgGrant>
+    pub src_files: Vec<TreeFile>
+    pub workspace_dir: Option<str>
+    pub build_dir_entries: Vec<str>
+    pub repo_has_oversized: bool
+    pub is_official_tool: bool
+    pub brew_formula: str
+    pub release_url: str
+    pub release_version: str
+    pub fallback_desc: str
+}
+
+priv struct PendingSink {
+    pub pending: Vec<PendingPkg>
+    pub omitted_entries: Vec<core.PkgEntry>
+    pub omitted_grants: Vec<Vec<core.PkgGrant>>
+    pub seen_ids: Set<str>
+    pub seen_md_lower: Set<str>
+    pub skipped_members: u64
+}
+
+priv fn claim_pkg_id(mut sink: PendingSink, id: str, md_rel: str) -> bool {
+    let id_l = std.text.ascii_lower_str(id)
+    let md_l = std.text.ascii_lower_str(md_rel)
+    if sink.seen_ids.contains(id_l) || sink.seen_md_lower.contains(md_l) {
+        return false
+    }
+    let ok_id = sink.seen_ids.insert(id_l)
+    let ok_md = sink.seen_md_lower.insert(md_l)
+    ok_id && ok_md
+}
+
+priv struct PkgCollectEnv {
+    pub core_release_tag: str
+    pub latest_tc: str
+    pub offline: bool
+    pub max_per_repo: u64
+    pub pats: VerifyPatterns
+    pub rules: Vec<(u64, str)>
+    pub release_set: Set<str>
+    pub tap_set: Set<str>
+    pub core_manifest_oids: Set<str>
+}
+
+priv fn is_default_ws_member(dir: str, ws_dir: str, default_members: [str]) -> bool {
+    if default_members.is_empty() { return false }
+    let rel = if ws_dir.is_empty() {
+        dir.clone()
+    } else if dir == ws_dir {
+        "."
+    } else if dir.starts_with("$ws_dir/") {
+        dir[(ws_dir.len() + 1)..dir.len()].clone()
+    } else {
+        dir.clone()
+    }
+    for dm in default_members {
+        if dm == dir || dm == rel { break true }
+    } else {
+        false
+    }
+}
+
+priv fn candidate_rank(
+    dir: str,
+    parsed: ParsedPackage,
+    repo_tail_l: str,
+    ws_dir: str,
+    default_members: [str],
+    has_cli_release: bool,
+) -> u64 {
+    let sc: u64 = 0
+    if dir.is_empty() { sc += 10_000 }
+    if is_default_ws_member(dir, ws_dir, default_members) { sc += 5_000 }
+    let nm_l = std.text.ascii_lower_str(parsed.name)
+    let dir_l = std.text.ascii_lower_str(dir)
+    if nm_l == repo_tail_l || dir_l == repo_tail_l { sc += 2_000 }
+    if !parsed.entry.is_empty() {
+        sc += 500
+        if has_cli_release { sc += 3_000 }
+        if dir_l == "cli" || dir_l == "apps/cli" || dir_l == "cmd" || dir_l == "app" {
+            sc += 200
+        }
+    }
+    let d = std.num.min(path_depth(dir), 10u64)
+    sc += 100 - d * 10
+    sc
+}
+
+priv fn make_ffi_detail(
+    parsed: ParsedPackage,
+    raw_grants: [core.PkgGrant],
+    pats: VerifyPatterns,
+    rules: [(u64, str)],
+) -> core.PkgFfiDetail {
+    // Compute authority bits from pre-clean manifest data so redaction never downgrades FFI signals.
+    let native_code = !parsed.ffi_c_sources.is_empty() || !parsed.ffi_libs.is_empty() ||
+        !parsed.ffi_frameworks.is_empty() || parsed.ffi_has_ld_flags
+    let dep_ffi = for d in parsed.deps {
+        if d.allow_ffi { break true }
+    } else {
+        false
+    }
+    let trans_ffi = for g in raw_grants {
+        if g.allow_ffi { break true }
+    } else {
+        false
+    }
+    let c_sources = clean_list(pats, rules, parsed.ffi_c_sources.view_of())
+    let libs = clean_list(pats, rules, parsed.ffi_libs.view_of())
+    let frameworks = clean_list(pats, rules, parsed.ffi_frameworks.view_of())
+    let symbols = clean_list(pats, rules, parsed.ffi_symbols.view_of())
+    core.PkgFfiDetail {
+        direct: parsed.has_ffi,
+        dep: dep_ffi,
+        transitive: trans_ffi,
+        c_sources,
+        libs,
+        frameworks,
+        symbols,
+        native_code,
+    }
+}
+
+priv fn clean_deps(deps: [core.PkgDep], pats: VerifyPatterns, rules: [(u64, str)]) -> Vec<core.PkgDep> {
+    let out: Vec<core.PkgDep> = Vec.with_capacity(deps.len())
+    for d in deps {
+        let nm = clean_text(pats, rules, d.name)
+        if nm.is_empty() { continue }
+        let src = clean_text(pats, rules, d.source)
+        let fallback_src = if d.source.starts_with("path:") { "path" } else { "git" }
+        let cbs = clean_list(pats, rules, d.allow_callbacks.view_of())
+        out.push(core.PkgDep {
+            name: nm,
+            source: if src.is_empty() { fallback_src } else { src },
+            caps: d.caps.clone(),
+            allow_ffi: d.allow_ffi,
+            allow_callbacks: cbs,
+        })
+    }
+    out
+}
+
+priv fn clean_grants(grants: [core.PkgGrant], pats: VerifyPatterns, rules: [(u64, str)]) -> Vec<core.PkgGrant> {
+    let out: Vec<core.PkgGrant> = []
+    for g in grants {
+        let via = clean_list(pats, rules, g.via.view_of())
+        if via.len() != g.via.len() || via.len() < 2 { continue }
+        let cbs = clean_list(pats, rules, g.allow_callbacks.view_of())
+        out.push(core.PkgGrant {
+            via,
+            caps: g.caps.clone(),
+            allow_ffi: g.allow_ffi,
+            allow_callbacks: cbs,
+        })
+    }
+    out
+}
+
+priv fn collect_ws_grants_for_pkg(parsed: ParsedPackage, ws_opt: Option<ParsedWorkspace>) -> Vec<core.PkgGrant> {
+    let out = parsed.grants.clone()
+    let .Some(ws) = ws_opt else { return out }
+    if ws.grants.is_empty() || parsed.deps.is_empty() { return out }
+    let dep_names: Set<str> = Set.new()
+    for d in parsed.deps { let _ = dep_names.insert(d.name.clone()) }
+    for g in ws.grants {
+        if !g.via.is_empty() && dep_names.contains(g.via[0]) {
+            out.push(g.clone())
+        }
+    }
+    out
+}
+
+priv fn apply_source_scans(
+    move p: core.PkgEntry,
+    src_files: [TreeFile],
+    repo_has_oversized: bool,
+    fallback_desc: str,
+    scans: Map<str, SourceScan>,
+    pats: VerifyPatterns,
+    rules: [(u64, str)],
+) -> (core.PkgEntry, Vec<core.PkgApiItem>) {
+    let max_sigs = if p.id == "std" {
+        MAX_SIGS_STD_ROOT
+    } else if p.tier == .Std || p.tier == .Official {
+        MAX_SIGS_OFFICIAL
+    } else {
+        MAX_SIGS_COMMUNITY
+    }
+    let scanned_count: u64 = 0
+    let unsafe_refs: u64 = 0
+    let api_total: u64 = 0
+    let apis: Vec<core.PkgApiItem> = []
+    let seen_sig: Set<str> = Set.new()
+    let first_doc = ""
+
+    for f in src_files {
+        let .Some(sc) = scans.lookup(f.oid) else { continue }
+        if sc.v != PKG_SCAN_VERSION { continue }
+        scanned_count += 1
+        unsafe_refs += sc.unsafe_refs
+        if is_internal_api_path(f.path, sc.ns) {
+            continue
+        }
+        if first_doc.is_empty() && !sc.doc.is_empty() {
+            let cd = clean_text(pats, rules, sc.doc)
+            if !cd.is_empty() { first_doc = cd }
+        }
+        api_total += sc.api_total
+        for item in sc.sigs {
+            if apis.len() >= max_sigs { break }
+            let csig = clean_text(pats, rules, item.sig)
+            if csig.is_empty() || csig.starts_with("//") { continue }
+            if !seen_sig.insert(csig.clone()) { continue }
+            let cdoc = clean_text(pats, rules, item.doc)
+            apis.push(core.PkgApiItem { sig: csig, doc: cdoc })
+        }
+    }
+
+    if p.summary.is_empty() {
+        if !first_doc.is_empty() {
+            p.summary = first_doc
+        } else if !fallback_desc.is_empty() {
+            p.summary = clean_text(pats, rules, fallback_desc)
+        }
+    }
+    p.api_count = if api_total < apis.len() { apis.len() } else { api_total }
+
+    let all_scanned = !repo_has_oversized && !src_files.is_empty() && scanned_count == src_files.len()
+    if unsafe_refs > 0 {
+        p.unsafe_status = .Used
+        p.unsafe_basis = .SourceScan
+    } else if all_scanned {
+        p.unsafe_status = .None
+        p.unsafe_basis = .SourceScan
+    } else if !p.ffi_detail.direct && p.tier != .Std {
+        // Decision D4: packages without `ffi` cannot hold `std.Unsafe`.
+        p.unsafe_status = .None
+        p.unsafe_basis = .ManifestNoFfi
+    } else {
+        p.unsafe_status = .Unscanned
+        p.unsafe_basis = .None
+    }
+    (p, apis)
+}
+
+priv fn sort_std_root_files(move files: Vec<TreeFile>) -> Vec<TreeFile> {
+    let prio = ["std/core.blood", "std/option.blood", "std/result.blood", "std/vec.blood", "std/map.blood", "std/text.blood", "std/bytes.blood", "std/json.blood", "std/path.blood", "std/sys.blood"]
+    files.sort_by { a, b =>
+        let pa: u64 = 100
+        let pb: u64 = 100
+        for i in 0..prio.len() {
+            if a.path == prio[i] { pa = i }
+            if b.path == prio[i] { pb = i }
+        }
+        if pa != pb { if pa < pb { .Less } else { .Greater } } else { std.text.cmp(a.path, b.path) }
+    }
+    files
+}
+
+priv fn enqueue_repo_manifests(
+    r: core.RepoEntry,
+    te: TreeEntry,
+    core_manifest_oids: Set<str>,
+    manifests: Map<str, str>,
+    mut queued_man_oids: Set<str>,
+    mut need_man: Vec<(str, Vec<(str, u64)>)>,
+) {
+    if te.status != "ok" { return }
+    let want: Vec<(str, u64)> = []
+    for f in te.files {
+        if f.size > MAX_MANIFEST_BYTES { continue }
+        let base = path_basename(f.path)
+        if base != "package.blood" && base != "workspace.blood" { continue }
+        let dir = dir_of_manifest(f.path, base.len())
+        if r.name == CORE_REPO {
+            if !dir.is_empty() && dir != "std" && !dir.starts_with("pkg/") && !dir.starts_with("apps/") {
+                continue
+            }
+        }
+        if is_excluded_pkg_dir(dir) { continue }
+        if r.group == .Community && base == "package.blood" && core_manifest_oids.contains(f.oid) && (!dir.is_empty() || f.size >= 100) {
+            continue
+        }
+        if !manifests.contains(f.oid) && queued_man_oids.insert(f.oid.clone()) {
+            want.push((f.oid.clone(), f.size))
+        }
+    }
+    if !want.is_empty() {
+        need_man.push((r.name.clone(), want))
+    }
+}
+
+priv fn collect_std_pending(
+    env: PkgCollectEnv,
+    core_repo: core.RepoEntry,
+    core_tree: TreeEntry,
+    blobs: Map<str, Option<BlobEntry>>,
+    mut sink: PendingSink,
+) {
+    let std_all_files: Vec<TreeFile> = []
+    let std_mod_files: Map<str, Vec<TreeFile>> = Map.new()
+    let std_mod_has_dir: Set<str> = Set.new()
+    for f in core_tree.files {
+        if std_module_for_path(f.path) is .Some(slug) {
+            std_all_files.push(f.clone())
+            if f.path.starts_with("std/$slug/") {
+                let _ = std_mod_has_dir.insert(slug.clone())
+            }
+            std.Map.push_entry(mut std_mod_files, move slug, f.clone())
+        }
+    }
+    let rules = env.rules.view_of()
+    let core_oversized = (core_tree.oversized ?? 0) > 0
+    let core_license = clean_opt_text(env.pats, rules, core_repo.license)
+    let std_root_sorted = sort_std_root_files(move std_all_files)
+    if !is_forbidden_or_denied(env.pats, rules, "std") && claim_pkg_id(mut sink, "std", "packages/std.md") {
+        sink.pending.push(PendingPkg {
+            entry: core.PkgEntry {
+                id: "std",
+                name: "std",
+                kind: .Std,
+                tier: .Std,
+                availability: .Builtin,
+                maturity: .Standard,
+                category: "Standard library",
+                summary: "Blood's built-in standard library (collections, text, JSON, URL, encoding, compression, crypto, path, OS/sys services, concurrency, CLI and testing).",
+                repo: CORE_REPO,
+                owner: CORE_ORG,
+                path: "std",
+                commit: core_repo.commit.clone(),
+                git_ref: env.core_release_tag.clone(),
+                latest_tag: .Some(env.core_release_tag.clone()),
+                version: env.latest_tc.clone(),
+                toolchain: env.latest_tc.clone(),
+                toolchain_source: .Release,
+                toolchain_current: true,
+                license: core_license.clone(),
+                stars: core_repo.stars,
+                pushed_at: core_repo.pushed_at.clone(),
+                primary: true,
+                repo_packages: 1,
+                lines: sum_file_lines(std_root_sorted.view_of(), blobs),
+                files: std_root_sorted.len(),
+                caps_declared: false,
+                docs_md_url: "/packages/std.md",
+                repo_url: make_repo_tree_url(CORE_REPO, core_repo.commit, "std"),
+            },
+            explicit_grants: [],
+            src_files: std_root_sorted,
+            workspace_dir: .Some(""),
+            build_dir_entries: [],
+            repo_has_oversized: core_oversized,
+            is_official_tool: false,
+            brew_formula: "",
+            release_url: "",
+            release_version: "",
+            fallback_desc: "",
+        })
+    }
+
+    let std_slugs = std_mod_files.keys()
+    std_slugs.sort_by { a, b => std.text.cmp(a, b) }
+    for slug in std_slugs {
+        let id = "std.$slug"
+        if is_forbidden_or_denied(env.pats, rules, id) { continue }
+        let .Some(md_rel) = core.pkg_md_rel_path(id) else { continue }
+        let mfiles = sort_source_files(move (std_mod_files.lookup(slug) ?? []), slug)
+        if mfiles.is_empty() { continue }
+        let in_rel = for mf in mfiles {
+            if env.release_set.contains(mf.path) { break true }
+        } else {
+            false
+        }
+        let single_file = "std/$slug.blood"
+        let has_single = for mf in mfiles {
+            if mf.path == single_file { break true }
+        } else {
+            false
+        }
+        let mpath = if std_mod_has_dir.contains(slug) {
+            "std/$slug"
+        } else if has_single {
+            single_file
+        } else {
+            mfiles[0].path.clone()
+        }
+        if is_forbidden_or_denied(env.pats, rules, mpath) { continue }
+        if !claim_pkg_id(mut sink, id, md_rel) { continue }
+        let avail: core.PkgAvail = if in_rel { .Builtin } else { .Dev }
+        let fb = match slug {
+            "cli" => "Built-in CLI argument parser and @derive(cli.Command) (namespace cli)."
+            "bind" => "Built-in binary/schema binding helpers (namespace bind)."
+            "ws" => "Built-in compiler diagnostic and trace types (namespace ws)."
+            _ => "Blood standard library module std.$slug."
+        }
+        sink.pending.push(PendingPkg {
+            entry: core.PkgEntry {
+                id: id.clone(),
+                name: id.clone(),
+                kind: .Std,
+                tier: .Std,
+                availability: avail,
+                maturity: .Standard,
+                category: std_module_category(slug),
+                repo: CORE_REPO,
+                owner: CORE_ORG,
+                path: mpath.clone(),
+                commit: core_repo.commit.clone(),
+                git_ref: if in_rel { env.core_release_tag.clone() } else { core_repo.commit.clone() },
+                latest_tag: if in_rel { .Some(env.core_release_tag.clone()) } else { .None },
+                version: if in_rel { env.latest_tc.clone() } else { "" },
+                toolchain: if in_rel { env.latest_tc.clone() } else { "" },
+                toolchain_source: if in_rel { .Release } else { .None },
+                toolchain_current: in_rel,
+                license: core_license.clone(),
+                stars: core_repo.stars,
+                pushed_at: core_repo.pushed_at.clone(),
+                primary: true,
+                repo_packages: 1,
+                lines: sum_file_lines(mfiles.view_of(), blobs),
+                files: mfiles.len(),
+                caps_declared: false,
+                unaudited_crypto: is_known_unaudited_crypto(id),
+                docs_md_url: "/$md_rel",
+                repo_url: make_repo_tree_url(CORE_REPO, core_repo.commit, mpath),
+            },
+            explicit_grants: [],
+            src_files: mfiles,
+            workspace_dir: .Some(""),
+            build_dir_entries: [],
+            repo_has_oversized: core_oversized,
+            is_official_tool: false,
+            brew_formula: "",
+            release_url: "",
+            release_version: "",
+            fallback_desc: fb,
+        })
+    }
+}
+
+priv fn collect_core_pending(
+    env: PkgCollectEnv,
+    core_repo: core.RepoEntry,
+    core_tree: TreeEntry,
+    core_meta: CorePkgMeta,
+    readme_map: Map<str, PkgReadmeMeta>,
+    tool_by_app: Map<str, ToolReleaseSpec>,
+    manifests: Map<str, str>,
+    blobs: Map<str, Option<BlobEntry>>,
+    mut sink: PendingSink,
+) {
+    let rules = env.rules.view_of()
+    let core_oversized = (core_tree.oversized ?? 0) > 0
+    let core_ws_map: Map<str, ParsedWorkspace> = Map.new()
+    let core_pkg_dirs: Set<str> = Set.new()
+    let core_pkg_mans: Vec<(str, ParsedPackage)> = []
+    for f in core_tree.files {
+        if !(f.path.starts_with("pkg/") || f.path.starts_with("apps/")) { continue }
+        let base = path_basename(f.path)
+        if base == "workspace.blood" {
+            let dir = dir_of_manifest(f.path, 15)
+            if !is_excluded_pkg_dir(dir) && core.is_safe_subpath(dir) {
+                if manifests.lookup(f.oid) is .Some(raw) && parse_workspace_manifest(raw) is .Some(ws) {
+                    core_ws_map.insert(dir, ws)
+                }
+            }
+        } else if base == "package.blood" {
+            let dir = dir_of_manifest(f.path, 13)
+            let _ = core_pkg_dirs.insert(dir.clone())
+            if is_excluded_pkg_dir(dir) { continue }
+            if !core.is_safe_subpath(dir) || is_forbidden_or_denied(env.pats, rules, dir) { continue }
+            if dir.starts_with("apps/") && path_depth(dir) != 2 { continue }
+            if manifests.lookup(f.oid) is .Some(raw) && parse_package_manifest(raw) is .Some(parsed) {
+                core_pkg_mans.push((dir, parsed))
+            }
+        }
+    }
+    core_pkg_mans.sort_by { a, b => std.text.cmp(a.0, b.0) }
+
+    let core_owned: Map<str, Vec<TreeFile>> = Map.new()
+    for f in core_tree.files {
+        if !(f.path.starts_with("pkg/") || f.path.starts_with("apps/")) { continue }
+        if !is_non_test_source_file(f.path, true) { continue }
+        if path_basename(f.path) == "workspace.blood" && core_ws_map.contains(parent_dir_str(f.path) ?? "") {
+            continue
+        }
+        if find_owning_dir(f.path, core_pkg_dirs) is .Some(owner_dir) {
+            std.Map.push_entry(mut core_owned, move owner_dir, f.clone())
+        }
+    }
+
+    let core_root_entries = collect_build_dir_entries(core_tree.files.view_of(), "")
+    let core_license = clean_opt_text(env.pats, rules, core_repo.license)
+    let core_total_pkgs = core_pkg_mans.len()
+    for pm in core_pkg_mans {
+        let dir = pm.0
+        let parsed = pm.1
+        let norm_name = truncate_chars(core.collapse_ws(parsed.name), 120)
+        if norm_name.is_empty() || is_forbidden_or_denied(env.pats, rules, norm_name) { continue }
+        let is_app = dir.starts_with("apps/")
+        let in_rel = env.release_set.contains("$dir/package.blood")
+        let ffi_d = make_ffi_detail(parsed, parsed.grants.view_of(), env.pats, rules)
+        let deps = clean_deps(parsed.deps.view_of(), env.pats, rules)
+        let grants = clean_grants(parsed.grants.view_of(), env.pats, rules)
+        let sfiles = sort_source_files(move (core_owned.lookup(dir) ?? []), norm_name)
+        let entry_sym = clean_entry_symbol(env.pats, rules, parsed.entry)
+        let allow_ffi = ffi_d.direct || ffi_d.dep || ffi_d.transitive
+
+        if is_app {
+            let app_leaf = path_basename(dir)
+            let spec_opt = tool_by_app.lookup(app_leaf)
+            let is_official_tool = spec_opt.is_some()
+            let tool_name = match spec_opt {
+                .Some(sp) => sp.tool.clone()
+                .None => app_leaf.clone()
+            }
+            if is_forbidden_or_denied(env.pats, rules, tool_name) { continue }
+            let id = "apps/$tool_name"
+            let .Some(md_rel) = core.pkg_md_rel_path(id) else { continue }
+            if !claim_pkg_id(mut sink, id, md_rel) { continue }
+            let brew = if env.tap_set.contains(tool_name) { tool_name.clone() } else { "" }
+            let sr_opt = core_meta.stable_releases.lookup(tool_name)
+            let rel_url = if sr_opt.is_some() { "https://anoma.ly/release/$tool_name/cli/stable.json" } else { "" }
+            let rel_ver = match sr_opt {
+                .Some(sr) => clean_text(env.pats, rules, sr.version)
+                .None => ""
+            }
+            let raw_targets: Vec<str> = match sr_opt {
+                .Some(sr) => if !sr.targets.is_empty() { sr.targets.clone() } else {
+                    match spec_opt { .Some(sp) => sp.targets.clone(), .None => [] }
+                }
+                .None => match spec_opt { .Some(sp) => sp.targets.clone(), .None => [] }
+            }
+            let targets = clean_list(env.pats, rules, raw_targets.view_of())
+            let avail: core.PkgAvail = if !rel_ver.is_empty() || !brew.is_empty() {
+                .Released
+            } else if !in_rel {
+                .Dev
+            } else {
+                .Source
+            }
+            let sum_raw = match spec_opt {
+                .Some(sp) => if !sp.summary.is_empty() { sp.summary.clone() } else { parsed.doc.clone() }
+                .None => parsed.doc.clone()
+            }
+            let ver = if !rel_ver.is_empty() { rel_ver.clone() } else { clean_text(env.pats, rules, parsed.version) }
+            sink.pending.push(PendingPkg {
+                entry: core.PkgEntry {
+                    id,
+                    name: tool_name,
+                    kind: if !parsed.entry.is_empty() { .Cli } else { .Lib },
+                    tier: .Official,
+                    availability: avail,
+                    maturity: .Standard,
+                    category: "CLI tools",
+                    summary: clean_text(env.pats, rules, sum_raw),
+                    repo: CORE_REPO,
+                    owner: CORE_ORG,
+                    path: dir.clone(),
+                    commit: core_repo.commit.clone(),
+                    git_ref: if in_rel { env.core_release_tag.clone() } else { core_repo.commit.clone() },
+                    latest_tag: if in_rel { .Some(env.core_release_tag.clone()) } else { .None },
+                    version: ver,
+                    toolchain: if in_rel { env.latest_tc.clone() } else { "" },
+                    toolchain_source: if in_rel { .Release } else { .None },
+                    toolchain_current: in_rel,
+                    entry: entry_sym,
+                    license: core_license.clone(),
+                    stars: core_repo.stars,
+                    pushed_at: core_repo.pushed_at.clone(),
+                    primary: true,
+                    repo_packages: core_total_pkgs,
+                    lines: sum_file_lines(sfiles.view_of(), blobs),
+                    files: sfiles.len(),
+                    caps_declared: parsed.caps_declared,
+                    caps: parsed.caps.clone(),
+                    test_caps: parsed.test_caps.clone(),
+                    allow_ffi,
+                    ffi_detail: ffi_d,
+                    unaudited_crypto: parsed.mentions_unaudited,
+                    deps,
+                    prebuilt_targets: targets,
+                    docs_md_url: "/$md_rel",
+                    repo_url: make_repo_tree_url(CORE_REPO, core_repo.commit, dir),
+                },
+                explicit_grants: grants,
+                src_files: sfiles,
+                workspace_dir: .Some(""),
+                build_dir_entries: if !parsed.entry.is_empty() { core_root_entries.clone() } else { [] },
+                repo_has_oversized: core_oversized,
+                is_official_tool,
+                brew_formula: brew,
+                release_url: rel_url,
+                release_version: rel_ver,
+                fallback_desc: "",
+            })
+        } else {
+            let id = norm_name.clone()
+            let .Some(md_rel) = core.pkg_md_rel_path(id) else { continue }
+            if !claim_pkg_id(mut sink, id, md_rel) { continue }
+            let rm_opt = readme_map.lookup(id)
+            let cat = match rm_opt {
+                .Some(rm) => {
+                    let c = clean_text(env.pats, rules, rm.category)
+                    if !c.is_empty() { c } else { "Official packages" }
+                }
+                .None => "Official packages"
+            }
+            let mat: core.PkgMaturity = match rm_opt {
+                .Some(rm) => if rm.early { .Early } else { .Standard }
+                .None => .Standard
+            }
+            let sum_raw = match rm_opt {
+                .Some(rm) => if !rm.summary.is_empty() { rm.summary.clone() } else { parsed.doc.clone() }
+                .None => parsed.doc.clone()
+            }
+            let avail: core.PkgAvail = if in_rel { .Released } else { .Dev }
+            let ver = if !parsed.version.is_empty() {
+                clean_text(env.pats, rules, parsed.version)
+            } else if in_rel {
+                env.latest_tc.clone()
+            } else {
+                ""
+            }
+            sink.pending.push(PendingPkg {
+                entry: core.PkgEntry {
+                    id: id.clone(),
+                    name: norm_name,
+                    kind: if !parsed.entry.is_empty() { .Cli } else { .Lib },
+                    tier: .Official,
+                    availability: avail,
+                    maturity: mat,
+                    category: cat,
+                    summary: clean_text(env.pats, rules, sum_raw),
+                    repo: CORE_REPO,
+                    owner: CORE_ORG,
+                    path: dir.clone(),
+                    commit: core_repo.commit.clone(),
+                    git_ref: if in_rel { env.core_release_tag.clone() } else { core_repo.commit.clone() },
+                    latest_tag: if in_rel { .Some(env.core_release_tag.clone()) } else { .None },
+                    version: ver,
+                    toolchain: if in_rel { env.latest_tc.clone() } else { "" },
+                    toolchain_source: if in_rel { .Release } else { .None },
+                    toolchain_current: in_rel,
+                    entry: entry_sym,
+                    license: core_license.clone(),
+                    stars: core_repo.stars,
+                    pushed_at: core_repo.pushed_at.clone(),
+                    primary: true,
+                    repo_packages: core_total_pkgs,
+                    lines: sum_file_lines(sfiles.view_of(), blobs),
+                    files: sfiles.len(),
+                    caps_declared: parsed.caps_declared,
+                    caps: parsed.caps.clone(),
+                    test_caps: parsed.test_caps.clone(),
+                    allow_ffi,
+                    ffi_detail: ffi_d,
+                    unaudited_crypto: is_known_unaudited_crypto(id) || parsed.mentions_unaudited,
+                    deps,
+                    docs_md_url: "/$md_rel",
+                    repo_url: make_repo_tree_url(CORE_REPO, core_repo.commit, dir),
+                },
+                explicit_grants: grants,
+                src_files: sfiles,
+                workspace_dir: .Some(""),
+                build_dir_entries: if !parsed.entry.is_empty() { core_root_entries.clone() } else { [] },
+                repo_has_oversized: core_oversized,
+                is_official_tool: false,
+                brew_formula: "",
+                release_url: "",
+                release_version: "",
+                fallback_desc: "",
+            })
+        }
+    }
+}
+
+priv fn collect_external_repo_pending(
+    env: PkgCollectEnv,
+    r: core.RepoEntry,
+    rm: PkgRepoMeta,
+    te: TreeEntry,
+    core_meta: CorePkgMeta,
+    manifests: Map<str, str>,
+    blobs: Map<str, Option<BlobEntry>>,
+    mut sink: PendingSink,
+) {
+    let rules = env.rules.view_of()
+    let repo_oversized = (te.oversized ?? 0) > 0
+    let ws_map: Map<str, ParsedWorkspace> = Map.new()
+    let all_pkg_dirs: Set<str> = Set.new()
+    let cands: Vec<(str, str, ParsedPackage)> = []
+    for f in te.files {
+        let base = path_basename(f.path)
+        if base == "workspace.blood" {
+            let dir = dir_of_manifest(f.path, 15)
+            if !is_excluded_pkg_dir(dir) && core.is_safe_subpath(dir) {
+                if manifests.lookup(f.oid) is .Some(raw) && parse_workspace_manifest(raw) is .Some(ws) {
+                    ws_map.insert(dir, ws)
+                }
+            }
+        } else if base == "package.blood" {
+            let dir = dir_of_manifest(f.path, 13)
+            let _ = all_pkg_dirs.insert(dir.clone())
+            if is_excluded_pkg_dir(dir) { continue }
+            if r.group == .Community && env.core_manifest_oids.contains(f.oid) && (!dir.is_empty() || f.size >= 100) {
+                continue
+            }
+            if !core.is_safe_subpath(dir) || is_forbidden_or_denied(env.pats, rules, dir) { continue }
+            if manifests.lookup(f.oid) is .Some(raw) && parse_package_manifest(raw) is .Some(parsed) {
+                let norm_name = truncate_chars(core.collapse_ws(parsed.name), 120)
+                if norm_name.is_empty() || is_forbidden_or_denied(env.pats, rules, norm_name) {
+                    continue
+                }
+                cands.push((dir, norm_name, parsed))
+            }
+        }
+    }
+    if cands.is_empty() { return }
+
+    let owned: Map<str, Vec<TreeFile>> = Map.new()
+    for f in te.files {
+        if !is_non_test_source_file(f.path, false) { continue }
+        if path_basename(f.path) == "workspace.blood" && ws_map.contains(parent_dir_str(f.path) ?? "") {
+            continue
+        }
+        if find_owning_dir(f.path, all_pkg_dirs) is .Some(od) {
+            std.Map.push_entry(mut owned, move od, f.clone())
+        }
+    }
+
+    let rtail = path_basename(r.name)
+    let rtail_l = std.text.ascii_lower_str(rtail)
+    let tier: core.PkgTier = if r.group == .Anomaly { .Anomaly } else { .Community }
+    let has_cli_release = tier == .Anomaly &&
+        (env.tap_set.contains(rtail) || core_meta.stable_releases.contains(rtail))
+
+    // Rank candidates to pick `primary` and apply `max_per_repo` cap on community repos.
+    let scored: Vec<(u64, u64, u64)> = Vec.with_capacity(cands.len())
+    let empty_defaults: Vec<str> = []
+    for ci in 0..cands.len() {
+        let dir = cands[ci].0
+        let parsed = cands[ci].2
+        let ws_hit = find_enclosing_ws(dir, ws_map)
+        let rk = match ws_hit {
+            .Some(pair) => candidate_rank(dir, parsed, rtail_l, pair.0, pair.1.default_members.view_of(), has_cli_release)
+            .None => candidate_rank(dir, parsed, rtail_l, "", empty_defaults.view_of(), has_cli_release)
+        }
+        let fl = owned.lookup(dir) ?? []
+        let ln = sum_file_lines(fl.view_of(), blobs)
+        scored.push((ci, rk, ln))
+    }
+    scored.sort_by { a, b =>
+        if a.1 != b.1 { if a.1 > b.1 { .Less } else { .Greater } }
+        else if a.2 != b.2 { if a.2 > b.2 { .Less } else { .Greater } }
+        else { std.text.cmp(cands[a.0].0, cands[b.0].0) }
+    }
+
+    let repo_total = scored.len()
+    let keep_n = if r.group == .Community && env.max_per_repo > 0 {
+        std.num.min(repo_total, env.max_per_repo)
+    } else {
+        repo_total
+    }
+    if repo_total > keep_n {
+        sink.skipped_members += repo_total - keep_n
+    }
+
+    let topics = clean_list(env.pats, rules, rm.topics.view_of())
+    let safe_tag: Option<str> = match rm.latest_tag {
+        .Some(t) => if core.is_safe_git_tag(t) && !is_forbidden_or_denied(env.pats, rules, t) {
+            .Some(t.clone())
+        } else {
+            .None
+        }
+        .None => .None
+    }
+    let git_ref = match safe_tag {
+        .Some(t) => t.clone()
+        .None => r.commit.clone()
+    }
+    let repo_desc = clean_text(env.pats, rules, r.description)
+    let repo_license = clean_opt_text(env.pats, rules, r.license)
+    let is_archived = if env.offline { rm.archived || r.archived } else { rm.archived }
+
+    let kept_any = false
+    let attached_cli_release = false
+    for si in 0..keep_n {
+        let ci = scored[si].0
+        let ln = scored[si].2
+        let dir = cands[ci].0
+        let norm_name = cands[ci].1
+        let parsed = cands[ci].2
+        let id = if dir.is_empty() { "github:${r.name}" } else { "github:${r.name}#$dir" }
+        let repo_url = make_repo_tree_url(r.name, r.commit, dir)
+        if is_forbidden_or_denied(env.pats, rules, repo_url) { continue }
+        let .Some(md_rel) = core.pkg_md_rel_path(id) else { continue }
+        if !claim_pkg_id(mut sink, id, md_rel) { continue }
+        let is_primary = !kept_any
+        kept_any = true
+        let (ws_dir_opt, ws_opt): (Option<str>, Option<ParsedWorkspace>) = match find_enclosing_ws(dir, ws_map) {
+            .Some(pair) => (.Some(pair.0.clone()), .Some(pair.1.clone()))
+            .None => (.None, .None)
+        }
+        let (tc_raw, tc_src): (str, core.ToolchainSource) = if !parsed.toolchain.is_empty() {
+            (parsed.toolchain.clone(), .Package)
+        } else if ws_opt is .Some(ws) && !ws.toolchain.is_empty() {
+            (ws.toolchain.clone(), .Workspace)
+        } else {
+            ("", .None)
+        }
+        let tc = normalize_toolchain_ver(clean_text(env.pats, rules, tc_raw))
+        let tc_source: core.ToolchainSource = if tc.is_empty() { .None } else { tc_src }
+        let kind: core.PkgKind = if !parsed.entry.is_empty() { .Cli } else { .Lib }
+        let raw_grants = collect_ws_grants_for_pkg(parsed, ws_opt)
+        let ffi_d = make_ffi_detail(parsed, raw_grants.view_of(), env.pats, rules)
+        let deps = clean_deps(parsed.deps.view_of(), env.pats, rules)
+        let grants = clean_grants(raw_grants.view_of(), env.pats, rules)
+        let sfiles = sort_source_files(move (owned.lookup(dir) ?? []), norm_name)
+
+        let brew = ""
+        let rel_url = ""
+        let rel_ver = ""
+        let targets: Vec<str> = []
+        if has_cli_release && !attached_cli_release && kind == .Cli {
+            attached_cli_release = true
+            if env.tap_set.contains(rtail) { brew = rtail.clone() }
+            if core_meta.stable_releases.lookup(rtail) is .Some(sr) {
+                rel_url = "https://anoma.ly/release/$rtail/cli/stable.json"
+                rel_ver = clean_text(env.pats, rules, sr.version)
+                targets = clean_list(env.pats, rules, sr.targets.view_of())
+            }
+        }
+        let avail: core.PkgAvail = if !rel_ver.is_empty() || !brew.is_empty() {
+            .Released
+        } else if safe_tag.is_some() {
+            .Tagged
+        } else {
+            .Source
+        }
+        let ver = if !rel_ver.is_empty() {
+            rel_ver.clone()
+        } else {
+            clean_text(env.pats, rules, parsed.version)
+        }
+        let sum = clean_text(env.pats, rules, parsed.doc)
+        let initial_sum = if !sum.is_empty() { sum } else if is_primary { repo_desc.clone() } else { "" }
+        let build_dir_entries = if kind == .Cli {
+            let rel_build = match ws_dir_opt {
+                .Some(wd) => wd.clone()
+                .None => dir.clone()
+            }
+            collect_build_dir_entries(te.files.view_of(), rel_build)
+        } else {
+            []
+        }
+
+        sink.pending.push(PendingPkg {
+            entry: core.PkgEntry {
+                id,
+                name: norm_name.clone(),
+                kind,
+                tier,
+                availability: avail,
+                maturity: .Standard,
+                category: "",
+                summary: initial_sum,
+                repo: r.name.clone(),
+                owner: r.owner.clone(),
+                path: dir.clone(),
+                commit: r.commit.clone(),
+                git_ref: git_ref.clone(),
+                latest_tag: safe_tag.clone(),
+                version: ver,
+                toolchain: tc.clone(),
+                toolchain_source: tc_source,
+                toolchain_current: !tc.is_empty() && tc == env.latest_tc,
+                entry: clean_entry_symbol(env.pats, rules, parsed.entry),
+                license: repo_license.clone(),
+                stars: r.stars,
+                pushed_at: r.pushed_at.clone(),
+                archived: is_archived,
+                primary: is_primary,
+                repo_packages: repo_total,
+                lines: ln,
+                files: sfiles.len(),
+                caps_declared: parsed.caps_declared,
+                caps: parsed.caps.clone(),
+                test_caps: parsed.test_caps.clone(),
+                allow_ffi: ffi_d.direct || ffi_d.dep || ffi_d.transitive,
+                ffi_detail: ffi_d,
+                unaudited_crypto: parsed.mentions_unaudited,
+                deps,
+                prebuilt_targets: targets,
+                topics: topics.clone(),
+                docs_md_url: "/$md_rel",
+                repo_url,
+            },
+            explicit_grants: grants,
+            src_files: sfiles,
+            workspace_dir: ws_dir_opt,
+            build_dir_entries,
+            repo_has_oversized: repo_oversized,
+            is_official_tool: false,
+            brew_formula: brew,
+            release_url: rel_url,
+            release_version: rel_ver,
+            fallback_desc: repo_desc.clone(),
+        })
+    }
+
+    // Keep lightweight manifest-only nodes for omitted community members so transitive BFS sees them.
+    for si in keep_n..repo_total {
+        let ci = scored[si].0
+        let dir = cands[ci].0
+        let norm_name = cands[ci].1
+        let parsed = cands[ci].2
+        let id = if dir.is_empty() { "github:${r.name}" } else { "github:${r.name}#$dir" }
+        let ws_opt: Option<ParsedWorkspace> = match find_enclosing_ws(dir, ws_map) {
+            .Some(pair) => .Some(pair.1.clone())
+            .None => .None
+        }
+        let kind: core.PkgKind = if !parsed.entry.is_empty() { .Cli } else { .Lib }
+        let raw_grants = collect_ws_grants_for_pkg(parsed, ws_opt)
+        let ffi_d = make_ffi_detail(parsed, raw_grants.view_of(), env.pats, rules)
+        let deps = clean_deps(parsed.deps.view_of(), env.pats, rules)
+        let grants = clean_grants(raw_grants.view_of(), env.pats, rules)
+        sink.omitted_entries.push(core.PkgEntry {
+            id,
+            name: norm_name.clone(),
+            kind,
+            tier,
+            repo: r.name.clone(),
+            path: dir.clone(),
+            caps_declared: parsed.caps_declared,
+            caps: parsed.caps.clone(),
+            allow_ffi: ffi_d.direct || ffi_d.dep || ffi_d.transitive,
+            ffi_detail: ffi_d,
+            deps,
+        })
+        sink.omitted_grants.push(grants)
+    }
+}
+
+priv fn collect_external_pending(
+    env: PkgCollectEnv,
+    repos: [core.RepoEntry],
+    repo_meta: Map<str, PkgRepoMeta>,
+    trees: Map<str, TreeEntry>,
+    core_meta: CorePkgMeta,
+    manifests: Map<str, str>,
+    blobs: Map<str, Option<BlobEntry>>,
+    mut sink: PendingSink,
+) {
+    let rules = env.rules.view_of()
+    for r in repos {
+        if r.name == CORE_REPO || is_mirror_repo(r) || !is_valid_oid(r.commit) ||
+            is_forbidden_or_denied(env.pats, rules, r.name) ||
+            is_forbidden_or_denied(env.pats, rules, "${r.name}/")
+        {
+            continue
+        }
+        let .Some(rm) = repo_meta.lookup(r.name) else { continue }
+        if !rm.is_public { continue }
+        let .Some(te) = trees.lookup("${r.name}@${r.commit}") else { continue }
+        if te.status != "ok" { continue }
+        collect_external_repo_pending(env, r, rm, te, core_meta, manifests, blobs, mut sink)
+    }
+}
+
+priv fn enqueue_source_scans(
+    pending: [PendingPkg],
+    scans: Map<str, SourceScan>,
+    max_repo_scan_files: u64,
+    max_repo_scan_kb: u64,
+) -> (Vec<(str, Vec<(str, u64)>)>, u64) {
+    let by_repo: Map<str, Vec<(str, u64)>> = Map.new()
+    let repo_files_used: Map<str, u64> = Map.new()
+    let repo_bytes_used: Map<str, u64> = Map.new()
+    let queued_oids: Set<str> = Set.new()
+    let max_repo_bytes = max_repo_scan_kb.saturating_mul(1024)
+
+    for pp in pending {
+        let e = pp.entry
+        if e.tier == .Std || e.tier == .Official {
+            for f in pp.src_files {
+                if f.size <= MAX_CORE_SRC_BYTES && !scan_is_fresh(scans, f.oid) && queued_oids.insert(f.oid.clone()) {
+                    std.Map.push_entry(mut by_repo, e.repo.clone(), (f.oid.clone(), f.size))
+                }
+            }
+            continue
+        }
+        if e.tier == .Anomaly {
+            for f in pp.src_files {
+                if f.size <= MAX_ANOM_SRC_BYTES && !scan_is_fresh(scans, f.oid) && queued_oids.insert(f.oid.clone()) {
+                    std.Map.push_entry(mut by_repo, e.repo.clone(), (f.oid.clone(), f.size))
+                }
+            }
+            continue
+        }
+        // Community: scan all files of small/medium FFI packages so `std.Unsafe` is verified.
+        if e.ffi_detail.direct && pp.src_files.len() <= MAX_COMM_FFI_PKG_FILES {
+            let total_b: u64 = 0
+            let fits = for f in pp.src_files {
+                if f.size > MAX_COMM_FFI_FILE_BYTES { break false }
+                total_b += f.size
+            } else {
+                true
+            }
+            if fits && total_b <= MAX_COMM_FFI_PKG_BYTES {
+                for f in pp.src_files {
+                    if !scan_is_fresh(scans, f.oid) && queued_oids.insert(f.oid.clone()) {
+                        std.Map.push_entry(mut by_repo, e.repo.clone(), (f.oid.clone(), f.size))
+                    }
+                }
+                continue
+            }
+        }
+        // Otherwise budget community API signature scanning per package and per repo.
+        let pkg_cap: u64 = if e.primary { 24 } else { 10 }
+        let pkg_used: u64 = 0
+        let rf = repo_files_used.lookup(e.repo) ?? 0
+        let rb = repo_bytes_used.lookup(e.repo) ?? 0
+        for f in pp.src_files {
+            if pkg_used >= pkg_cap || rf >= max_repo_scan_files { break }
+            if f.size > MAX_COMM_SRC_BYTES { continue }
+            if rb + f.size > max_repo_bytes { continue }
+            pkg_used += 1
+            rf += 1
+            rb += f.size
+            if !scan_is_fresh(scans, f.oid) && queued_oids.insert(f.oid.clone()) {
+                std.Map.push_entry(mut by_repo, e.repo.clone(), (f.oid.clone(), f.size))
+            }
+        }
+        repo_files_used.insert(e.repo.clone(), rf)
+        repo_bytes_used.insert(e.repo.clone(), rb)
+    }
+
+    (std.Map.into_entries(move by_repo), queued_oids.len())
+}
+
+/// Runs the `blood-watch packages` subcommand.
+pub fn run_packages(move opts: PackagesOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { CliError } {
+    opts.validate()?
+    let start_ns = std.sys.Clock.now()
+    if opts.denylist_path.is_none() {
+        let has_default = std.sys.Fs.exists(DEFAULT_DENYLIST_PATH) catch { e => fail cli_io_err("stat", e) }
+        if has_default {
+            opts.denylist_path = .Some(DEFAULT_DENYLIST_PATH)
+        }
+    }
+    let pats = VerifyPatterns.compile()?
+    let rules: Vec<(u64, str)> = match opts.denylist_path {
+        .Some(p) => parse_denylist(read_text(p)?)
+        .None => []
+    }
+
+    std.sys.Fs.make_dir_all(opts.cache_dir) catch { e => fail cli_io_err("mkdir cache", e) }
+    let latest_path = std.path.join(opts.data_dir, "latest.json")
+    let snap = read_json<core.Snapshot>(latest_path)?
+    let trees = load_trees_cache(std.path.join(opts.cache_dir, "trees.json.gz"))?
+    let blobs = load_blobs_cache(std.path.join(opts.cache_dir, "blobs.json.gz"))?
+    let releases = load_releases_cache(std.path.join(opts.cache_dir, "releases.json"))?
+    let (core_release_tag, latest_tc) = latest_release_tag(releases.view_of(), snap)
+
+    let meta_cache_path = std.path.join(opts.cache_dir, "pkg_meta.json.gz")
+    let core_cache_path = std.path.join(opts.cache_dir, "pkg_core.json.gz")
+    let man_cache_path = std.path.join(opts.cache_dir, "pkg_manifests.json.gz")
+    let scan_cache_path = std.path.join(opts.cache_dir, "pkg_scans.json.gz")
+
+    let core_repo_opt: Option<core.RepoEntry> = .None
+    let repo_names: Vec<str> = []
+    let skipped_mirrors: u64 = 0
+    for r in snap.repos {
+        if is_forbidden_or_denied(pats, rules.view_of(), r.name) {
+            pkg_log("skipping repo matching denylist or forbidden pattern")
+            continue
+        }
+        if r.name == CORE_REPO {
+            core_repo_opt = .Some(r.clone())
+            repo_names.push(r.name.clone())
+            continue
+        }
+        if is_mirror_repo(r) {
+            skipped_mirrors += 1
+            continue
+        }
+        repo_names.push(r.name.clone())
+    }
+    let .Some(core_repo) = core_repo_opt else {
+        fail .Fail { msg: "snapshot $latest_path is missing $CORE_REPO" }
+    }
+    if !is_valid_oid(core_repo.commit) {
+        fail .Fail { msg: "invalid commit OID for $CORE_REPO: ${core_repo.commit}" }
+    }
+    let core_tree_key = "${core_repo.name}@${core_repo.commit}"
+    let .Some(core_tree) = trees.lookup(core_tree_key) else {
+        fail .Fail { msg: "missing cached tree for $core_tree_key in ${opts.cache_dir}/trees.json.gz" }
+    }
+    if core_tree.status != "ok" {
+        fail .Fail { msg: "cached tree for $core_tree_key has status '${core_tree.status}' (expected ok)" }
+    }
+
+    pkg_log("loaded ${snap.repos.len()} repos (${repo_names.len()} eligible, $skipped_mirrors mirrors skipped), release $core_release_tag")
+
+    // 1. Visibility/tag/topic GraphQL check (always live when online; fail-closed on private/fork/outage).
+    let repo_meta: Map<str, PkgRepoMeta> = if opts.offline {
+        let empty: Map<str, PkgRepoMeta> = Map.new()
+        let cached = load_gzip_json_or(meta_cache_path, move empty)
+        let core_public = match cached.lookup(CORE_REPO) {
+            .Some(cm) => cm.is_public
+            .None => false
+        }
+        if !core_public {
+            fail .Fail { msg: "offline pkg_meta cache is missing public verification for $CORE_REPO" }
+        }
+        cached
+    } else {
+        let (rm, dropped, failed, unavailable) = fetch_pkg_repo_meta(repo_names.view_of(), opts.gql_workers)
+        pkg_log("graphql verified ${rm.len()} public non-fork repos ($dropped dropped, $failed transient)")
+        let core_public = match rm.lookup(CORE_REPO) {
+            .Some(cm) => cm.is_public
+            .None => false
+        }
+        if !core_public {
+            if !unavailable.is_empty() {
+                let empty: Map<str, PkgRepoMeta> = Map.new()
+                let merged = load_gzip_json_or(meta_cache_path, move empty)
+                let evicted = false
+                for u in unavailable {
+                    if merged.remove(u).is_some() { evicted = true }
+                }
+                if evicted { save_gzip_json(meta_cache_path, merged)? }
+            }
+            fail .Fail { msg: "graphql did not verify $CORE_REPO as public; refusing to overwrite index" }
+        }
+        if (rm.is_empty() && failed > 0) || (failed > 0 && failed.saturating_mul(5) > repo_names.len()) {
+            if !unavailable.is_empty() {
+                let empty: Map<str, PkgRepoMeta> = Map.new()
+                let merged = load_gzip_json_or(meta_cache_path, move empty)
+                let evicted = false
+                for u in unavailable {
+                    if merged.remove(u).is_some() { evicted = true }
+                }
+                if evicted { save_gzip_json(meta_cache_path, merged)? }
+            }
+            fail .Fail { msg: "graphql transient outage ($failed/${repo_names.len()} failed); refusing to overwrite index" }
+        }
+        if failed == 0 {
+            save_gzip_json(meta_cache_path, rm)?
+        } else {
+            let empty: Map<str, PkgRepoMeta> = Map.new()
+            let merged = load_gzip_json_or(meta_cache_path, move empty)
+            for u in unavailable { let _ = merged.remove(u) }
+            for k in rm.keys() {
+                if rm.lookup(k) is .Some(v) {
+                    merged.insert(k.clone(), v)
+                }
+            }
+            save_gzip_json(meta_cache_path, merged)?
+            pkg_log("warn: merged pkg_meta cache (evicted ${unavailable.len()} unavailable; $failed transient repos omitted from this run)")
+        }
+        rm
+    }
+
+    // Build `anomaly_tails` strictly from repos verified public in `repo_meta`.
+    let anomaly_tails: Vec<str> = []
+    for r in snap.repos {
+        if r.name == CORE_REPO || r.group != .Anomaly || is_mirror_repo(r) { continue }
+        if is_forbidden_or_denied(pats, rules.view_of(), r.name) { continue }
+        if repo_meta.lookup(r.name) is .Some(rm) && rm.is_public {
+            anomaly_tails.push(path_basename(r.name))
+        }
+    }
+
+    // 2. First-party catalog metadata (`pkg/README.md`, `tools.json`, release tree, tap, stable.json).
+    let cached_core = load_gzip_json_or(core_cache_path, CorePkgMeta {})
+    let core_meta = fetch_core_meta(core_repo.commit, core_release_tag, anomaly_tails.view_of(), cached_core, opts.offline)
+    if !opts.offline {
+        save_gzip_json(core_cache_path, core_meta)?
+    }
+    let release_trusted = core_meta.release_tag == core_release_tag && !core_meta.release_paths.is_empty()
+    if !release_trusted {
+        if !opts.offline {
+            fail .Fail { msg: "missing or untrusted release tree for $core_release_tag; refusing to publish" }
+        }
+        pkg_log("warn: cached release tree missing or mismatched for $core_release_tag; failing closed (in_rel=false)")
+    }
+    let readme_map = parse_pkg_readme(core_meta.pkg_readme)
+    let release_set: Set<str> = Set.new()
+    if release_trusted {
+        for rp in core_meta.release_paths { let _ = release_set.insert(rp.clone()) }
+    }
+    let tap_set: Set<str> = Set.new()
+    for tf in core_meta.tap_formulas { let _ = tap_set.insert(tf.clone()) }
+    let tool_by_app: Map<str, ToolReleaseSpec> = Map.new()
+    for ts in core_meta.tools { tool_by_app.insert(ts.app_dir.clone(), ts.clone()) }
+    pkg_log("core meta: ${readme_map.len()} pkg/README entries, ${core_meta.tools.len()} tools, ${release_set.len()} $core_release_tag paths, ${tap_set.len()} tap formulas, ${core_meta.stable_releases.len()} stable releases")
+
+    // 3. Load manifest & scan caches; gather Wave 1 (`CORE_REPO` queued first).
+    let empty_man: Map<str, str> = Map.new()
+    let manifests = load_gzip_json_or(man_cache_path, move empty_man)
+    let empty_scans: Map<str, SourceScan> = Map.new()
+    let scans = load_gzip_json_or(scan_cache_path, move empty_scans)
+
+    let core_manifest_oids: Set<str> = Set.new()
+    for f in core_tree.files {
+        if path_basename(f.path) == "package.blood" {
+            let _ = core_manifest_oids.insert(f.oid.clone())
+        }
+    }
+
+    let need_man: Vec<(str, Vec<(str, u64)>)> = []
+    let queued_man_oids: Set<str> = Set.new()
+    enqueue_repo_manifests(core_repo, core_tree, core_manifest_oids, manifests, mut queued_man_oids, mut need_man)
+    for r in snap.repos {
+        if r.name == CORE_REPO || is_mirror_repo(r) || !is_valid_oid(r.commit) ||
+            is_forbidden_or_denied(pats, rules.view_of(), r.name) ||
+            is_forbidden_or_denied(pats, rules.view_of(), "${r.name}/")
+        {
+            continue
+        }
+        let .Some(rm) = repo_meta.lookup(r.name) else { continue }
+        if !rm.is_public { continue }
+        let .Some(te) = trees.lookup("${r.name}@${r.commit}") else { continue }
+        enqueue_repo_manifests(r, te, core_manifest_oids, manifests, mut queued_man_oids, mut need_man)
+    }
+
+    if !opts.offline {
+        let w1_repos = need_man.len()
+        let w1_failed: u64 = 0
+        let w1_core_failed = false
+        if w1_repos > 0 {
+            pkg_log("wave 1: fetching manifests from $w1_repos repos (${manifests.len()} cached)")
+            let (got, failed, core_failed) = fetch_pkg_blobs_parallel("manifests", need_man.view_of(), opts.blob_workers, .Manifests, man_cache_path, mut manifests, mut scans)
+            pkg_log("wave 1 done: +$got manifests ($failed repo failures, ${manifests.len()} cached)")
+            w1_failed = failed
+            w1_core_failed = core_failed
+        }
+        if w1_core_failed {
+            fail .Fail { msg: "wave 1 failed to fetch manifests for $CORE_REPO; refusing to overwrite index" }
+        }
+        for f in core_tree.files {
+            if f.size > MAX_MANIFEST_BYTES { continue }
+            let base = path_basename(f.path)
+            if base != "package.blood" && base != "workspace.blood" { continue }
+            let dir = dir_of_manifest(f.path, base.len())
+            if !dir.is_empty() && dir != "std" && !dir.starts_with("pkg/") && !dir.starts_with("apps/") {
+                continue
+            }
+            if is_excluded_pkg_dir(dir) { continue }
+            if !manifests.contains(f.oid) {
+                fail .Fail { msg: "missing $CORE_REPO manifest ${f.path} (${f.oid}) after wave 1; refusing to overwrite index" }
+            }
+        }
+        if w1_failed >= 5 && w1_failed.saturating_mul(5) > w1_repos {
+            fail .Fail { msg: "wave 1 manifest outage ($w1_failed/$w1_repos repos failed); refusing to overwrite index" }
+        }
+    }
+
+    // 4. Build candidate `PendingPkg` list (`std`, `std.*`, `pkg/*`, `apps/*`, `anomaly/*`, `community`).
+    let env = PkgCollectEnv {
+        core_release_tag: core_release_tag.clone(),
+        latest_tc: latest_tc.clone(),
+        offline: opts.offline,
+        max_per_repo: opts.max_per_repo,
+        pats,
+        rules,
+        release_set,
+        tap_set,
+        core_manifest_oids,
+    }
+    let sink = PendingSink {
+        pending: [],
+        omitted_entries: [],
+        omitted_grants: [],
+        seen_ids: Set.new(),
+        seen_md_lower: Set.new(),
+        skipped_members: 0,
+    }
+    collect_std_pending(env, core_repo, core_tree, blobs, mut sink)
+    collect_core_pending(env, core_repo, core_tree, core_meta, readme_map, tool_by_app, manifests, blobs, mut sink)
+    collect_external_pending(env, snap.repos.view_of(), repo_meta, trees, core_meta, manifests, blobs, mut sink)
+    let skipped_members = sink.skipped_members
+    let pending = sink.pending
+    let omitted_entries = sink.omitted_entries
+    let omitted_grants = sink.omitted_grants
+    pkg_log("selected ${pending.len()} packages ($skipped_members extra community members omitted)")
+
+    // 5. Wave 2: fetch & scan uncached `.blood` source blobs (streaming, no raw bytes retained).
+    if !opts.offline && !opts.skip_source_scan {
+        let (need_src, queued_count) = enqueue_source_scans(pending.view_of(), scans, opts.max_repo_scan_files, opts.max_repo_scan_kb)
+        if !need_src.is_empty() {
+            pkg_log("wave 2: scanning $queued_count source blobs across ${need_src.len()} repos (${scans.len()} cached)")
+            let (got, failed, _) = fetch_pkg_blobs_parallel("sources", need_src.view_of(), opts.blob_workers, .SourceScan, scan_cache_path, mut manifests, mut scans)
+            pkg_log("wave 2 done: +$got scanned ($failed repo failures, ${scans.len()} cached)")
+        }
+    }
+
+    // 6. Apply scans, resolve transitive authority, build shell-safe install commands, and sort.
+    let entries: Vec<core.PkgEntry> = Vec.with_capacity(pending.len() + omitted_entries.len())
+    let explicit_grants: Vec<Vec<core.PkgGrant>> = Vec.with_capacity(pending.len() + omitted_grants.len())
+    let api_map: Map<str, Vec<core.PkgApiItem>> = Map.with_capacity(pending.len())
+    for pp in pending {
+        let (updated, apis) = apply_source_scans(move pp.entry.clone(), pp.src_files.view_of(), pp.repo_has_oversized, pp.fallback_desc, scans, env.pats, env.rules.view_of())
+        if !apis.is_empty() {
+            api_map.insert(updated.id.clone(), apis)
+        }
+        entries.push(updated)
+        explicit_grants.push(pp.explicit_grants.clone())
+    }
+
+    let kept_n = entries.len()
+    for oe in omitted_entries { entries.push(oe.clone()) }
+    for og in omitted_grants { explicit_grants.push(og.clone()) }
+    entries = resolve_transitive_authority(move entries, explicit_grants.view_of())
+    entries.truncate(kept_n)
+    for i in 0..entries.len() {
+        let pp = pending[i]
+        let (cmd, info) = build_pkg_install(entries[i], InstallContext {
+            workspace_dir: pp.workspace_dir.clone(),
+            build_dir_entries: pp.build_dir_entries.clone(),
+            is_official_tool: pp.is_official_tool,
+            brew_formula: pp.brew_formula.clone(),
+            release_url: pp.release_url.clone(),
+            release_version: pp.release_version.clone(),
+            core_release_tag: core_release_tag.clone(),
+        })
+        entries[i].install_cmd = cmd
+        entries[i].install = info
+    }
+
+    // Canonical deterministic order in `index.json`: std -> official -> anomaly -> community, then id.
+    entries.sort_by { a, b =>
+        let ta: u64 = match a.tier { .Std => 0, .Official => 1, .Anomaly => 2, .Community => 3 }
+        let tb: u64 = match b.tier { .Std => 0, .Official => 1, .Anomaly => 2, .Community => 3 }
+        if ta != tb { if ta < tb { .Less } else { .Greater } } else { std.text.cmp(a.id, b.id) }
+    }
+
+    let counts = core.compute_pkg_counts(entries.view_of(), skipped_mirrors, skipped_members)
+    let index = core.PkgIndex {
+        schema_version: core.PKG_SCHEMA_VERSION,
+        format: core.PKG_FORMAT,
+        generated_at: core.epoch_secs_to_iso(now_epoch_secs()),
+        latest_toolchain: latest_tc,
+        core_repo: CORE_REPO,
+        core_commit: core_repo.commit.clone(),
+        core_release_tag,
+        authority_note: core.PKG_AUTHORITY_NOTE,
+        endpoints: core.PkgEndpoints {},
+        counts: counts.clone(),
+        packages: entries,
+    }
+
+    let out_json = std.path.join(opts.data_dir, "packages.json")
+    let out_api = std.path.join(opts.data_dir, "packages-api.json.gz")
+    let encoded = std.json.encode(index)
+    atomic_write(out_json, encoded)?
+    save_gzip_json(out_api, api_map)?
+
+    cli_println("Indexed ${counts.total} packages (${counts.primary} primary, ${counts.std_count} std, ${counts.official} official, ${counts.anomaly} anomaly, ${counts.community} community, ${counts.with_api} with API, ${counts.no_ffi} no-FFI, ${counts.pure} pure) across ${counts.repos} repos in ${elapsed_since(start_ns)}")?
+}

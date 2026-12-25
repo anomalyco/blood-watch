@@ -1,0 +1,625 @@
+namespace core
+
+/// Formats a package's declared `caps` concisely for badges and Markdown.
+pub fn fmt_pkg_caps(p: PkgEntry) -> str {
+    if p.tier == .Std {
+        return "trust: std"
+    }
+    if !p.caps_declared {
+        return "caps: omitted"
+    }
+    if p.caps.is_empty() {
+        return "caps: []"
+    }
+    "caps: [${std.text.join(p.caps, ", ")}]"
+}
+
+/// Formats a package's FFI status concisely for badges and Markdown.
+pub fn fmt_pkg_ffi(p: PkgEntry) -> str {
+    if !p.allow_ffi {
+        return "no FFI"
+    }
+    if p.ffi_detail.direct {
+        if p.ffi_detail.native_code { "FFI (native)" } else { "FFI (no C)" }
+    } else if p.ffi_detail.dep {
+        "dep FFI"
+    } else {
+        "transitive FFI"
+    }
+}
+
+/// Formats a package's `std.Unsafe` status concisely for badges and Markdown.
+pub fn fmt_pkg_unsafe(p: PkgEntry) -> str {
+    match p.unsafe_status {
+        .None => {
+            if p.unsafe_basis == .SourceScan {
+                "0 std.Unsafe"
+            } else {
+                "no std.Unsafe (no FFI)"
+            }
+        }
+        .Used => "uses std.Unsafe"
+        .Unscanned => "std.Unsafe unscanned"
+    }
+}
+
+priv fn fmt_pkg_unsafe_long(p: PkgEntry) -> str {
+    match p.unsafe_status {
+        .None => {
+            if p.unsafe_basis == .SourceScan {
+                "none (source_scan: all non-test .blood files scanned)"
+            } else {
+                "none (manifest_no_ffi: disallowed without ffi by Decision D4)"
+            }
+        }
+        .Used => "used (source_scan: references std.Unsafe in non-test .blood)"
+        .Unscanned => {
+            if p.tier == .Std {
+                "unscanned (standard library; not all non-test .blood files scanned)"
+            } else if p.ffi_detail.direct {
+                "unscanned (declares ffi; not all non-test .blood files scanned)"
+            } else {
+                "unscanned (not all non-test .blood files scanned)"
+            }
+        }
+    }
+}
+
+priv fn sanitize_md_line(s: str) -> str {
+    let clean = collapse_ws(s)
+    if !clean.contains("```") && !clean.contains("~~~") {
+        return clean
+    }
+    let out = std.text.with_capacity(clean.len())
+    let len = clean.len()
+    let i: u64 = 0
+    while i < len {
+        let b = clean.byte(i)
+        if b == '`' && std.text.matches_at(clean, i, "```") {
+            while i < len && clean.byte(i) == '`' { i += 1 }
+            out.push("'''")
+            continue
+        }
+        if b == '~' && std.text.matches_at(clean, i, "~~~") {
+            while i < len && clean.byte(i) == '~' { i += 1 }
+            out.push("---")
+            continue
+        }
+        if b < 128 {
+            std.text.push_byte(mut out, b)
+            i += 1
+        } else {
+            let j = i + 1
+            while j < len && clean.byte(j) >= 128 { j += 1 }
+            out.push(clean[i..j])
+            i = j
+        }
+    }
+    out
+}
+
+priv fn sanitize_md_cell(s: str) -> str {
+    let line = sanitize_md_line(s)
+    if !line.contains("|") && !line.contains("\\") {
+        return line
+    }
+    let out = std.text.with_capacity(line.len() + 4)
+    let len = line.len()
+    let i: u64 = 0
+    while i < len {
+        let b = line.byte(i)
+        if b == '\\' {
+            out.push("\\\\")
+            i += 1
+        } else if b == '|' {
+            out.push("\\|")
+            i += 1
+        } else if b < 128 {
+            std.text.push_byte(mut out, b)
+            i += 1
+        } else {
+            let j = i + 1
+            while j < len && line.byte(j) >= 128 { j += 1 }
+            out.push(line[i..j])
+            i = j
+        }
+    }
+    out
+}
+
+priv fn sanitize_md_prose(s: str) -> str {
+    let line = sanitize_md_line(s)
+    if !line.starts_with("<") && !line.contains("<!--") {
+        return line
+    }
+    let out = std.text.with_capacity(line.len() + 4)
+    let len = line.len()
+    let i: u64 = 0
+    while i < len {
+        let b = line.byte(i)
+        if b == '<' && (i == 0 || std.text.matches_at(line, i, "<!--")) {
+            out.push("\\<")
+            i += 1
+        } else if b < 128 {
+            std.text.push_byte(mut out, b)
+            i += 1
+        } else {
+            let j = i + 1
+            while j < len && line.byte(j) >= 128 { j += 1 }
+            out.push(line[i..j])
+            i = j
+        }
+    }
+    out
+}
+
+priv fn wrap_md_code(clean: str) -> str {
+    if !clean.contains("`") {
+        return "`$clean`"
+    }
+    let out = std.text.with_capacity(clean.len() + 2)
+    out.push("`")
+    let len = clean.len()
+    let i: u64 = 0
+    while i < len {
+        let b = clean.byte(i)
+        if b == '`' {
+            out.push("'")
+            i += 1
+        } else if b < 128 {
+            std.text.push_byte(mut out, b)
+            i += 1
+        } else {
+            let j = i + 1
+            while j < len && clean.byte(j) >= 128 { j += 1 }
+            out.push(clean[i..j])
+            i = j
+        }
+    }
+    out.push("`")
+    out
+}
+
+priv fn md_code(s: str) -> str {
+    wrap_md_code(sanitize_md_line(s))
+}
+
+priv fn md_code_cell(s: str) -> str {
+    wrap_md_code(sanitize_md_cell(s))
+}
+
+priv fn safe_md_url(raw: str) -> str {
+    let u = safe_url(raw)
+    if u.contains("(") || u.contains(")") || u.contains(" ") || u.contains("|") {
+        "about:invalid"
+    } else {
+        u
+    }
+}
+
+priv fn fmt_caps_blood_list(caps: [str]) -> str {
+    let parts: Vec<str> = Vec.with_capacity(caps.len())
+    for c in caps {
+        parts.push(".$c")
+    }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+priv fn fmt_grant_snippet(g: PkgGrant) -> str {
+    let via_parts: Vec<str> = Vec.with_capacity(g.via.len())
+    for v in g.via {
+        via_parts.push(std.json.encode(v))
+    }
+    let fields: Vec<str> = ["via: [${std.text.join(via_parts, ", ")}]"]
+    if !g.caps.is_empty() {
+        fields.push("caps: ${fmt_caps_blood_list(g.caps.view_of())}")
+    }
+    if g.allow_ffi {
+        fields.push("allow_ffi: true")
+    }
+    if !g.allow_callbacks.is_empty() {
+        let cbs: Vec<str> = Vec.with_capacity(g.allow_callbacks.len())
+        for cb in g.allow_callbacks {
+            cbs.push(std.json.encode(cb))
+        }
+        fields.push("allow_callbacks: [${std.text.join(cbs, ", ")}]")
+    }
+    "Grant { ${std.text.join(fields, ", ")} }"
+}
+
+priv fn fmt_short_ref(r: str) -> str {
+    if (r.len() == 40 || r.len() == 64) && std.enc.is_lower_hex(r) {
+        r[0..12].clone()
+    } else {
+        r.clone()
+    }
+}
+
+/// Renders a single package's `curl`-able plain Markdown sheet (`docs_md_url`).
+///
+/// The `## Public API` fenced `blood` block contains one line per signature (optionally preceded
+/// by a `///` one-line doc comment), so `extract_md_api_signatures` round-trips it losslessly.
+pub fn render_pkg_md(p: PkgEntry, apis: [PkgApiItem], index: PkgIndex, site: SiteUrl) -> str {
+    let out = std.text.with_capacity(2048 + apis.len() * 120)
+    out.push("# ${sanitize_md_prose(p.id)}\n\n")
+    if !p.summary.is_empty() {
+        let sum = sanitize_md_prose(p.summary)
+        if sum.starts_with("#") || sum.starts_with(">") {
+            out.push("\\$sum\n\n")
+        } else {
+            out.push("$sum\n\n")
+        }
+    }
+    if p.unaudited_crypto {
+        out.push("> **Warning:** Early pre-alpha, unaudited cryptography/TLS. Do not use in production.\n\n")
+    }
+    let rel_tag_md = if index.core_release_tag.is_empty() {
+        "the latest release"
+    } else {
+        md_code(index.core_release_tag)
+    }
+    if p.availability == .Dev {
+        out.push("> **Note:** Present on ${md_code(index.core_repo)} `dev` only; not yet included in $rel_tag_md.\n\n")
+    }
+    if p.archived {
+        out.push("> **Note:** Upstream GitHub repository is archived.\n\n")
+    }
+
+    let tc = if p.toolchain.is_empty() {
+        "unpinned"
+    } else {
+        "${p.toolchain} (${p.toolchain_source.as_str()})"
+    }
+    let lic = p.license.clone() ?? "unspecified"
+    let tag = p.latest_tag.clone() ?? "none"
+    let ver = if p.version.is_empty() { "unspecified" } else { p.version.clone() }
+    let loc = if p.path.is_empty() { "(repo root)" } else { p.path.clone() }
+
+    out.push("| Field | Value |\n| --- | --- |\n")
+    out.push("| id | ${md_code_cell(p.id)} |\n")
+    out.push("| name | ${md_code_cell(p.name)} |\n")
+    out.push("| kind / tier | `${p.kind.as_str()}` / `${p.tier.as_str()}` |\n")
+    out.push("| availability / maturity | `${p.availability.as_str()}` / `${p.maturity.as_str()}` |\n")
+    if !p.category.is_empty() {
+        out.push("| category | ${sanitize_md_cell(p.category)} |\n")
+    }
+    if is_safe_https_url(p.repo_url) {
+        out.push("| repo | [${sanitize_md_cell(p.repo)}](${p.repo_url}) |\n")
+    } else {
+        out.push("| repo | ${sanitize_md_cell(p.repo)} (${md_code_cell(safe_md_url(p.repo_url))}) |\n")
+    }
+    out.push("| path | ${md_code_cell(loc)} |\n")
+    out.push("| ref / latest_tag | ${md_code_cell(p.git_ref)} / ${md_code_cell(tag)} |\n")
+    out.push("| commit | ${md_code_cell(p.commit)} |\n")
+    out.push("| version | ${md_code_cell(ver)} |\n")
+    out.push("| toolchain | ${md_code_cell(tc)} |\n")
+    if !p.entry.is_empty() {
+        out.push("| entry | ${md_code_cell(p.entry)} |\n")
+    }
+    out.push("| license | ${md_code_cell(lic)} |\n")
+    out.push("| stars / pushed_at | ${p.stars} / ${md_code_cell(p.pushed_at)} |\n")
+    out.push("| size | ${p.lines} lines, ${p.files} non-test `.blood` files |\n")
+    if p.repo_packages > 1 {
+        out.push("| repo_packages | ${p.repo_packages} (primary: `${if p.primary { "true" } else { "false" }}`) |\n")
+    }
+    if !p.topics.is_empty() {
+        out.push("| topics | ${sanitize_md_cell(std.text.join(p.topics, ", "))} |\n")
+    }
+    if !p.prebuilt_targets.is_empty() {
+        out.push("| prebuilt_targets | ${md_code_cell(std.text.join(p.prebuilt_targets, ", "))} |\n")
+    }
+
+    out.push("\n## Install\n\n")
+    if p.kind == .Std {
+        out.push("Built into the Blood standard library (no install step).\n\n")
+    } else if !p.install_cmd.is_empty() {
+        if p.availability == .Dev && p.tier == .Official {
+            if p.kind == .Lib {
+                let on_tc = if index.latest_toolchain.is_empty() {
+                    ""
+                } else {
+                    let v_tc = md_code("v${index.latest_toolchain}")
+                    " on $v_tc"
+                }
+                let add_cmd = md_code("blood pkg add ${p.name}")
+                out.push("Not yet in $rel_tag_md; pin the `dev` commit$on_tc (once released, $add_cmd):\n\n")
+            } else {
+                out.push("Not yet in $rel_tag_md; build from the pinned `dev` commit:\n\n")
+            }
+        }
+        out.push("```sh\n${sanitize_md_line(p.install_cmd)}\n```\n\n")
+    } else if p.kind == .Lib && p.commit.len() == 64 {
+        out.push("SHA-256 (64-hex) Git repository; `blood pkg add` in $rel_tag_md only supports 40-hex SHA-1 commits (logical spec: ${md_code(p.install.spec)}).\n\n")
+    } else {
+        out.push("No direct install command generated (inspect repository before installing).\n\n")
+    }
+
+    if !p.install.command_with_flags.is_empty() && p.install.command_with_flags != p.install_cmd {
+        out.push("With declared authority flags (review before approving):\n\n")
+        out.push("```sh\n${sanitize_md_line(p.install.command_with_flags)}\n```\n\n")
+    }
+    if !p.install.from_source.is_empty() && p.install.from_source != p.install_cmd {
+        out.push("Build from source:\n\n```sh\n${sanitize_md_line(p.install.from_source)}\n```\n\n")
+    }
+    if !p.install.release_url.is_empty() {
+        let rv = if p.install.release_version.is_empty() { "" } else { " (v${sanitize_md_prose(p.install.release_version)})" }
+        let rurl = if is_safe_https_url(p.install.release_url) {
+            p.install.release_url.clone()
+        } else {
+            safe_md_url(p.install.release_url)
+        }
+        out.push("- Release manifest$rv: $rurl\n")
+    }
+    if !p.install.blood_install.is_empty() {
+        let status = if p.install.blood_install_status.is_empty() { "planned" } else { p.install.blood_install_status.clone() }
+        out.push("- `blood install` (${md_code(status)}, not yet shipped in $rel_tag_md): ${md_code(p.install.blood_install)}\n")
+    }
+    if !p.install.inspect.is_empty() {
+        out.push("- Inspect locally: ${md_code(p.install.inspect)}\n")
+    }
+    if !p.install.spec.is_empty() {
+        out.push("- Logical spec: ${md_code(p.install.spec)} (locked by content hash in `package.lock`)\n")
+    }
+
+    out.push("\n## Authority and capabilities\n\n")
+    if p.tier == .Std {
+        out.push("- **caps:** `trust: .Std` (standard library; `caps_declared: false`; individual functions declare `needs { ... }`)\n")
+    } else if !p.caps_declared {
+        out.push("- **caps:** omitted (`caps_declared: false`; no local manifest ceiling under Model B; external deps remain default-deny)\n")
+    } else if p.caps.is_empty() {
+        out.push("- **caps:** `[]` (`caps_declared: true`; empty compile-time ceiling, **not** a security sandbox)\n")
+    } else {
+        out.push("- **caps:** ${md_code(fmt_caps_blood_list(p.caps.view_of()))} (`caps_declared: true`)\n")
+    }
+    if !p.test_caps.is_empty() {
+        out.push("- **test_caps:** ${md_code(fmt_caps_blood_list(p.test_caps.view_of()))}\n")
+    }
+    out.push("- **allow_ffi:** `${if p.allow_ffi { "true" } else { "false" }}` (${fmt_pkg_ffi(p)}; direct=`${if p.ffi_detail.direct { "true" } else { "false" }}`, dep=`${if p.ffi_detail.dep { "true" } else { "false" }}`, transitive=`${if p.ffi_detail.transitive { "true" } else { "false" }}`, native_code=`${if p.ffi_detail.native_code { "true" } else { "false" }}`)\n")
+    if !p.ffi_detail.c_sources.is_empty() {
+        out.push("- **c_sources:** ${md_code(std.text.join(p.ffi_detail.c_sources, ", "))}\n")
+    }
+    if !p.ffi_detail.libs.is_empty() {
+        out.push("- **libs:** ${md_code(std.text.join(p.ffi_detail.libs, ", "))}\n")
+    }
+    if !p.ffi_detail.frameworks.is_empty() {
+        out.push("- **frameworks:** ${md_code(std.text.join(p.ffi_detail.frameworks, ", "))}\n")
+    }
+    if !p.ffi_detail.symbols.is_empty() {
+        out.push("- **ffi symbols:** ${md_code(std.text.join(p.ffi_detail.symbols, ", "))}\n")
+    }
+    out.push("- **std.Unsafe:** ${fmt_pkg_unsafe_long(p)}\n")
+    out.push("\n> $PKG_AUTHORITY_NOTE\n")
+
+    if !p.deps.is_empty() {
+        out.push("\n## Dependencies (${p.deps.len()})\n\n")
+        for d in p.deps {
+            let extra: Vec<str> = []
+            if !d.source.is_empty() { extra.push(md_code(d.source)) }
+            if !d.caps.is_empty() { extra.push("caps: ${md_code(std.text.join(d.caps, ","))}") }
+            if d.allow_ffi { extra.push("allow_ffi") }
+            if !d.allow_callbacks.is_empty() { extra.push("callbacks: ${md_code(std.text.join(d.allow_callbacks, ","))}") }
+            let suffix = if extra.is_empty() { "" } else { " (${std.text.join(extra, "; ")})" }
+            out.push("- ${md_code(d.name)}$suffix\n")
+        }
+    }
+
+    if !p.transitive_grants.is_empty() {
+        out.push("\n## Transitive grants (${p.transitive_grants.len()})\n\n")
+        out.push("Add to your root `package.blood` or `workspace.blood` `grants: [...]` after reviewing:\n\n```blood\n")
+        for g in p.transitive_grants {
+            out.push("${sanitize_md_line(fmt_grant_snippet(g))}\n")
+        }
+        out.push("```\n")
+    }
+
+    out.push("\n## Public API\n\n")
+    if apis.is_empty() {
+        if p.api_count == 0 {
+            let inspect_cmd = if p.install.inspect.is_empty() { "blood map --docs" } else { p.install.inspect.clone() }
+            out.push("No public declarations extracted (inspect the repository or run ${md_code(inspect_cmd)} locally).\n")
+        } else {
+            out.push("${p.api_count} public declarations counted; none stored in this snapshot.\n")
+        }
+    } else {
+        if p.api_count > apis.len() {
+            out.push("Showing ${apis.len()} of ${p.api_count} extracted top-level `pub` declarations (source-scanned, compact form).\n\n")
+        } else {
+            out.push("${apis.len()} extracted top-level `pub` declarations (source-scanned, compact form).\n\n")
+        }
+        out.push("```blood\n")
+        for item in apis {
+            let sig = sanitize_md_line(item.sig)
+            if sig.is_empty() || sig.starts_with("//") { continue }
+            if !item.doc.is_empty() {
+                let doc = sanitize_md_line(item.doc)
+                if !doc.is_empty() {
+                    out.push("/// $doc\n")
+                }
+            }
+            out.push("$sig\n")
+        }
+        out.push("```\n")
+    }
+
+    let root = site.full
+    out.push("\n---\n")
+    out.push("Index: [$root/index.json]($root/index.json) · Catalog: [$root/packages/llms.txt]($root/packages/llms.txt) · Generated: ${md_code(index.generated_at)} (`$PKG_FORMAT`)\n")
+    out
+}
+
+/// Extracts the single-line `api_signatures` list from a Markdown document produced by `render_pkg_md`.
+pub fn extract_md_api_signatures(md: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let in_section = false
+    let in_fence = false
+    for raw in md.lines() {
+        let line = raw.trim()
+        if !in_section {
+            if line == "## Public API" {
+                in_section = true
+            }
+            continue
+        }
+        if !in_fence {
+            if line.starts_with("## ") {
+                break
+            }
+            if line == "```blood" {
+                in_fence = true
+            }
+            continue
+        }
+        if line == "```" {
+            break
+        }
+        if !line.is_empty() && !line.starts_with("//") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+priv fn push_catalog_line(mut out: str, p: PkgEntry, root: str) {
+    let raw_md_url = if p.docs_md_url.starts_with("/") {
+        "$root${p.docs_md_url}"
+    } else {
+        p.docs_md_url.clone()
+    }
+    let md_url = safe_md_url(raw_md_url)
+    let tc = if p.toolchain.is_empty() { "tc:unpinned" } else { "tc:${sanitize_md_prose(p.toolchain)}" }
+    let meta_parts: Vec<str> = [
+        p.kind.as_str(),
+        p.availability.as_str(),
+        fmt_pkg_caps(p),
+        fmt_pkg_ffi(p),
+        fmt_pkg_unsafe(p),
+        tc,
+    ]
+    if p.maturity == .Early { meta_parts.push("early") }
+    if p.unaudited_crypto { meta_parts.push("unaudited-crypto") }
+    if p.tier == .Community || p.tier == .Anomaly {
+        meta_parts.push("${p.stars}*")
+    }
+    let cmd = if p.kind == .Std {
+        "built-in"
+    } else if !p.install_cmd.is_empty() && p.install_cmd.len() <= 96 {
+        md_code(p.install_cmd)
+    } else if !p.install.spec.is_empty() {
+        md_code(p.install.spec)
+    } else {
+        sanitize_md_prose(fmt_short_ref(p.git_ref))
+    }
+    let desc = if p.summary.is_empty() { "" } else { " — ${sanitize_md_prose(p.summary)}" }
+    out.push("- [${sanitize_md_prose(p.id)}]($md_url) [${std.text.join(meta_parts, ", ")}] $cmd$desc\n")
+}
+
+/// Renders `/api/search?...&format=md` results as compact plain Markdown for agents.
+pub fn render_search_md(index: PkgIndex, q: PkgQuery, idxs: [u64]) -> str {
+    let total = idxs.len()
+    let start = std.num.min(q.offset, total)
+    let end = std.num.min(start.saturating_add(q.limit), total)
+    let out = std.text.with_capacity(512 + (end - start) * 180)
+    let title = if q.q.is_empty() { "Blood packages" } else { "Blood package search: ${sanitize_md_prose(q.q)}" }
+    out.push("# $title\n\n")
+    out.push("Showing ${end - start} of $total matches (offset=${q.offset}, limit=${q.limit}, latest_toolchain=${sanitize_md_prose(index.latest_toolchain)}, generated_at=${sanitize_md_prose(index.generated_at)}).\n\n")
+    out.push("> $PKG_AUTHORITY_NOTE\n\n")
+    if start == end {
+        out.push("No matching packages.\n")
+        return out
+    }
+    for i in start..end {
+        push_catalog_line(mut out, index.packages[idxs[i]], "")
+    }
+    out
+}
+
+priv fn push_catalog_section(mut dst: str, index: PkgIndex, origin: str, title: str, idxs: [u64], max_n: u64, primary_only: bool) {
+    if idxs.is_empty() { return }
+    dst.push("## $title\n\n")
+    let n: u64 = 0
+    for idx in idxs {
+        let p = index.packages[idx]
+        if primary_only && !p.primary { continue }
+        if n >= max_n { break }
+        push_catalog_line(mut dst, p, origin)
+        n += 1
+    }
+    std.text.push_byte(mut dst, '\n')
+}
+
+/// Renders `(packages/llms.txt, packages/llms-full.txt)` for `index` and `site`.
+pub fn render_pkg_llms(index: PkgIndex, site: SiteUrl) -> (str, str) {
+    let root = site.full
+    let origin = site.origin
+    let c = index.counts
+    let header = "# Blood Package Directory\n\n"
+    header.push("> GitHub-backed, agent-first directory of Blood packages (no central registry). ")
+    header.push("${fmt_u64(c.total)} indexed entries (${fmt_u64(c.primary)} primary) across ${fmt_u64(c.repos)} public repos: ")
+    header.push("${fmt_u64(c.std_count)} std, ${fmt_u64(c.official)} official (pkg/* + apps/*), ${fmt_u64(c.anomaly)} other Anomaly, ${fmt_u64(c.community)} community. ")
+    header.push("Latest toolchain: ${md_code(index.latest_toolchain)} (${md_code(index.core_release_tag)}). Generated ${md_code(index.generated_at)}.\n\n")
+    header.push("> **Authority note:** $PKG_AUTHORITY_NOTE\n\n")
+    header.push("> **std.Unsafe note:** $PKG_UNSAFE_NOTE\n\n")
+    let rel_tag_md = if index.core_release_tag.is_empty() {
+        "the latest release"
+    } else {
+        md_code(index.core_release_tag)
+    }
+    header.push("> **CLI note:** `blood install` is planned and **not** yet shipped in $rel_tag_md; use `install_cmd` for what works today. Official packages marked `dev` exist on ${md_code(index.core_repo)} `dev` only.\n\n")
+
+    let endpoints = "## Endpoints (no JS, `$PKG_FORMAT`, `schema_version: $PKG_SCHEMA_VERSION`)\n\n"
+    endpoints.push("- [Full JSON index]($root/index.json) (also `$root/data/packages.json`; `ETag` / `If-None-Match` cacheable)\n")
+    endpoints.push("- [Full Markdown catalog]($root/packages/llms-full.txt) (every indexed package, one line each)\n")
+    endpoints.push("- Per-package Markdown: follow each entry's `docs_md_url` (e.g. `$root/packages/http.md`, `$root/packages/std.json.md`, `$root/packages/apps/bgrep.md`, `$root/packages/github/owner/repo.md`). Includes install commands, caps/FFI/grants, and compact `pub` API signatures.\n")
+    endpoints.push("- Live search (`blood-watch serve`): `GET $root/api/search?q=&kind=lib|cli|std&tier=std|official|anomaly|community&official=1&no_ffi=1&pure=1&max_caps=Fs,Net&zero_unsafe=1&toolchain=0.0.22|latest&category=&tagged=1&members=0|1&sort=relevance|stars|updated|name|lines&limit=20&offset=0&format=json|md`\n")
+    endpoints.push("- Live info (`blood-watch serve`): `GET $root/api/info?id=<id>` (returns `{ ok, schema_version, generated_at, package, api_signatures, docs_md_url }`; also supports `format=md` and `Accept: text/markdown`)\n")
+    endpoints.push("- Content negotiation (`blood-watch serve`): send `Accept: text/markdown` on `$root/`, `$root/packages/`, `$root/packages/<pkg>`, `$root/packages/apps/<tool>`, and `$root/packages/github/<owner>/<repo>`, or fetch `$root/<pkg>.md` and `$root/github/<owner>/<repo>.md` directly.\n")
+    endpoints.push("- Filter rules: `pure=1` requires `caps_declared && caps == [] && !allow_ffi` (cannot combine with `max_caps`). `max_caps` requires `caps_declared == true`. `official=1` matches `std` and `official`. `members` defaults to `0` when `q` is empty and `1` when `q` is non-empty.\n")
+    endpoints.push("- [Web directory]($root/packages/) · [Blood Watch]($root/)\n\n")
+
+    let short = std.text.with_capacity(65_536)
+    short.push(header)
+    short.push(endpoints)
+
+    let full = std.text.with_capacity(65_536 + index.packages.len() * 180)
+    full.push(header)
+    full.push(endpoints)
+
+    let std_idxs: Vec<u64> = []
+    let off_lib_idxs: Vec<u64> = []
+    let off_cli_idxs: Vec<u64> = []
+    let anom_idxs: Vec<u64> = []
+    let comm_idxs: Vec<u64> = []
+    for i in 0..index.packages.len() {
+        let p = index.packages[i]
+        match p.tier {
+            .Std => std_idxs.push(i)
+            .Official => if p.kind == .Cli { off_cli_idxs.push(i) } else { off_lib_idxs.push(i) }
+            .Anomaly => anom_idxs.push(i)
+            .Community => comm_idxs.push(i)
+        }
+    }
+
+    // Sort community by stars desc then id for the compact highlight list.
+    let comm_top = comm_idxs.clone()
+    comm_top.sort_by { a, b =>
+        let pa = index.packages[a]
+        let pb = index.packages[b]
+        if pa.stars > pb.stars { .Less }
+        else if pa.stars < pb.stars { .Greater }
+        else { std.text.cmp(pa.id, pb.id) }
+    }
+
+    push_catalog_section(mut short, index, origin, "Standard library (${std_idxs.len()})", std_idxs.view_of(), std_idxs.len(), false)
+    push_catalog_section(mut short, index, origin, "Official packages: pkg/* (${off_lib_idxs.len()})", off_lib_idxs.view_of(), off_lib_idxs.len(), false)
+    push_catalog_section(mut short, index, origin, "Official CLI tools: apps/* (${off_cli_idxs.len()})", off_cli_idxs.view_of(), off_cli_idxs.len(), false)
+    push_catalog_section(mut short, index, origin, "Other public Anomaly repos (primary)", anom_idxs.view_of(), 60, true)
+    push_catalog_section(mut short, index, origin, "Top community packages by stars (see llms-full.txt or index.json for all ${comm_idxs.len()})", comm_top.view_of(), 80, true)
+
+    push_catalog_section(mut full, index, origin, "Standard library (${std_idxs.len()})", std_idxs.view_of(), std_idxs.len(), false)
+    push_catalog_section(mut full, index, origin, "Official packages: pkg/* (${off_lib_idxs.len()})", off_lib_idxs.view_of(), off_lib_idxs.len(), false)
+    push_catalog_section(mut full, index, origin, "Official CLI tools: apps/* (${off_cli_idxs.len()})", off_cli_idxs.view_of(), off_cli_idxs.len(), false)
+    push_catalog_section(mut full, index, origin, "Other public Anomaly packages (${anom_idxs.len()})", anom_idxs.view_of(), anom_idxs.len(), false)
+    push_catalog_section(mut full, index, origin, "Community packages (${comm_idxs.len()})", comm_top.view_of(), comm_top.len(), false)
+
+    (short, full)
+}

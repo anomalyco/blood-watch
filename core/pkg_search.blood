@@ -1,0 +1,717 @@
+namespace core
+
+/// Parsed search/filter query shared by `/api/search` and the `/packages/` WASM client.
+@derive(Eq, std.Show)
+pub struct PkgQuery {
+    pub q: str = ""
+    pub kind: Option<PkgKind> = .None
+    pub tier: Option<PkgTier> = .None
+    pub official: bool = false
+    pub no_ffi: bool = false
+    pub pure: bool = false
+    pub max_caps: Option<Vec<str>> = .None
+    pub zero_unsafe: bool = false
+    pub toolchain: str = ""
+    pub category: str = ""
+    pub tagged: bool = false
+    /// `.None` = primary-only on empty `q`, all indexed members when `q` is non-empty.
+    pub members: Option<bool> = .None
+    pub sort: PkgSort = .Relevance
+    pub limit: u64 = PKG_API_DEFAULT_LIMIT
+    pub offset: u64 = 0
+    /// `""` (auto from `Accept`), `"json"`, or `"md"`.
+    pub format: str = ""
+}
+
+/// Validation failure returned by `parse_pkg_query` when `strict` is `true`.
+@derive(Eq, std.Show)
+pub struct PkgQueryError {
+    pub code: str
+    pub message: str
+}
+
+priv fn parse_bool_param(val: str) -> Option<bool> {
+    match std.text.ascii_lower_str(val.trim()) {
+        "1" => .Some(true)
+        "true" => .Some(true)
+        "yes" => .Some(true)
+        "0" => .Some(false)
+        "false" => .Some(false)
+        "no" => .Some(false)
+        _ => .None
+    }
+}
+
+priv fn normalize_toolchain_filter(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() { return "" }
+    if std.text.ascii_lower_str(t) == "latest" { return "latest" }
+    if (t.starts_with("v") || t.starts_with("V")) && t.len() > 1 && t.byte(1) >= '0' && t.byte(1) <= '9' {
+        t[1..t.len()].clone()
+    } else {
+        t.clone()
+    }
+}
+
+priv fn parse_max_caps(raw: str, strict: bool) -> Result<Option<Vec<str>>, PkgQueryError> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .Ok(.None)
+    }
+    if std.text.ascii_lower_str(t) == "none" {
+        return .Ok(.Some([]))
+    }
+    let out: Vec<str> = []
+    for part in t.split(",") {
+        let item = part.trim()
+        if item.is_empty() {
+            if strict {
+                return .Err(bad_param("empty capability in max_caps (expected one of ${std.text.join(all_caps(), ", ")}, or none)"))
+            }
+            continue
+        }
+        if canonical_cap(item) is .Some(c) {
+            out.push(c)
+        } else if strict {
+            return .Err(bad_param("unknown capability in max_caps: '$item' (expected one of ${std.text.join(all_caps(), ", ")}, or none)"))
+        } else {
+            return .Ok(.None)
+        }
+    }
+    if out.is_empty() {
+        .Ok(.None)
+    } else {
+        .Ok(.Some(sort_dedup_strs(move out)))
+    }
+}
+
+priv fn bad_param(msg: str) -> PkgQueryError {
+    PkgQueryError { code: "invalid_param", message: msg.clone() }
+}
+
+/// Parses URL query pairs into a `PkgQuery`.
+///
+/// When `strict` is `true` (used by `/api/search`), invalid enum/boolean/integer/cap values and
+/// combining `pure=1` with `max_caps` return `.Err`. When `false` (browser URL), invalid values are ignored.
+pub fn parse_pkg_query(pairs: [(str, str)], strict: bool) -> Result<PkgQuery, PkgQueryError> {
+    let q = PkgQuery {}
+    for kv in pairs {
+        let k = kv.0
+        let v = kv.1
+        match k {
+            "q" => { q.q = v.trim().clone() }
+            "kind" => {
+                let tv = std.text.ascii_lower_str(v.trim())
+                if tv.is_empty() || tv == "all" {
+                    q.kind = .None
+                } else if parse_pkg_kind(tv) is .Some(pk) {
+                    q.kind = .Some(pk)
+                } else if strict {
+                    return .Err(bad_param("invalid kind: '$v' (expected lib, cli, or std)"))
+                }
+            }
+            "tier" => {
+                let tv = std.text.ascii_lower_str(v.trim())
+                if tv.is_empty() || tv == "all" {
+                    q.tier = .None
+                } else if parse_pkg_tier(tv) is .Some(pt) {
+                    q.tier = .Some(pt)
+                } else if strict {
+                    return .Err(bad_param("invalid tier: '$v' (expected std, official, anomaly, or community)"))
+                }
+            }
+            "official" => {
+                if v.trim().is_empty() {
+                    q.official = false
+                } else if parse_bool_param(v) is .Some(b) {
+                    q.official = b
+                } else if strict {
+                    return .Err(bad_param("invalid official flag: '$v' (expected 0 or 1)"))
+                }
+            }
+            "no_ffi" => {
+                if v.trim().is_empty() {
+                    q.no_ffi = false
+                } else if parse_bool_param(v) is .Some(b) {
+                    q.no_ffi = b
+                } else if strict {
+                    return .Err(bad_param("invalid no_ffi flag: '$v' (expected 0 or 1)"))
+                }
+            }
+            "pure" => {
+                if v.trim().is_empty() {
+                    q.pure = false
+                } else if parse_bool_param(v) is .Some(b) {
+                    q.pure = b
+                } else if strict {
+                    return .Err(bad_param("invalid pure flag: '$v' (expected 0 or 1)"))
+                }
+            }
+            "max_caps" => {
+                match parse_max_caps(v, strict) {
+                    .Ok(caps) => q.max_caps = caps
+                    .Err(e) => return .Err(e)
+                }
+            }
+            "zero_unsafe" => {
+                if v.trim().is_empty() {
+                    q.zero_unsafe = false
+                } else if parse_bool_param(v) is .Some(b) {
+                    q.zero_unsafe = b
+                } else if strict {
+                    return .Err(bad_param("invalid zero_unsafe flag: '$v' (expected 0 or 1)"))
+                }
+            }
+            "toolchain" => { q.toolchain = normalize_toolchain_filter(v) }
+            "category" => {
+                let tv = v.trim()
+                q.category = if tv == "all" { "" } else { tv.clone() }
+            }
+            "tagged" => {
+                if v.trim().is_empty() {
+                    q.tagged = false
+                } else if parse_bool_param(v) is .Some(b) {
+                    q.tagged = b
+                } else if strict {
+                    return .Err(bad_param("invalid tagged flag: '$v' (expected 0 or 1)"))
+                }
+            }
+            "members" => {
+                if v.trim().is_empty() {
+                    q.members = .None
+                } else if parse_bool_param(v) is .Some(b) {
+                    q.members = .Some(b)
+                } else if strict {
+                    return .Err(bad_param("invalid members flag: '$v' (expected 0 or 1)"))
+                }
+            }
+            "sort" => {
+                let tv = std.text.ascii_lower_str(v.trim())
+                if tv.is_empty() {
+                    q.sort = .Relevance
+                } else if parse_pkg_sort(tv) is .Some(ps) {
+                    q.sort = ps
+                } else if strict {
+                    return .Err(bad_param("invalid sort: '$v' (expected relevance, stars, updated, name, or lines)"))
+                }
+            }
+            "limit" => {
+                let tv = v.trim()
+                if !tv.is_empty() {
+                    if parse_u64_ascii(tv) is .Some(n) {
+                        q.limit = std.num.min(n, PKG_API_MAX_LIMIT)
+                    } else if strict {
+                        return .Err(bad_param("invalid limit: '$v' (expected non-negative integer)"))
+                    }
+                }
+            }
+            "offset" => {
+                let tv = v.trim()
+                if !tv.is_empty() {
+                    if parse_u64_ascii(tv) is .Some(n) {
+                        q.offset = n
+                    } else if strict {
+                        return .Err(bad_param("invalid offset: '$v' (expected non-negative integer)"))
+                    }
+                }
+            }
+            "format" => {
+                let tv = std.text.ascii_lower_str(v.trim())
+                if tv.is_empty() || tv == "json" || tv == "md" {
+                    q.format = tv
+                } else if tv == "markdown" {
+                    q.format = "md"
+                } else if strict {
+                    return .Err(bad_param("invalid format: '$v' (expected json or md)"))
+                }
+            }
+            _ => {
+                if strict {
+                    return .Err(bad_param("unknown query parameter: '$k'"))
+                }
+            }
+        }
+    }
+    if q.pure && q.max_caps.is_some() {
+        if strict {
+            return .Err(bad_param("cannot combine pure=1 with max_caps"))
+        }
+        q.max_caps = .None
+    }
+    .Ok(q)
+}
+
+/// Encodes active browser-visible filter fields of `q` into a URL query string (without leading `?`).
+pub fn encode_pkg_query(q: PkgQuery) -> str {
+    let pairs: Vec<(str, str)> = []
+    if !q.q.is_empty() { pairs.push(("q", q.q.clone())) }
+    if q.tier is .Some(t) { pairs.push(("tier", t.as_str())) }
+    if q.kind is .Some(k) { pairs.push(("kind", k.as_str())) }
+    if q.official { pairs.push(("official", "1")) }
+    if q.no_ffi { pairs.push(("no_ffi", "1")) }
+    if q.pure { pairs.push(("pure", "1")) }
+    if q.max_caps is .Some(cs) {
+        pairs.push(("max_caps", if cs.is_empty() { "none" } else { std.text.join(cs, ",") }))
+    }
+    if q.zero_unsafe { pairs.push(("zero_unsafe", "1")) }
+    if !q.toolchain.is_empty() { pairs.push(("toolchain", q.toolchain.clone())) }
+    if !q.category.is_empty() { pairs.push(("category", q.category.clone())) }
+    if q.tagged { pairs.push(("tagged", "1")) }
+    if q.members is .Some(m) { pairs.push(("members", if m { "1" } else { "0" })) }
+    if q.sort != .Relevance { pairs.push(("sort", q.sort.as_str())) }
+    encode_query(pairs.view_of())
+}
+
+priv fn split_query_tokens(raw: str) -> Vec<str> {
+    let low = std.text.ascii_lower_str(raw)
+    let out: Vec<str> = []
+    let len = low.len()
+    let i: u64 = 0
+    while i < len {
+        while i < len && std.text.is_ascii_space(low.byte(i)) { i += 1 }
+        let start = i
+        while i < len && !std.text.is_ascii_space(low.byte(i)) { i += 1 }
+        if i > start {
+            out.push(low[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn caps_subset(have: [str], allowed: [str]) -> bool {
+    for c in have {
+        let ok = for a in allowed {
+            if c == a { break true }
+        } else {
+            false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn star_boost(stars: u64) -> u64 {
+    let n = stars
+    let bits: u64 = 0
+    while n > 0 && bits < 12 {
+        bits += 1
+        n = n >> 1
+    }
+    bits * 5
+}
+
+priv fn repo_tail(repo: str) -> str {
+    let slash = repo.find("/") ?? repo.len()
+    if slash + 1 < repo.len() { repo[(slash + 1)..repo.len()].clone() } else { repo.clone() }
+}
+
+priv struct SearchFields {
+    id: str
+    name: str
+    repo: str
+    tail: str
+    path: str
+    category: str
+    summary: str
+}
+
+priv fn score_token(tok: str, f: SearchFields, topics: [str]) -> u64 {
+    let best: u64 = 0
+    if f.id == tok || f.name == tok {
+        best = 1000
+    } else if f.tail == tok {
+        best = 500
+    } else if f.name.starts_with(tok) || f.id.starts_with(tok) {
+        best = 400
+    } else if f.name.contains(tok) {
+        best = 220
+    } else if f.id.contains(tok) || f.tail.contains(tok) {
+        best = 180
+    }
+    for tp in topics {
+        let tl = std.text.ascii_lower_str(tp)
+        if tl == tok && best < 160 {
+            best = 160
+        } else if tl.contains(tok) && best < 90 {
+            best = 90
+        }
+    }
+    if best < 110 && !f.category.is_empty() && f.category.contains(tok) {
+        best = 110
+    }
+    if best < 80 && (f.repo.contains(tok) || (!f.path.is_empty() && f.path.contains(tok))) {
+        best = 80
+    }
+    if best < 45 && !f.summary.is_empty() && f.summary.contains(tok) {
+        best = 45
+    }
+    best
+}
+
+priv fn browse_bucket(p: PkgEntry) -> u64 {
+    match p.tier {
+        .Std => if p.id == "std" { 0 } else { 3 }
+        .Official => if p.kind == .Lib { 1 } else { 2 }
+        .Anomaly => 4
+        .Community => 5
+    }
+}
+
+priv fn cmp_u64_desc(a: u64, b: u64) -> Ordering {
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}
+
+priv fn cmp_u64_asc(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn matches_filters(p: PkgEntry, q: PkgQuery, want_tc: str, cat_l: str, include_members: bool) -> bool {
+    if !include_members && !p.primary { return false }
+    if q.kind is .Some(k) && p.kind != k { return false }
+    if q.tier is .Some(t) && p.tier != t { return false }
+    if q.official && p.tier != .Std && p.tier != .Official { return false }
+    if q.no_ffi && p.allow_ffi { return false }
+    if q.pure && !p.is_pure() { return false }
+    if q.max_caps is .Some(allowed) {
+        // Model B: omitted `caps` is NOT `caps: []`.
+        if !p.caps_declared || !caps_subset(p.caps.view_of(), allowed.view_of()) {
+            return false
+        }
+    }
+    if q.zero_unsafe && p.unsafe_status != .None { return false }
+    if !want_tc.is_empty() && p.toolchain != want_tc { return false }
+    if !cat_l.is_empty() && std.text.ascii_lower_str(p.category) != cat_l { return false }
+    if q.tagged && !p.is_tagged() { return false }
+    true
+}
+
+/// Filters and ranks `index.packages` according to `q`, returning matching indices (unpaginated).
+pub fn search_packages(index: PkgIndex, q: PkgQuery) -> Vec<u64> {
+    let tokens = split_query_tokens(q.q)
+    let has_q = !tokens.is_empty()
+    let include_members = q.members ?? has_q
+    if q.toolchain == "latest" && index.latest_toolchain.is_empty() {
+        return []
+    }
+    let want_tc = if q.toolchain == "latest" { index.latest_toolchain.clone() } else { q.toolchain.clone() }
+    let cat_l = std.text.ascii_lower_str(q.category)
+
+    let hits: Vec<(u64, u64)> = []
+    for i in 0..index.packages.len() {
+        let p = index.packages[i]
+        if !matches_filters(p, q, want_tc, cat_l, include_members) {
+            continue
+        }
+        if !has_q {
+            hits.push((i, 0))
+            continue
+        }
+        let repo_l = std.text.ascii_lower_str(p.repo)
+        let tail_l = repo_tail(repo_l)
+        let sf = SearchFields {
+            id: std.text.ascii_lower_str(p.id),
+            name: std.text.ascii_lower_str(p.name),
+            repo: repo_l,
+            tail: tail_l,
+            path: std.text.ascii_lower_str(p.path),
+            category: std.text.ascii_lower_str(p.category),
+            summary: std.text.ascii_lower_str(p.summary),
+        }
+        let total: u64 = 0
+        let all_ok = for tok in tokens {
+            let sc = score_token(tok, sf, p.topics.view_of())
+            if sc == 0 { break false }
+            total += sc
+        } else {
+            true
+        }
+        if !all_ok { continue }
+        match p.tier {
+            .Official => total += 130
+            .Std => total += 120
+            .Anomaly => total += 60
+            .Community => {}
+        }
+        if p.primary { total += 30 }
+        if p.is_tagged() { total += 20 }
+        if p.toolchain_current { total += 10 }
+        if !p.archived { total += 15 }
+        total += star_boost(p.stars)
+        hits.push((i, total))
+    }
+
+    hits.sort_by { a, b =>
+        let pa = index.packages[a.0]
+        let pb = index.packages[b.0]
+        let ord: Ordering = match q.sort {
+            .Relevance => {
+                if has_q {
+                    let s = cmp_u64_desc(a.1, b.1)
+                    if s != .Equal { s } else {
+                        let st = cmp_u64_desc(pa.stars, pb.stars)
+                        if st != .Equal { st } else { std.text.cmp(pa.id, pb.id) }
+                    }
+                } else {
+                    let ba = browse_bucket(pa)
+                    let bb = browse_bucket(pb)
+                    let bo = cmp_u64_asc(ba, bb)
+                    if bo != .Equal {
+                        bo
+                    } else if ba <= 3 {
+                        // Official & std: released before dev/source, then alphabetical by id.
+                        let ra: u64 = if pa.availability == .Builtin || pa.availability == .Released { 0 } else { 1 }
+                        let rb: u64 = if pb.availability == .Builtin || pb.availability == .Released { 0 } else { 1 }
+                        let ro = cmp_u64_asc(ra, rb)
+                        if ro != .Equal { ro } else { std.text.cmp(pa.id, pb.id) }
+                    } else {
+                        let st = cmp_u64_desc(pa.stars, pb.stars)
+                        if st != .Equal { st } else {
+                            let ta: u64 = if pa.is_tagged() { 0 } else { 1 }
+                            let tb: u64 = if pb.is_tagged() { 0 } else { 1 }
+                            let to = cmp_u64_asc(ta, tb)
+                            if to != .Equal { to } else {
+                                let pu = std.text.cmp(pb.pushed_at, pa.pushed_at)
+                                if pu != .Equal { pu } else { std.text.cmp(pa.id, pb.id) }
+                            }
+                        }
+                    }
+                }
+            }
+            .Stars => {
+                let st = cmp_u64_desc(pa.stars, pb.stars)
+                if st != .Equal { st } else { std.text.cmp(pa.id, pb.id) }
+            }
+            .Updated => {
+                let pu = std.text.cmp(pb.pushed_at, pa.pushed_at)
+                if pu != .Equal { pu } else { std.text.cmp(pa.id, pb.id) }
+            }
+            .Name => {
+                let nm = std.text.cmp(std.text.ascii_lower_str(pa.name), std.text.ascii_lower_str(pb.name))
+                if nm != .Equal { nm } else { std.text.cmp(pa.id, pb.id) }
+            }
+            .Lines => {
+                let ln = cmp_u64_desc(pa.lines, pb.lines)
+                if ln != .Equal { ln } else { std.text.cmp(pa.id, pb.id) }
+            }
+        }
+        ord
+    }
+
+    let out: Vec<u64> = Vec.with_capacity(hits.len())
+    for h in hits {
+        out.push(h.0)
+    }
+    out
+}
+
+/// Builds a paginated `PkgSearchResponse` for `/api/search`.
+pub fn build_search_response(index: PkgIndex, q: PkgQuery, idxs: [u64]) -> PkgSearchResponse {
+    let total = idxs.len()
+    let start = std.num.min(q.offset, total)
+    let end = std.num.min(start.saturating_add(q.limit), total)
+    let results: Vec<PkgEntry> = Vec.with_capacity(end - start)
+    for i in start..end {
+        results.push(index.packages[idxs[i]].clone())
+    }
+    PkgSearchResponse {
+        ok: true,
+        schema_version: PKG_SCHEMA_VERSION,
+        generated_at: index.generated_at.clone(),
+        latest_toolchain: index.latest_toolchain.clone(),
+        query: q.q.clone(),
+        total,
+        offset: q.offset,
+        limit: q.limit,
+        authority_note: PKG_AUTHORITY_NOTE,
+        results,
+    }
+}
+
+/// Strips an `@ref` suffix before any `#sub` fragment (e.g. `github:owner/repo@v1.0.0#sub` -> `github:owner/repo#sub`).
+pub fn strip_github_ref(s: str) -> str {
+    let hash = s.find("#") ?? s.len()
+    let head = s[0..hash]
+    let tail = if hash < s.len() { s[hash..s.len()] } else { "" }
+    let at = head.find("@") ?? head.len()
+    if at < head.len() {
+        "${head[0..at]}$tail"
+    } else {
+        s.clone()
+    }
+}
+
+priv fn find_id_ci(packages: [PkgEntry], want_lower: str) -> Option<u64> {
+    for i in 0..packages.len() {
+        if std.text.ascii_lower_str(packages[i].id) == want_lower {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Resolves a user/agent-supplied package identifier to an index into `index.packages`.
+///
+/// Strips at most one trailing `.md`, then tries exact `id`, case-insensitive `id`,
+/// `github:<owner>/<repo>` (stripping `@ref`, and falling back to a unique `primary` member for
+/// workspace-only repos), `apps/<id>`, `std.<id>`, and finally a unique `name` match among
+/// `std`/`official` only (community/anomaly packages must be qualified with `owner/repo`).
+pub fn resolve_pkg_id(index: PkgIndex, raw_id: str) -> Option<u64> {
+    let trimmed = raw_id.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let clean = if trimmed.ends_with(".md") && trimmed.len() > 3 {
+        trimmed[0..(trimmed.len() - 3)].clone()
+    } else {
+        trimmed.clone()
+    }
+    let pkgs = index.packages.view_of()
+    for i in 0..pkgs.len() {
+        if pkgs[i].id == clean {
+            return .Some(i)
+        }
+    }
+    let low = std.text.ascii_lower_str(clean)
+    if find_id_ci(pkgs, low) is .Some(i) {
+        return .Some(i)
+    }
+    let gh_cand = if low.starts_with("github:") {
+        strip_github_ref(low)
+    } else if low.starts_with("github/") {
+        let rest = low[7..low.len()]
+        let s1 = rest.find("/") ?? rest.len()
+        if s1 < rest.len() {
+            let after = rest[(s1 + 1)..rest.len()]
+            let s2 = after.find("/") ?? after.len()
+            if s2 < after.len() {
+                "github:${rest[0..s1]}/${after[0..s2]}#${after[(s2 + 1)..after.len()]}"
+            } else {
+                "github:$rest"
+            }
+        } else {
+            ""
+        }
+    } else if low.contains("/") && !low.starts_with("apps/") {
+        strip_github_ref("github:$low")
+    } else {
+        ""
+    }
+    if !gh_cand.is_empty() {
+        if find_id_ci(pkgs, gh_cand) is .Some(i) {
+            return .Some(i)
+        }
+        // Workspace-only repo with no root package.blood: return its primary member only when unique.
+        if !gh_cand.contains("#") && gh_cand.starts_with("github:") {
+            let repo_l = gh_cand[7..gh_cand.len()]
+            let hit: Option<u64> = .None
+            let count: u64 = 0
+            for i in 0..pkgs.len() {
+                if pkgs[i].primary && std.text.ascii_lower_str(pkgs[i].repo) == repo_l {
+                    hit = .Some(i)
+                    count += 1
+                }
+            }
+            if count == 1 {
+                return hit
+            }
+        }
+    }
+    if !low.contains("/") && !low.starts_with("github:") {
+        if find_id_ci(pkgs, "apps/$low") is .Some(i) {
+            return .Some(i)
+        }
+        if !low.starts_with("std.") {
+            if find_id_ci(pkgs, "std.$low") is .Some(i) {
+                return .Some(i)
+            }
+        }
+    }
+    // Unique bare-name match among std/official only (no unscoped community fallback).
+    let off_hit: Option<u64> = .None
+    let off_count: u64 = 0
+    for i in 0..pkgs.len() {
+        if (pkgs[i].tier == .Std || pkgs[i].tier == .Official) && std.text.ascii_lower_str(pkgs[i].name) == low {
+            off_hit = .Some(i)
+            off_count += 1
+        }
+    }
+    if off_count == 1 { off_hit } else { .None }
+}
+
+priv fn parse_q_milli(raw: str) -> u64 {
+    let s = raw.trim()
+    if s.is_empty() { return 0 }
+    let dot = s.find(".") ?? s.len()
+    let whole_s = s[0..dot]
+    let .Some(whole) = parse_u64_ascii(whole_s) else { return 0 }
+    if whole >= 1 {
+        if whole == 1 && dot < s.len() {
+            let frac = s[(dot + 1)..s.len()]
+            for i in 0..frac.len() {
+                if frac.byte(i) != '0' { return 0 }
+            }
+            return 1000
+        }
+        return if whole == 1 { 1000 } else { 0 }
+    }
+    if dot >= s.len() { return 0 }
+    let frac = s[(dot + 1)..s.len()]
+    let acc: u64 = 0
+    let scale: u64 = 100
+    for i in 0..frac.len() {
+        let b = frac.byte(i)
+        if b < '0' || b > '9' { return 0 }
+        if i < 3 {
+            acc += (b - '0').to_u64() * scale
+            scale = scale / 10
+        }
+    }
+    acc
+}
+
+priv fn accept_media_qs(accept: str) -> (u64, u64, u64) {
+    if accept.is_empty() {
+        return (0, 0, 0)
+    }
+    let md_q: u64 = 0
+    let html_q: u64 = 0
+    let json_q: u64 = 0
+    for item in accept.split(",") {
+        let part = item.trim()
+        if part.is_empty() { continue }
+        let semi = part.find(";") ?? part.len()
+        let media = std.text.ascii_lower_str(part[0..semi].trim())
+        if media != "text/markdown" && media != "text/html" && media != "application/json" {
+            continue
+        }
+        let qv: u64 = 1000
+        if semi < part.len() {
+            let params = part[(semi + 1)..part.len()].clone()
+            for pr in params.split(";") {
+                let pt = pr.trim()
+                let eq = pt.find("=") ?? pt.len()
+                if eq < pt.len() && std.text.ascii_lower_str(pt[0..eq].trim()) == "q" {
+                    qv = parse_q_milli(pt[(eq + 1)..pt.len()])
+                }
+            }
+        }
+        if media == "text/markdown" && qv > md_q { md_q = qv }
+        if media == "text/html" && qv > html_q { html_q = qv }
+        if media == "application/json" && qv > json_q { json_q = qv }
+    }
+    (md_q, html_q, json_q)
+}
+
+/// Returns `true` when an HTTP `Accept` header explicitly requests `text/markdown` at least as
+/// strongly as `text/html` (ignoring `*/*` and `text/*` wildcards).
+pub fn accepts_markdown(accept: str) -> bool {
+    let (md_q, html_q, _) = accept_media_qs(accept)
+    md_q > 0 && md_q >= html_q
+}
+
+/// Returns `true` when an HTTP `Accept` header explicitly prefers `text/markdown` strictly over
+/// `application/json` and at least as strongly as `text/html` (ignoring wildcards).
+pub fn accepts_markdown_over_json(accept: str) -> bool {
+    let (md_q, html_q, json_q) = accept_media_qs(accept)
+    md_q > 0 && md_q > json_q && md_q >= html_q
+}

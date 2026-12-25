@@ -1,0 +1,830 @@
+namespace cmd
+
+// ---------------------------------------------------------------------------
+// Filtering, `std` module grouping, install commands, transitive authority
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when a repo shares strictly more than 70% of its lines with Anomaly (mirror).
+pub fn is_mirror_repo(r: core.RepoEntry) -> bool {
+    r.group == .Community && r.lines > 0 && r.shared_with_anomaly * 10 > r.lines * 7
+}
+
+priv fn is_excluded_pkg_seg(d: str) -> bool {
+    is_ignored_dir(d) || is_vendor_dir(d) || is_test_dir(d) ||
+        d == "example" || d == "examples" || d == "fixture" || d == "fixtures" ||
+        d == "bench" || d == "benches" || d == "benchmark" || d == "benchmarks" ||
+        d == "oracle" || d == "oracles" || d == "export_tests" || d == "refusals" ||
+        d == "testdata" || d == "test_data" || d == "fuzz" || d == "scratch" ||
+        d == "tmp" || d == "demo" || d == "demos" || d == "samples" || d == "sample" ||
+        d == "playground" || d == "archive" || d == "archived" || d == "deprecated"
+}
+
+/// Returns `true` when a package directory sits under an excluded directory (for `package.blood` discovery).
+pub fn is_excluded_pkg_dir(dir: str) -> bool {
+    if dir.is_empty() { return false }
+    for seg in dir.split("/") {
+        if seg.is_empty() { continue }
+        if seg.starts_with(".") { return true }
+        let d = std.text.ascii_lower_str(seg)
+        if is_excluded_pkg_seg(d) || d.ends_with("_tests") || d.ends_with("_test") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_excluded_source_dir(dir: str) -> bool {
+    if dir.is_empty() { return false }
+    for seg in dir.split("/") {
+        if seg.is_empty() { continue }
+        if seg.starts_with(".") || seg == "tests" {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` when a `.blood` file inside a package is a non-test, non-manifest source file
+/// (matching Blood 0.0.22 `is_test_file_path`, `is_dot_segment`, and `manifest_data_file`).
+pub fn is_non_test_source_file(path: str, is_core: bool) -> bool {
+    let _ = is_core
+    let start: u64 = 0
+    while start + 2 <= path.len() && path.byte(start) == '.' && path.byte(start + 1) == '/' {
+        start += 2
+    }
+    let rel = path[start..path.len()]
+    let base = path_basename(rel)
+    if !base.ends_with(".blood") || base.starts_with(".") || base == "package.blood" || rel == "workspace.blood" {
+        return false
+    }
+    if base == "tests.blood" || base.ends_with("_tests.blood") ||
+        base.ends_with("_test.blood") || base.ends_with("_spec.blood")
+    {
+        return false
+    }
+    let parent = std.path.parent(rel) ?? ""
+    !is_excluded_source_dir(parent)
+}
+
+/// Returns `true` when a source file sits in an `internal` directory or namespace (skip from public API listing, still scan `std.Unsafe`).
+pub fn is_internal_api_path(path: str, ns: str) -> bool {
+    for seg in path.split("/") {
+        if std.text.ascii_lower_str(seg) == "internal" {
+            return true
+        }
+    }
+    ns.ends_with(".internal") || ns.contains(".internal.") || ns.ends_with("_tests") || ns.contains("_tests.")
+}
+
+/// Maps a non-test `std/...` file path to its module slug (e.g. `std/json/doc.blood` -> `"json"`, `std/text.blood` -> `"text"`).
+pub fn std_module_for_path(path: str) -> Option<str> {
+    if !path.starts_with("std/") || !is_non_test_source_file(path, true) {
+        return .None
+    }
+    let rest = path[4..path.len()]
+    let slash = rest.find("/") ?? rest.len()
+    if slash < rest.len() {
+        let dir = rest[0..slash]
+        if dir.is_empty() || dir == "examples" { return .None }
+        return .Some(dir.clone())
+    }
+    if !rest.ends_with(".blood") { return .None }
+    let stem = rest[0..(rest.len() - 6)]
+    if stem.is_empty() || stem == "package" { return .None }
+    // Fold tight companion files into their primary module.
+    match stem {
+        "hash_fast" => .Some("hash")
+        "option_ops" => .Some("option")
+        _ => .Some(stem.clone())
+    }
+}
+
+/// Returns the `std/README.md` category for a `std` module slug.
+pub fn std_module_category(slug: str) -> str {
+    match slug {
+        "algebra" => "Collections & data structures"
+        "btree" => "Collections & data structures"
+        "bytes" => "Collections & data structures"
+        "heap" => "Collections & data structures"
+        "map" => "Collections & data structures"
+        "patch" => "Collections & data structures"
+        "vec" => "Collections & data structures"
+        "slice" => "Collections & data structures"
+        "slot_map" => "Collections & data structures"
+        "soa" => "Collections & data structures"
+        "sort" => "Collections & data structures"
+        "iter" => "Collections & data structures"
+        "worklist" => "Collections & data structures"
+        "tuple" => "Collections & data structures"
+        "enc" => "Text, encoding & web formats"
+        "json" => "Text, encoding & web formats"
+        "parse" => "Text, encoding & web formats"
+        "text" => "Text, encoding & web formats"
+        "url" => "Text, encoding & web formats"
+        "unicode" => "Text, encoding & web formats"
+        "utf16" => "Text, encoding & web formats"
+        "mime" => "Text, encoding & web formats"
+        "uuid" => "Text, encoding & web formats"
+        "bigint" => "Math & numerics"
+        "math" => "Math & numerics"
+        "num" => "Math & numerics"
+        "rand" => "Math & numerics"
+        "simd" => "Math & numerics"
+        "bits" => "Math & numerics"
+        "bit" => "Math & numerics"
+        "bind" => "Compression, crypto & serialization"
+        "compress" => "Compression, crypto & serialization"
+        "crypto" => "Compression, crypto & serialization"
+        "hash" => "Compression, crypto & serialization"
+        "ffi" => "OS, host services & FFI"
+        "mem" => "OS, host services & FFI"
+        "arena" => "OS, host services & FFI"
+        "os" => "OS, host services & FFI"
+        "path" => "OS, host services & FFI"
+        "sys" => "OS, host services & FFI"
+        "fs_ops" => "OS, host services & FFI"
+        "io" => "OS, host services & FFI"
+        "cpu" => "OS, host services & FFI"
+        "time" => "OS, host services & FFI"
+        "cli" => "Concurrency, runtime & tooling"
+        "hot" => "Concurrency, runtime & tooling"
+        "meta" => "Concurrency, runtime & tooling"
+        "perf" => "Concurrency, runtime & tooling"
+        "rt" => "Concurrency, runtime & tooling"
+        "sim" => "Concurrency, runtime & tooling"
+        "sync" => "Concurrency, runtime & tooling"
+        "tasks" => "Concurrency, runtime & tooling"
+        "test" => "Concurrency, runtime & tooling"
+        "asserts" => "Concurrency, runtime & tooling"
+        "log" => "Concurrency, runtime & tooling"
+        "ws" => "Concurrency, runtime & tooling"
+        "tape" => "Concurrency, runtime & tooling"
+        "draw" => "Concurrency, runtime & tooling"
+        "gen" => "Concurrency, runtime & tooling"
+        _ => "Standard library"
+    }
+}
+
+/// Returns the `blood map` inspect command for a `std` module slug.
+pub fn std_module_inspect(slug: str) -> str {
+    match slug {
+        "cli" => "blood map 'cli.*' --docs"
+        "bind" => "blood map 'bind.*' --docs"
+        "ws" => "blood map 'ws.*' --docs"
+        _ => "blood map 'std.$slug.*' --docs"
+    }
+}
+
+/// Returns `true` when a first-party package or `std` module is known unaudited crypto/TLS.
+pub fn is_known_unaudited_crypto(id: str) -> bool {
+    id == "std.crypto" || id == "std.hash" ||
+        id == "bls" || id == "kzg" || id == "merkle" || id == "secp256k1" ||
+        id == "tls" || id == "tls.io" || id == "http.tls" || id == "jwt"
+}
+
+/// Trims a toolchain version string and strips a leading `v`/`V` when followed by an ASCII digit.
+pub fn normalize_toolchain_ver(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2 && (t.byte(0) == 'v' || t.byte(0) == 'V') && t.byte(1) >= '0' && t.byte(1) <= '9' {
+        t[1..t.len()].clone()
+    } else {
+        t.clone()
+    }
+}
+
+/// Drops an untrusted third-party text string if it triggers `VerifyPatterns` (keeping `verify` strict).
+pub fn sanitize_public_text(pats: VerifyPatterns, raw: str) -> str {
+    let s = core.collapse_ws(raw)
+    if s.is_empty() { return "" }
+    if pats.find_forbidden(s).is_some() {
+        return ""
+    }
+    s
+}
+
+/// Returns `true` when `s` matches any denylist substring (case-insensitive).
+pub fn hits_denylist(s: str, rules: [(u64, str)]) -> bool {
+    if rules.is_empty() || s.is_empty() { return false }
+    find_denylist_hit(std.text.ascii_lower_str(s), rules).is_some()
+}
+
+/// Returns the final `/`-separated segment of `p`.
+pub fn path_basename(p: str) -> str {
+    let last: u64 = 0
+    for i in 0..p.len() {
+        if p.byte(i) == '/' { last = i + 1 }
+    }
+    p[last..p.len()].clone()
+}
+
+priv fn append_auth_flags(base_cmd: str, caps: Vec<str>, direct_ffi: bool) -> str {
+    let out = base_cmd.clone()
+    if !caps.is_empty() {
+        out.push(" --caps ${std.text.join(caps, ",")}")
+    }
+    if direct_ffi {
+        out.push(" --allow-ffi")
+    }
+    out
+}
+
+priv fn is_generic_cli_name(s: str) -> bool {
+    s == "cli" || s == "cmd" || s == "app"
+}
+
+priv fn bin_name_collides(cand: str, avoid_seg: str, entries: [str]) -> bool {
+    let cl = std.text.ascii_lower_str(cand)
+    if !avoid_seg.is_empty() && cl == std.text.ascii_lower_str(avoid_seg) {
+        return true
+    }
+    for e in entries {
+        if cl == std.text.ascii_lower_str(e) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pick_cli_bin_name(name: str, rname: str, primary: bool, avoid_seg: str, entries: [str]) -> str {
+    let name_ok = core.is_valid_pkg_name(name) && !name.contains(".") && !is_generic_cli_name(name)
+    let rname_safe = core.is_safe_shell_token(rname)
+    let rname_ok = rname_safe && !is_generic_cli_name(rname)
+    if name_ok && !bin_name_collides(name, avoid_seg, entries) {
+        return name.clone()
+    }
+    if rname_ok && !bin_name_collides(rname, avoid_seg, entries) {
+        return rname.clone()
+    }
+    let base = if (is_generic_cli_name(name) || primary || !name_ok) && rname_safe {
+        rname.clone()
+    } else if name_ok {
+        name.clone()
+    } else {
+        "app"
+    }
+    let first = "$base-bin"
+    if !bin_name_collides(first, avoid_seg, entries) {
+        return first
+    }
+    for n in 2u64..17u64 {
+        let cand = "$base-bin-$n"
+        if !bin_name_collides(cand, avoid_seg, entries) {
+            return cand
+        }
+    }
+    "$base-bin-16"
+}
+
+priv fn first_rel_dir_seg(pkg_path: str, rel_build: str) -> str {
+    let rel_pkg = if rel_build.is_empty() {
+        pkg_path.clone()
+    } else if pkg_path.starts_with("$rel_build/") {
+        pkg_path[(rel_build.len() + 1)..pkg_path.len()].clone()
+    } else {
+        ""
+    }
+    if rel_pkg.is_empty() { return "" }
+    let sl = rel_pkg.find("/") ?? rel_pkg.len()
+    rel_pkg[0..sl].clone()
+}
+
+/// Repository/release context used when generating install commands.
+pub struct InstallContext {
+    pub workspace_dir: Option<str> = .None
+    pub is_official_tool: bool = false
+    pub brew_formula: str = ""
+    pub release_url: str = ""
+    pub release_version: str = ""
+    pub core_release_tag: str = ""
+    pub build_dir_entries: Vec<str> = []
+}
+
+/// Builds shell-safe `(install_cmd, PkgInstall)` for a package entry.
+pub fn build_pkg_install(p: core.PkgEntry, ctx: InstallContext) -> (str, core.PkgInstall) {
+    let brew_formula = ctx.brew_formula
+    let release_url = ctx.release_url
+    let release_version = ctx.release_version
+    let core_release_tag = ctx.core_release_tag
+    let info = core.PkgInstall {
+        release_url: release_url.clone(),
+        release_version: release_version.clone(),
+        requires_grants: p.install.requires_grants || !p.caps.is_empty() || p.allow_ffi || !p.transitive_grants.is_empty(),
+    }
+    if !brew_formula.is_empty() && !brew_formula.contains("/") &&
+        !brew_formula.contains("..") && core.is_safe_subpath(brew_formula)
+    {
+        let brew_cmd = "brew install anomalyco/tap/$brew_formula"
+        if core.is_safe_install_command(brew_cmd, false) {
+            info.brew = brew_cmd
+        }
+    }
+    if p.kind == .Std {
+        info.spec = p.id.clone()
+        info.inspect = if p.id == "std" {
+            "blood map 'std.*' --docs"
+        } else if p.id.starts_with("std.") {
+            let slug = p.id[4..p.id.len()]
+            if core.is_valid_pkg_name(slug) { std_module_inspect(slug) } else { "" }
+        } else {
+            ""
+        }
+        if !core.is_safe_inspect_command(info.inspect) {
+            info.inspect = ""
+        }
+        return ("", info)
+    }
+
+    if p.kind == .Cli && core.is_safe_entry_symbol(p.entry) && p.entry.contains(".") {
+        let last_dot: u64 = 0
+        for i in 0..p.entry.len() {
+            if p.entry.byte(i) == '.' { last_dot = i }
+        }
+        let ns = p.entry[0..last_dot]
+        if core.is_valid_pkg_name(ns) {
+            info.inspect = "blood map '$ns.*' --docs"
+        } else if core.is_valid_pkg_name(p.name) {
+            info.inspect = "blood map '${p.name}.*' --docs"
+        }
+    } else if core.is_valid_pkg_name(p.name) {
+        info.inspect = "blood map '${p.name}.*' --docs"
+    }
+    if !core.is_safe_inspect_command(info.inspect) {
+        info.inspect = ""
+    }
+
+    // Validate repo & ref before placing them into any copy-paste command.
+    let repo_ok = core.is_safe_repo_slug(p.repo)
+    let path_ok = core.is_safe_subpath(p.path)
+    let ref_str = if p.latest_tag is .Some(t) && core.is_safe_git_tag(t) {
+        t.clone()
+    } else if is_valid_oid(p.commit) {
+        p.commit.clone()
+    } else {
+        ""
+    }
+    let is_tag_ref = p.latest_tag is .Some(t) && t == ref_str
+
+    if p.tier == .Official && p.kind == .Lib {
+        if !p.path.starts_with("apps/") && p.availability == .Released && core.is_valid_pkg_name(p.name) {
+            info.spec = p.name.clone()
+            let cmd = "blood pkg add ${p.name}"
+            let cwf = append_auth_flags(cmd, p.caps, p.ffi_detail.direct)
+            if !core.is_safe_install_command(cmd, false) || !core.is_safe_install_command(cwf, false) {
+                return ("", info)
+            }
+            info.command_with_flags = cwf
+            return (cmd, info)
+        }
+        // `dev`-only (or `apps/*`) first-party package: pin the commit SHA.
+        if repo_ok && path_ok && is_valid_oid(p.commit) {
+            let spec = "github:${p.repo}@${p.commit}"
+            info.spec = spec.clone()
+            if p.commit.len() == 64 {
+                return ("", info)
+            }
+            let cmd = "blood pkg add $spec"
+            if !p.path.is_empty() {
+                cmd.push(" --path ${p.path}")
+            }
+            let inferred = if p.path.is_empty() { path_basename(p.repo) } else { path_basename(p.path) }
+            if p.name != inferred && core.is_valid_pkg_name(p.name) {
+                cmd.push(" --name ${p.name}")
+            }
+            let cwf = append_auth_flags(cmd, p.caps, p.ffi_detail.direct)
+            if !core.is_safe_install_command(cmd, false) || !core.is_safe_install_command(cwf, false) {
+                return ("", info)
+            }
+            info.command_with_flags = cwf
+            return (cmd, info)
+        }
+        return ("", info)
+    }
+
+    if p.kind == .Lib {
+        if !repo_ok || !path_ok || ref_str.is_empty() {
+            return ("", info)
+        }
+        let spec = "github:${p.repo}@$ref_str"
+        info.spec = spec.clone()
+        // Blood 0.0.22 `lock.blood` rejects 64-hex SHA-256 commits even when tagged.
+        if p.commit.len() == 64 {
+            return ("", info)
+        }
+        let cmd = "blood pkg add $spec"
+        if !p.path.is_empty() {
+            cmd.push(" --path ${p.path}")
+        }
+        let rname = path_basename(p.repo)
+        let inferred = if p.path.is_empty() { rname } else { path_basename(p.path) }
+        if p.name != inferred && core.is_valid_pkg_name(p.name) {
+            cmd.push(" --name ${p.name}")
+        }
+        let cwf = append_auth_flags(cmd, p.caps, p.ffi_detail.direct)
+        if !core.is_safe_install_command(cmd, false) || !core.is_safe_install_command(cwf, false) {
+            return ("", info)
+        }
+        info.command_with_flags = cwf
+        return (cmd, info)
+    }
+
+    // CLI (`apps/*`, `anomaly`, or `community`).
+    let rname = path_basename(p.repo)
+    if p.tier == .Official {
+        info.spec = p.id.clone()
+        if ctx.is_official_tool && core.is_valid_pkg_name(p.name) {
+            let bi = "blood install ${p.name}"
+            if core.is_safe_install_command(bi, false) {
+                info.blood_install = bi
+                info.blood_install_status = "planned"
+            }
+        } else if repo_ok && path_ok && !ref_str.is_empty() {
+            let bi = if p.path.is_empty() {
+                "blood install github:${p.repo}@$ref_str"
+            } else {
+                "blood install github:${p.repo}@$ref_str --path ${p.path}"
+            }
+            if core.is_safe_install_command(bi, false) {
+                info.blood_install = bi
+                info.blood_install_status = "planned"
+            }
+        }
+        if repo_ok && core.is_safe_entry_symbol(p.entry) && core.is_safe_shell_token(rname) {
+            let avoid_seg = first_rel_dir_seg(p.path, "")
+            let bin_name = pick_cli_bin_name(p.name, rname, p.primary, avoid_seg, ctx.build_dir_entries.view_of())
+            let src_cmd = if p.latest_tag.is_some() && core.is_safe_git_tag(core_release_tag) {
+                "git clone --depth 1 --branch $core_release_tag https://github.com/${p.repo}.git && (cd -- $rname && blood build ${p.entry} --release -o $bin_name)"
+            } else if is_valid_oid(p.commit) {
+                "git clone https://github.com/${p.repo}.git && (cd -- $rname && git checkout ${p.commit} && blood build ${p.entry} --release -o $bin_name)"
+            } else {
+                ""
+            }
+            if !src_cmd.is_empty() && core.is_safe_install_command(src_cmd, true) {
+                info.from_source = src_cmd
+            }
+        }
+        let primary_cmd = if !info.brew.is_empty() { info.brew.clone() } else { info.from_source.clone() }
+        return (primary_cmd, info)
+    }
+
+    if repo_ok && path_ok && !ref_str.is_empty() {
+        let spec = "github:${p.repo}@$ref_str"
+        info.spec = spec.clone()
+        let bi = if p.path.is_empty() {
+            "blood install $spec"
+        } else {
+            "blood install $spec --path ${p.path}"
+        }
+        if core.is_safe_install_command(bi, false) {
+            info.blood_install = bi
+            info.blood_install_status = "planned"
+        }
+        let rel_build = match ctx.workspace_dir {
+            .Some(wd) => wd.clone()
+            .None => p.path.clone()
+        }
+        if core.is_safe_entry_symbol(p.entry) && core.is_safe_shell_token(rname) && core.is_safe_subpath(rel_build) {
+            let avoid_seg = first_rel_dir_seg(p.path, rel_build)
+            let bin_name = pick_cli_bin_name(p.name, rname, p.primary, avoid_seg, ctx.build_dir_entries.view_of())
+            let build_dir = if rel_build.is_empty() { rname.clone() } else { "$rname/$rel_build" }
+            let src_cmd = if is_tag_ref {
+                "git clone --depth 1 --branch $ref_str https://github.com/${p.repo}.git && (cd -- $build_dir && blood build ${p.entry} --release -o $bin_name)"
+            } else {
+                let cd_sub = if rel_build.is_empty() { "" } else { " && cd -- $rel_build" }
+                "git clone https://github.com/${p.repo}.git && (cd -- $rname && git checkout $ref_str$cd_sub && blood build ${p.entry} --release -o $bin_name)"
+            }
+            if core.is_safe_install_command(src_cmd, true) {
+                info.from_source = src_cmd
+            }
+        }
+    }
+    let primary_cmd = if !info.brew.is_empty() { info.brew.clone() } else { info.from_source.clone() }
+    (primary_cmd, info)
+}
+
+priv fn union_caps(a: [str], b: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(a.len() + b.len())
+    for c in a { out.push(c.clone()) }
+    if b.is_empty() { return out }
+    for c in b { out.push(c.clone()) }
+    core.sort_dedup_strs(move out)
+}
+
+priv fn has_dup_via(via: [str]) -> bool {
+    for i in 0..via.len() {
+        for j in (i + 1)..via.len() {
+            if via[i] == via[j] { return true }
+        }
+    }
+    false
+}
+
+priv fn push_grant_merge(
+    mut out: Vec<core.PkgGrant>,
+    mut seen: Map<str, u64>,
+    move g: core.PkgGrant,
+    allow_new: bool,
+) {
+    if g.via.len() < 2 { return }
+    if g.caps.is_empty() && !g.allow_ffi && g.allow_callbacks.is_empty() { return }
+    if has_dup_via(g.via.view_of()) { return }
+    let key = g.via[g.via.len() - 1].clone()
+    if seen.lookup(key) is .Some(idx) {
+        if g.via.len() < out[idx].via.len() {
+            out[idx].via = g.via.clone()
+        }
+        if !g.caps.is_empty() {
+            let merged_caps = out[idx].caps.clone()
+            for c in g.caps { merged_caps.push(c.clone()) }
+            out[idx].caps = core.sort_dedup_strs(move merged_caps)
+        }
+        if g.allow_ffi {
+            out[idx].allow_ffi = true
+        }
+        if !g.allow_callbacks.is_empty() {
+            let merged_cb = out[idx].allow_callbacks.clone()
+            for cb in g.allow_callbacks { merged_cb.push(cb.clone()) }
+            out[idx].allow_callbacks = core.sort_dedup_strs(move merged_cb)
+        }
+        return
+    }
+    if !allow_new || out.len() >= 64 { return }
+    let idx = out.len()
+    seen.insert(key, idx)
+    out.push(g)
+}
+
+priv fn normalize_rel_dir(base_dir: str, rel: str) -> Option<str> {
+    if rel.starts_with("/") { return .None }
+    let parts: Vec<str> = []
+    if !base_dir.is_empty() {
+        for s in base_dir.split("/") {
+            if !s.is_empty() && s != "." { parts.push(s.clone()) }
+        }
+    }
+    for s in rel.split("/") {
+        if s.is_empty() || s == "." { continue }
+        if s == ".." {
+            if parts.is_empty() { return .None }
+            parts = parts.slice(0, parts.len() - 1)
+        } else {
+            parts.push(s.clone())
+        }
+    }
+    .Some(std.text.join(parts, "/"))
+}
+
+priv fn resolve_dep_idx(
+    pkg: core.PkgEntry,
+    dep: core.PkgDep,
+    official_by_name: Map<str, u64>,
+    by_repo_path: Map<str, u64>,
+    by_repo_name: Map<str, u64>,
+    by_id: Map<str, u64>,
+) -> Option<u64> {
+    if dep.source == "blood" {
+        return official_by_name.lookup(dep.name)
+    }
+    if dep.source == "workspace" {
+        if pkg.tier == .Official {
+            return official_by_name.lookup(dep.name)
+        }
+        let rk = "${std.text.ascii_lower_str(pkg.repo)}:${dep.name}"
+        return by_repo_name.lookup(rk)
+    }
+    if dep.source.starts_with("path:") {
+        let rel = dep.source[5..dep.source.len()].clone()
+        if normalize_rel_dir(pkg.path, rel) is .Some(target) {
+            let pk = "${std.text.ascii_lower_str(pkg.repo)}#$target"
+            return by_repo_path.lookup(pk)
+        }
+        return .None
+    }
+    if dep.source.starts_with("github:") {
+        let stripped = core.strip_github_ref(dep.source)
+        let rest = if stripped.starts_with("github:") {
+            stripped[7..stripped.len()].clone()
+        } else {
+            stripped.clone()
+        }
+        let hash = rest.find("#") ?? rest.len()
+        let repo_part = rest[0..hash].clone()
+        let repo_low = std.text.ascii_lower_str(repo_part)
+        let norm_sub = if hash < rest.len() {
+            let sub_part = rest[(hash + 1)..rest.len()].clone()
+            match normalize_rel_dir("", sub_part) {
+                .Some(ns) => ns
+                .None => return .None
+            }
+        } else {
+            ""
+        }
+        let cid = if norm_sub.is_empty() {
+            "github:$repo_low"
+        } else {
+            "github:$repo_low#${std.text.ascii_lower_str(norm_sub)}"
+        }
+        if by_repo_path.lookup("$repo_low#$norm_sub") is .Some(idx) {
+            return .Some(idx)
+        }
+        return by_id.lookup(cid)
+    }
+    .None
+}
+
+/// Computes `ffi_detail.dep`, `ffi_detail.transitive`, `allow_ffi`, `transitive_grants`, and
+/// `install.requires_grants` across `packages` using a cycle-safe BFS (new grants capped at depth < 6 and 64 entries).
+pub fn resolve_transitive_authority(move packages: Vec<core.PkgEntry>, explicit_grants: [Vec<core.PkgGrant>]) -> Vec<core.PkgEntry> {
+    let n = packages.len()
+    let official_by_name: Map<str, u64> = Map.new()
+    let by_repo_path: Map<str, u64> = Map.with_capacity(n)
+    let by_repo_name: Map<str, u64> = Map.with_capacity(n)
+    let by_id: Map<str, u64> = Map.with_capacity(n)
+    for i in 0..n {
+        let p = packages[i]
+        let idl = std.text.ascii_lower_str(p.id)
+        if !by_id.contains(idl) {
+            by_id.insert(idl, i)
+        }
+        if p.tier == .Official && p.kind == .Lib && !p.path.starts_with("apps/") {
+            official_by_name.insert(p.name.clone(), i)
+        }
+        let rl = std.text.ascii_lower_str(p.repo)
+        let rpk = "$rl#${p.path}"
+        if !by_repo_path.contains(rpk) {
+            by_repo_path.insert(rpk, i)
+        }
+        let rnk = "$rl:${p.name}"
+        if !by_repo_name.contains(rnk) {
+            by_repo_name.insert(rnk, i)
+        }
+    }
+
+    // Snapshot direct, dep, and explicit/pre-seeded transitive FFI/grants so updates don't depend on iteration order.
+    let direct_ffi: Vec<bool> = Vec.with_capacity(n)
+    let dep_ffi: Vec<bool> = Vec.with_capacity(n)
+    let explicit_ffi: Vec<bool> = Vec.with_capacity(n)
+    let explicit_any_grant: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p = packages[i]
+        direct_ffi.push(p.ffi_detail.direct)
+        let has_d = for d in p.deps {
+            if d.allow_ffi { break true }
+        } else {
+            false
+        }
+        dep_ffi.push(p.ffi_detail.dep || has_d)
+        let eg_ffi = if i < explicit_grants.len() {
+            for g in explicit_grants[i] {
+                if g.allow_ffi { break true }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        let eg_any = if i < explicit_grants.len() {
+            for g in explicit_grants[i] {
+                if !g.caps.is_empty() || g.allow_ffi || !g.allow_callbacks.is_empty() { break true }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        explicit_ffi.push(p.ffi_detail.transitive || eg_ffi)
+        explicit_any_grant.push(eg_any)
+    }
+
+    for i in 0..n {
+        let p = packages[i]
+        if p.kind == .Std { continue }
+        let grants: Vec<core.PkgGrant> = []
+        let seen_g: Map<str, u64> = Map.new()
+        let trans_ffi = explicit_ffi[i]
+        let needs_grant = p.install.requires_grants || explicit_any_grant[i]
+        let is_lib = p.kind == .Lib
+
+        // 1. Explicit manifest / enclosing-workspace grants (for libs, root at `p.name`).
+        if i < explicit_grants.len() {
+            for eg in explicit_grants[i] {
+                if eg.allow_ffi { trans_ffi = true }
+                let via = if is_lib && !eg.via.is_empty() && eg.via[0] != p.name {
+                    let v: Vec<str> = Vec.with_capacity(eg.via.len() + 1)
+                    v.push(p.name.clone())
+                    for s in eg.via { v.push(s.clone()) }
+                    v
+                } else {
+                    eg.via.clone()
+                }
+                push_grant_merge(mut grants, mut seen_g, core.PkgGrant {
+                    via,
+                    caps: eg.caps.clone(),
+                    allow_ffi: eg.allow_ffi,
+                    allow_callbacks: eg.allow_callbacks.clone(),
+                }, true)
+            }
+        }
+
+        // 2. Full cycle-safe BFS across resolved dependencies for `trans_ffi` and `needs_grant`;
+        //    new grant insertions are gated on `cdepth < 6` and `grants.len() < 64`.
+        let queue: Vec<(u64, Vec<str>, u64)> = []
+        let visited: Set<u64> = Set.new()
+        let _ = visited.insert(i)
+        let has_dep_ffi = dep_ffi[i]
+
+        for d in p.deps {
+            let chain: Vec<str> = if is_lib { [p.name.clone(), d.name.clone()] } else { [d.name.clone()] }
+            let resolved = resolve_dep_idx(p, d, official_by_name, by_repo_path, by_repo_name, by_id)
+            let target_ffi = match resolved {
+                .Some(di) => direct_ffi[di]
+                .None => false
+            }
+            let g_caps = match resolved {
+                .Some(di) => union_caps(d.caps.view_of(), packages[di].caps.view_of())
+                .None => d.caps.clone()
+            }
+            let g_ffi = d.allow_ffi || target_ffi
+            if is_lib && (!g_caps.is_empty() || g_ffi || !d.allow_callbacks.is_empty()) {
+                needs_grant = true
+                push_grant_merge(mut grants, mut seen_g, core.PkgGrant {
+                    via: chain.clone(),
+                    caps: g_caps,
+                    allow_ffi: g_ffi,
+                    allow_callbacks: d.allow_callbacks.clone(),
+                }, true)
+            }
+            if resolved is .Some(di) {
+                if direct_ffi[di] { has_dep_ffi = true }
+                if visited.insert(di) {
+                    queue.push((di, chain, 1))
+                }
+            }
+        }
+
+        let qi: u64 = 0
+        while qi < queue.len() {
+            let ci = queue[qi].0
+            let cchain = queue[qi].1.clone()
+            let cdepth = queue[qi].2
+            qi += 1
+            if dep_ffi[ci] || explicit_ffi[ci] { trans_ffi = true }
+            if explicit_any_grant[ci] { needs_grant = true }
+            let cp = packages[ci]
+            if ci < explicit_grants.len() {
+                for eg in explicit_grants[ci] {
+                    if eg.caps.is_empty() && !eg.allow_ffi && eg.allow_callbacks.is_empty() { continue }
+                    let start_idx: u64 = if !eg.via.is_empty() && eg.via[0] == cp.name { 1 } else { 0 }
+                    let via = cchain.clone()
+                    for vi in start_idx..eg.via.len() {
+                        via.push(eg.via[vi].clone())
+                    }
+                    let eg_allow_new = cdepth < 6 && grants.len() < 64
+                    push_grant_merge(mut grants, mut seen_g, core.PkgGrant {
+                        via,
+                        caps: eg.caps.clone(),
+                        allow_ffi: eg.allow_ffi,
+                        allow_callbacks: eg.allow_callbacks.clone(),
+                    }, eg_allow_new)
+                }
+            }
+            let allow_new = cdepth < 6 && grants.len() < 64
+            for sd in cp.deps {
+                if sd.allow_ffi { trans_ffi = true }
+                let resolved = resolve_dep_idx(cp, sd, official_by_name, by_repo_path, by_repo_name, by_id)
+                let target_ffi = match resolved {
+                    .Some(si) => direct_ffi[si]
+                    .None => false
+                }
+                let g_caps = match resolved {
+                    .Some(si) => union_caps(sd.caps.view_of(), packages[si].caps.view_of())
+                    .None => sd.caps.clone()
+                }
+                let g_ffi = sd.allow_ffi || target_ffi
+                let next_chain = cchain.clone()
+                next_chain.push(sd.name.clone())
+                if !g_caps.is_empty() || g_ffi || !sd.allow_callbacks.is_empty() {
+                    needs_grant = true
+                    push_grant_merge(mut grants, mut seen_g, core.PkgGrant {
+                        via: next_chain.clone(),
+                        caps: g_caps,
+                        allow_ffi: g_ffi,
+                        allow_callbacks: sd.allow_callbacks.clone(),
+                    }, allow_new)
+                }
+                if resolved is .Some(si) {
+                    if direct_ffi[si] || dep_ffi[si] || explicit_ffi[si] { trans_ffi = true }
+                    if visited.insert(si) {
+                        queue.push((si, next_chain, cdepth + 1))
+                    }
+                }
+            }
+        }
+
+        packages[i].ffi_detail.dep = packages[i].ffi_detail.dep || has_dep_ffi
+        packages[i].ffi_detail.transitive = packages[i].ffi_detail.transitive || trans_ffi
+        packages[i].allow_ffi = packages[i].ffi_detail.direct || packages[i].ffi_detail.dep || packages[i].ffi_detail.transitive
+        packages[i].transitive_grants = grants
+        packages[i].install.requires_grants = needs_grant || !packages[i].caps.is_empty() || packages[i].allow_ffi || !packages[i].transitive_grants.is_empty()
+    }
+    packages
+}

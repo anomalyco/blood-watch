@@ -19,6 +19,8 @@ pub struct OgOpts {
 pub struct UpdateOpts {
     /// Skip running the deploy command after verify
     pub skip_deploy: bool
+    /// Also refresh the package directory index (`packages`) after `collect`
+    pub with_packages: bool
     /// Shell command to execute after verify
     @cli.Command(env: "DEPLOY_CMD", value_name: "CMD")
     pub deploy_cmd: Option<str>
@@ -32,6 +34,8 @@ pub struct UpdateOpts {
 pub enum Command {
     /// Collect public Blood repositories from GitHub into data/
     Collect(CollectOpts)
+    /// Index std, official pkg/* and apps/*, and public community packages into data/
+    Packages(PackagesOpts)
     /// Build the static site into dist/ (including og.png)
     Build(BuildArgs)
     /// Render the 1200x630 Open Graph PNG from a snapshot JSON
@@ -52,8 +56,21 @@ priv fn run_og(opts: OgOpts) needs { std.sys.Fs, std.sys.Stdio } fails { CliErro
 
 priv fn run_update(opts: UpdateOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { CliError } {
     run_collect(opts.collect)?
-    run_build(BuildArgs.from_env())?
-    run_verify(VerifyOpts.from_env())?
+    if opts.with_packages && !opts.collect.dry_run {
+        let popts = PackagesOpts.from_env()
+        popts.data_dir = opts.collect.data_dir.clone()
+        popts.cache_dir = opts.collect.cache_dir.clone()
+        popts.gql_workers = opts.collect.gql_workers
+        popts.blob_workers = opts.collect.blob_workers
+        popts.offline = opts.collect.offline_from.is_some()
+        run_packages(move popts)?
+    }
+    let bargs = BuildArgs.from_env()
+    bargs.data_dir = opts.collect.data_dir.clone()
+    run_build(bargs)?
+    let vopts = VerifyOpts.from_env()
+    vopts.require_packages = opts.with_packages && !opts.collect.dry_run
+    run_verify(move vopts)?
 
     if !opts.skip_deploy {
         if opts.deploy_cmd is .Some(raw_cmd) {
@@ -76,6 +93,7 @@ priv fn run_update(opts: UpdateOpts) needs { std.sys.Fs, std.sys.Env, std.sys.St
 priv fn dispatch(move cmd: Command) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let res: Result<(), CliError> = match cmd {
         .Collect(opts) => try run_collect(opts)
+        .Packages(opts) => try run_packages(move opts)
         .Build(args) => try run_build(args)
         .Og(opts) => try run_og(opts)
         .Verify(opts) => try run_verify(move opts)

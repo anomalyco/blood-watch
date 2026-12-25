@@ -80,13 +80,17 @@ if (script && dataEl && query && sortBy) {
               el.scrollIntoView({ block: "start" })
             }
           }
+        } else if (op === 15) {
+          const text = rs()
+          navigator.clipboard?.writeText(text).catch(() => {})
         } else break
       }
       return true
     }
     const send = (kind, payload, ev) => { write(payload); apply(x.bw_event(h, kind), ev) }
     write(`${location.search}\0${location.hash}\0${dataEl.textContent}`)
-    if (!h || !apply(x.bw_init(h))) {
+    const initSpan = h ? (script.dataset.mode === "packages" ? x.bw_init_pkg(h) : x.bw_init(h)) : 0n
+    if (!h || !apply(initSpan)) {
       if (h) x.bw_close(h)
     } else {
       document.addEventListener("click", e => {
@@ -97,6 +101,9 @@ if (script && dataEl && query && sortBy) {
       })
       query.addEventListener("input", () => send(2, query.value))
       sortBy.addEventListener("change", () => send(3, sortBy.value))
+      for (const sel of document.querySelectorAll("select[data-filter]")) {
+        sel.addEventListener("change", () => send(7, `${sel.id}\0${sel.value}`))
+      }
       const point = e => {
         const field = e.target instanceof Element ? e.target.closest("#plot") : null
         if (!field) return

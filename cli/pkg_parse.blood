@@ -1,0 +1,1430 @@
+namespace cmd
+
+/// Maximum `ffi_detail.symbols` kept per package in `index.json`.
+priv const MAX_FFI_SYMBOLS: u64 = 40
+
+/// Maximum `c_sources` / `libs` / `frameworks` kept per package in `index.json`.
+priv const MAX_FFI_LIST: u64 = 40
+
+/// Maximum nested `.Some(...)` wrapper depth accepted in manifest fields.
+priv const MAX_OPT_DEPTH: u64 = 4
+
+/// Parsed `Package { ... }` manifest.
+@derive(Eq, std.Show)
+pub struct ParsedPackage {
+    pub name: str = ""
+    pub version: str = ""
+    pub src: str = ""
+    pub entry: str = ""
+    pub trust: str = ""
+    pub toolchain: str = ""
+    pub doc: str = ""
+    pub mentions_unaudited: bool = false
+    pub caps_declared: bool = false
+    pub caps: Vec<str> = []
+    pub test_caps: Vec<str> = []
+    pub has_ffi: bool = false
+    pub ffi_has_ld_flags: bool = false
+    pub ffi_symbols: Vec<str> = []
+    pub ffi_c_sources: Vec<str> = []
+    pub ffi_libs: Vec<str> = []
+    pub ffi_frameworks: Vec<str> = []
+    pub deps: Vec<core.PkgDep> = []
+    pub grants: Vec<core.PkgGrant> = []
+}
+
+/// Parsed `Workspace { ... }` manifest.
+@derive(Eq, std.Show)
+pub struct ParsedWorkspace {
+    pub members: Vec<str> = []
+    pub default_members: Vec<str> = []
+    pub toolchain: str = ""
+    pub grants: Vec<core.PkgGrant> = []
+}
+
+/// Entry parsed from `anomalyco/blood`'s `pkg/README.md`.
+@derive(Eq, std.Show, std.Json)
+pub struct PkgReadmeMeta {
+    pub category: str = ""
+    pub early: bool = false
+    pub summary: str = ""
+}
+
+/// Entry parsed from `anomalyco/blood`'s `.github/release/tools.json`.
+@derive(Eq, std.Show, std.Json)
+pub struct ToolReleaseSpec {
+    pub tool: str = ""
+    pub app_dir: str = ""
+    pub summary: str = ""
+    pub targets: Vec<str> = []
+}
+
+/// Subset of `https://anoma.ly/release/<tool>/cli/stable.json`.
+@derive(Eq, std.Show, std.Json)
+pub struct StableRelease {
+    pub version: str = ""
+    pub targets: Vec<str> = []
+}
+
+/// Per-repo metadata fetched via batched GitHub GraphQL for `blood-watch packages`.
+@derive(Eq, std.Show, std.Json)
+pub struct PkgRepoMeta {
+    pub name: str = ""
+    pub is_public: bool = false
+    pub archived: bool = false
+    pub latest_tag: Option<str> = .None
+    pub topics: Vec<str> = []
+}
+
+/// Outcome of parsing one batched GraphQL tag/topic/visibility response.
+@derive(Eq, std.Show)
+pub enum PkgGqlOutcome {
+    Ok { metas: Vec<PkgRepoMeta>, unavailable: Vec<str>, transient: Vec<str> }
+    Transient { reason: str }
+}
+
+// ---------------------------------------------------------------------------
+// Manifest lexer & recursive-descent parser (`Package` / `Workspace`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, std.Show)
+priv enum TokKind {
+    Ident
+    Str
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    LParen
+    RParen
+    Colon
+    Comma
+    Dot
+    Semi
+    At
+    Other
+    Eof
+}
+
+@derive(Eq, std.Show)
+priv struct Tok {
+    kind: TokKind
+    text: str
+}
+
+priv fn unescape_str(s: str, quote_at: u64) -> (str, u64) {
+    let (out, after, _) = unescape_str_checked(s, quote_at)
+    (out, after)
+}
+
+priv fn unescape_str_checked(s: str, quote_at: u64) -> (str, u64, bool) {
+    let len = s.len()
+    let is_block = std.text.matches_at(s, quote_at, "\"\"\"")
+    let out = std.text.with_capacity(32)
+    let i = if is_block { quote_at + 3 } else { quote_at + 1 }
+    while i < len {
+        let b = s.byte(i)
+        if is_block {
+            if std.text.matches_at(s, i, "\"\"\"") {
+                return (out, i + 3, true)
+            }
+        } else if b == '"' {
+            return (out, i + 1, true)
+        }
+        if b == '$' && i + 1 < len && s.byte(i + 1) == '$' {
+            std.text.push_byte(mut out, '$')
+            i += 2
+            continue
+        }
+        if b == '\\' && i + 1 < len {
+            let n = s.byte(i + 1)
+            if n < 128 {
+                match n {
+                    '"' => std.text.push_byte(mut out, '"')
+                    '\\' => std.text.push_byte(mut out, '\\')
+                    'n' => std.text.push_byte(mut out, '\n')
+                    'r' => std.text.push_byte(mut out, '\r')
+                    't' => std.text.push_byte(mut out, '\t')
+                    '0' => {}
+                    _ => {
+                        std.text.push_byte(mut out, '\\')
+                        std.text.push_byte(mut out, n)
+                    }
+                }
+                i += 2
+            } else {
+                std.text.push_byte(mut out, '\\')
+                let j = i + 2
+                while j < len && s.byte(j) >= 128 { j += 1 }
+                out.push(s[(i + 1)..j])
+                i = j
+            }
+            continue
+        }
+        if b < 128 {
+            std.text.push_byte(mut out, b)
+            i += 1
+        } else {
+            let j = i + 1
+            while j < len && s.byte(j) >= 128 { j += 1 }
+            out.push(s[i..j])
+            i = j
+        }
+    }
+    (out, len, false)
+}
+
+priv fn lex_manifest(src: str) -> (Vec<Tok>, Vec<str>, bool) {
+    let toks: Vec<Tok> = []
+    let lead_docs: Vec<str> = []
+    let saw_tok = false
+    let unterminated = false
+    let len = src.len()
+    let i: u64 = skip_bom_and_shebang(src)
+    while i < len {
+        let b = src.byte(i)
+        if is_blood_ws(b) {
+            i += 1
+            continue
+        }
+        if b == '/' && i + 1 < len && src.byte(i + 1) == '/' {
+            let is_doc = i + 2 < len && src.byte(i + 2) == '/' && !(i + 3 < len && src.byte(i + 3) == '/')
+            let end = skip_line_comment(src, i)
+            if is_doc && !saw_tok {
+                let start = if i + 3 < end && src.byte(i + 3) == ' ' { i + 4 } else { i + 3 }
+                lead_docs.push(src[start..end].trim().clone())
+            }
+            i = end
+            continue
+        }
+        if b == '/' && i + 1 < len && src.byte(i + 1) == '*' {
+            let (after, closed) = skip_block_comment_checked(src, i)
+            if !closed { unterminated = true }
+            i = after
+            continue
+        }
+        saw_tok = true
+        if b == 'r' {
+            if raw_string_hashes(src, i) is .Some(rh) {
+                let (be, after) = scan_raw_string(src, rh.0, rh.1)
+                if be == after { unterminated = true }
+                toks.push(Tok { kind: .Str, text: src[rh.1..be].clone() })
+                i = after
+                continue
+            }
+        }
+        if b == '"' {
+            let (val, after, closed) = unescape_str_checked(src, i)
+            if !closed { unterminated = true }
+            toks.push(Tok { kind: .Str, text: val })
+            i = after
+            continue
+        }
+        if b == '\'' {
+            i = skip_char_lit(src, i)
+            toks.push(Tok { kind: .Other, text: "" })
+            continue
+        }
+        if is_id_start(b) {
+            let start = i
+            if b == 'r' && i + 2 < len && src.byte(i + 1) == '#' && is_id_start(src.byte(i + 2)) {
+                i += 2
+                let rstart = i
+                while i < len && is_id_cont(src.byte(i)) { i += 1 }
+                toks.push(Tok { kind: .Ident, text: src[rstart..i].clone() })
+                continue
+            }
+            while i < len && is_id_cont(src.byte(i)) { i += 1 }
+            toks.push(Tok { kind: .Ident, text: src[start..i].clone() })
+            continue
+        }
+        let kind: TokKind = match b {
+            '{' => .LBrace
+            '}' => .RBrace
+            '[' => .LBracket
+            ']' => .RBracket
+            '(' => .LParen
+            ')' => .RParen
+            ':' => .Colon
+            ',' => .Comma
+            '.' => .Dot
+            ';' => .Semi
+            '@' => .At
+            _ => .Other
+        }
+        if kind == .Other && b >= '0' && b <= '9' {
+            let start = i
+            while i < len && (is_id_cont(src.byte(i)) || src.byte(i) == '.') { i += 1 }
+            toks.push(Tok { kind: .Other, text: src[start..i].clone() })
+            continue
+        }
+        toks.push(Tok { kind, text: "" })
+        i += 1
+    }
+    toks.push(Tok { kind: .Eof, text: "" })
+    (toks, lead_docs, unterminated)
+}
+
+priv fn tk_at(toks: [Tok], pos: u64) -> TokKind {
+    if pos < toks.len() { toks[pos].kind } else { .Eof }
+}
+
+priv fn tk_text(toks: [Tok], pos: u64) -> str {
+    if pos < toks.len() { toks[pos].text.clone() } else { "" }
+}
+
+priv fn skip_seps(toks: [Tok], mut pos: u64) {
+    while tk_at(toks, pos) == .Comma || tk_at(toks, pos) == .Semi {
+        pos += 1
+    }
+}
+
+priv fn skip_balanced(toks: [Tok], mut pos: u64, open: TokKind, close: TokKind) {
+    if tk_at(toks, pos) != open { return }
+    let depth: u64 = 1
+    pos += 1
+    while pos < toks.len() && depth > 0 {
+        let k = tk_at(toks, pos)
+        if k == .Eof { break }
+        if k == open { depth += 1 }
+        else if k == close { depth -= 1 }
+        pos += 1
+    }
+}
+
+priv fn skip_value(toks: [Tok], mut pos: u64) {
+    let k = tk_at(toks, pos)
+    if k == .Eof || k == .RBrace || k == .RBracket || k == .RParen {
+        return
+    }
+    if k == .LBrace { skip_balanced(toks, mut pos, .LBrace, .RBrace); return }
+    if k == .LBracket { skip_balanced(toks, mut pos, .LBracket, .RBracket); return }
+    if k == .LParen { skip_balanced(toks, mut pos, .LParen, .RParen); return }
+    if k == .Dot || k == .Ident {
+        // Dotted path like `.Some`, `Option.Some`, `DepSource.Git`, `Ffi`, optionally followed by `{...}` or `(...)`.
+        if k == .Dot { pos += 1 }
+        if tk_at(toks, pos) == .Ident { pos += 1 }
+        while tk_at(toks, pos) == .Dot && tk_at(toks, pos + 1) == .Ident {
+            pos += 2
+        }
+        let nk = tk_at(toks, pos)
+        if nk == .LBrace { skip_balanced(toks, mut pos, .LBrace, .RBrace) }
+        else if nk == .LParen { skip_balanced(toks, mut pos, .LParen, .RParen) }
+        return
+    }
+    pos += 1
+}
+
+priv fn skip_unexpected(toks: [Tok], mut pos: u64) {
+    let before = pos
+    skip_value(toks, mut pos)
+    if pos == before { pos += 1 }
+}
+
+priv fn read_dotted_tag(toks: [Tok], mut pos: u64) -> str {
+    let out = ""
+    if tk_at(toks, pos) == .Dot {
+        out.push(".")
+        pos += 1
+    }
+    if tk_at(toks, pos) == .Ident {
+        out.push(tk_text(toks, pos))
+        pos += 1
+        while tk_at(toks, pos) == .Dot && tk_at(toks, pos + 1) == .Ident {
+            out.push(".")
+            out.push(tk_text(toks, pos + 1))
+            pos += 2
+        }
+    }
+    out
+}
+
+priv fn skip_leading_attrs(toks: [Tok], mut pos: u64) {
+    while tk_at(toks, pos) == .At {
+        pos += 1
+        let _ = read_dotted_tag(toks, mut pos)
+        if tk_at(toks, pos) == .LParen {
+            skip_balanced(toks, mut pos, .LParen, .RParen)
+        }
+    }
+}
+
+priv fn read_str_list(toks: [Tok], mut pos: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if tk_at(toks, pos) != .LBracket {
+        skip_value(toks, mut pos)
+        return out
+    }
+    pos += 1
+    loop {
+        skip_seps(toks, mut pos)
+        let k = tk_at(toks, pos)
+        if k == .RBracket { pos += 1; break }
+        if k == .Eof { break }
+        if k == .Str {
+            let v = tk_text(toks, pos).trim().clone()
+            if !v.is_empty() { out.push(v) }
+            pos += 1
+        } else {
+            skip_unexpected(toks, mut pos)
+        }
+    }
+    out
+}
+
+priv fn read_caps_list(toks: [Tok], mut pos: u64, depth: u64) -> (bool, Vec<str>) {
+    if depth > MAX_OPT_DEPTH {
+        skip_value(toks, mut pos)
+        return (false, [])
+    }
+    let k = tk_at(toks, pos)
+    if k == .Dot || k == .Ident {
+        let tag = read_dotted_tag(toks, mut pos)
+        if tag == ".None" || tag == "Option.None" || tag == "None" {
+            return (false, [])
+        }
+        if (tag == ".Some" || tag == "Option.Some" || tag == "Some") && tk_at(toks, pos) == .LParen {
+            pos += 1
+            let res = read_caps_list(toks, mut pos, depth + 1)
+            if tk_at(toks, pos) == .RParen {
+                pos += 1
+                return res
+            }
+            return (false, res.1)
+        }
+        if tk_at(toks, pos) == .LBrace { skip_balanced(toks, mut pos, .LBrace, .RBrace) }
+        else if tk_at(toks, pos) == .LParen { skip_balanced(toks, mut pos, .LParen, .RParen) }
+        return (false, [])
+    }
+    if k != .LBracket {
+        skip_value(toks, mut pos)
+        return (false, [])
+    }
+    pos += 1
+    let out: Vec<str> = []
+    let all_ok = true
+    loop {
+        skip_seps(toks, mut pos)
+        let ck = tk_at(toks, pos)
+        if ck == .RBracket { pos += 1; break }
+        if ck == .Eof { all_ok = false; break }
+        if ck == .Dot || ck == .Ident {
+            let word = read_dotted_tag(toks, mut pos)
+            if core.canonical_cap(word) is .Some(c) {
+                out.push(c)
+            } else {
+                all_ok = false
+            }
+            if tk_at(toks, pos) == .LBrace {
+                skip_balanced(toks, mut pos, .LBrace, .RBrace)
+                all_ok = false
+            } else if tk_at(toks, pos) == .LParen {
+                skip_balanced(toks, mut pos, .LParen, .RParen)
+                all_ok = false
+            }
+        } else if ck == .Str {
+            if core.canonical_cap(tk_text(toks, pos)) is .Some(c) {
+                out.push(c)
+            } else {
+                all_ok = false
+            }
+            pos += 1
+        } else {
+            all_ok = false
+            skip_unexpected(toks, mut pos)
+        }
+    }
+    (all_ok, core.sort_dedup_strs(move out))
+}
+
+priv fn read_bool_val(toks: [Tok], mut pos: u64) -> bool {
+    if tk_at(toks, pos) == .Ident {
+        let w = tk_text(toks, pos)
+        pos += 1
+        return w == "true"
+    }
+    skip_value(toks, mut pos)
+    false
+}
+
+priv fn read_str_val(toks: [Tok], mut pos: u64) -> str {
+    if tk_at(toks, pos) == .Str {
+        let v = tk_text(toks, pos).clone()
+        pos += 1
+        return v
+    }
+    skip_value(toks, mut pos)
+    ""
+}
+
+priv fn parse_link_body(toks: [Tok], mut pos: u64, mut pkg: ParsedPackage) {
+    if tk_at(toks, pos) != .LBrace {
+        skip_value(toks, mut pos)
+        return
+    }
+    pos += 1
+    loop {
+        skip_seps(toks, mut pos)
+        let k = tk_at(toks, pos)
+        if k == .RBrace { pos += 1; break }
+        if k == .Eof { break }
+        if k == .Ident && tk_at(toks, pos + 1) == .Colon {
+            let field = tk_text(toks, pos).clone()
+            pos += 2
+            match field {
+                "c_sources" => {
+                    for s in read_str_list(toks, mut pos) { pkg.ffi_c_sources.push(s.clone()) }
+                }
+                "libs" => {
+                    for s in read_str_list(toks, mut pos) { pkg.ffi_libs.push(s.clone()) }
+                }
+                "frameworks" => {
+                    for s in read_str_list(toks, mut pos) { pkg.ffi_frameworks.push(s.clone()) }
+                }
+                "ld_flags" => {
+                    if !read_str_list(toks, mut pos).is_empty() {
+                        pkg.ffi_has_ld_flags = true
+                    }
+                }
+                _ => skip_value(toks, mut pos)
+            }
+        } else {
+            skip_unexpected(toks, mut pos)
+        }
+    }
+}
+
+priv fn parse_link_val(toks: [Tok], mut pos: u64, mut pkg: ParsedPackage, depth: u64) {
+    if depth > MAX_OPT_DEPTH {
+        skip_value(toks, mut pos)
+        return
+    }
+    let k = tk_at(toks, pos)
+    if k == .Dot || k == .Ident {
+        let tag = read_dotted_tag(toks, mut pos)
+        if tag == ".None" || tag == "Option.None" || tag == "None" { return }
+        if tag == ".Some" || tag == "Option.Some" || tag == "Some" {
+            if tk_at(toks, pos) == .LParen {
+                pos += 1
+                parse_link_val(toks, mut pos, mut pkg, depth + 1)
+                if tk_at(toks, pos) == .RParen { pos += 1 }
+                return
+            }
+            if tk_at(toks, pos) == .LBrace {
+                pos += 1
+                loop {
+                    skip_seps(toks, mut pos)
+                    let ik = tk_at(toks, pos)
+                    if ik == .RBrace { pos += 1; break }
+                    if ik == .Eof { break }
+                    if ik == .Ident && tk_at(toks, pos + 1) == .Colon {
+                        let f = tk_text(toks, pos).clone()
+                        pos += 2
+                        if f == "value" { parse_link_val(toks, mut pos, mut pkg, depth + 1) }
+                        else { skip_value(toks, mut pos) }
+                    } else {
+                        skip_unexpected(toks, mut pos)
+                    }
+                }
+                return
+            }
+        }
+        if tk_at(toks, pos) == .LBrace {
+            parse_link_body(toks, mut pos, mut pkg)
+        } else if tk_at(toks, pos) == .LParen {
+            skip_balanced(toks, mut pos, .LParen, .RParen)
+        }
+        return
+    }
+    if k == .LBrace {
+        parse_link_body(toks, mut pos, mut pkg)
+    } else {
+        skip_value(toks, mut pos)
+    }
+}
+
+priv fn parse_ffi_body(toks: [Tok], mut pos: u64, mut pkg: ParsedPackage) {
+    if tk_at(toks, pos) != .LBrace {
+        skip_value(toks, mut pos)
+        return
+    }
+    pos += 1
+    loop {
+        skip_seps(toks, mut pos)
+        let k = tk_at(toks, pos)
+        if k == .RBrace { pos += 1; break }
+        if k == .Eof { break }
+        if k == .Ident && tk_at(toks, pos + 1) == .Colon {
+            let field = tk_text(toks, pos).clone()
+            pos += 2
+            match field {
+                "symbols" => {
+                    for s in read_str_list(toks, mut pos) { pkg.ffi_symbols.push(s.clone()) }
+                }
+                "common" => parse_link_val(toks, mut pos, mut pkg, 0)
+                "macos" => parse_link_val(toks, mut pos, mut pkg, 0)
+                "linux" => parse_link_val(toks, mut pos, mut pkg, 0)
+                "windows" => parse_link_val(toks, mut pos, mut pkg, 0)
+                "c_sources" => {
+                    for s in read_str_list(toks, mut pos) { pkg.ffi_c_sources.push(s.clone()) }
+                }
+                "libs" => {
+                    for s in read_str_list(toks, mut pos) { pkg.ffi_libs.push(s.clone()) }
+                }
+                "frameworks" => {
+                    for s in read_str_list(toks, mut pos) { pkg.ffi_frameworks.push(s.clone()) }
+                }
+                "ld_flags" => {
+                    if !read_str_list(toks, mut pos).is_empty() {
+                        pkg.ffi_has_ld_flags = true
+                    }
+                }
+                _ => skip_value(toks, mut pos)
+            }
+        } else {
+            skip_unexpected(toks, mut pos)
+        }
+    }
+}
+
+priv fn parse_ffi_val(toks: [Tok], mut pos: u64, mut pkg: ParsedPackage, depth: u64) {
+    if depth > MAX_OPT_DEPTH {
+        pkg.has_ffi = true
+        skip_value(toks, mut pos)
+        return
+    }
+    let k = tk_at(toks, pos)
+    if k == .Dot || k == .Ident {
+        let tag = read_dotted_tag(toks, mut pos)
+        if tag == ".None" || tag == "Option.None" || tag == "None" || tag == "false" {
+            return
+        }
+        pkg.has_ffi = true
+        if tag == ".Some" || tag == "Option.Some" || tag == "Some" {
+            if tk_at(toks, pos) == .LParen {
+                pos += 1
+                parse_ffi_val(toks, mut pos, mut pkg, depth + 1)
+                if tk_at(toks, pos) == .RParen { pos += 1 }
+                return
+            }
+            if tk_at(toks, pos) == .LBrace {
+                pos += 1
+                loop {
+                    skip_seps(toks, mut pos)
+                    let ik = tk_at(toks, pos)
+                    if ik == .RBrace { pos += 1; break }
+                    if ik == .Eof { break }
+                    if ik == .Ident && tk_at(toks, pos + 1) == .Colon {
+                        let f = tk_text(toks, pos).clone()
+                        pos += 2
+                        if f == "value" { parse_ffi_val(toks, mut pos, mut pkg, depth + 1) }
+                        else { skip_value(toks, mut pos) }
+                    } else {
+                        skip_unexpected(toks, mut pos)
+                    }
+                }
+                return
+            }
+            return
+        }
+        if tk_at(toks, pos) == .LBrace {
+            parse_ffi_body(toks, mut pos, mut pkg)
+        } else if tk_at(toks, pos) == .LParen {
+            skip_balanced(toks, mut pos, .LParen, .RParen)
+        }
+        return
+    }
+    pkg.has_ffi = true
+    if k == .LBrace {
+        parse_ffi_body(toks, mut pos, mut pkg)
+    } else {
+        skip_value(toks, mut pos)
+    }
+}
+
+/// Fields of a `DepSource.Git` dependency before sanitization.
+pub struct GitDepRef {
+    pub url: str = ""
+    pub tag: str = ""
+    pub rev: str = ""
+    pub branch: str = ""
+    pub path: str = ""
+}
+
+priv fn has_bad_host_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= ' ' || b == 127 || b == '\\' || b == '@' { break true }
+    } else {
+        false
+    }
+}
+
+priv fn sanitize_git_sel(raw: str) -> str {
+    let c = raw.trim()
+    if c.is_empty() || c.len() > 128 { return "" }
+    let bad = for i in 0..c.len() {
+        let b = c.byte(i)
+        if b <= ' ' || b == 127 || b == '@' || b == '#' || b == '?' { break true }
+    } else {
+        false
+    }
+    if bad { return "" }
+    if !is_valid_oid(c) && !core.is_safe_git_tag(c) { return "" }
+    "@$c"
+}
+
+/// Sanitizes a `.Git` dependency URL, stripping any `user:pass@` userinfo and normalizing GitHub URLs.
+pub fn sanitize_git_dep_source(g: GitDepRef) -> str {
+    let u = g.url.trim()
+    if u.is_empty() { return "git" }
+    let low = std.text.ascii_lower_str(u)
+    if low.starts_with("file:") {
+        return "git:local"
+    }
+    let clean = u.clone()
+    let sc = clean.find("://") ?? clean.len()
+    if sc < clean.len() {
+        let after = sc + 3
+        let auth_end = clean.len()
+        for i in after..clean.len() {
+            let b = clean.byte(i)
+            if b == '/' || b == '?' || b == '#' || b == '\\' {
+                auth_end = i
+                break
+            }
+        }
+        let auth = clean[after..auth_end].clone()
+        let last_at: Option<u64> = .None
+        for i in 0..auth.len() {
+            if auth.byte(i) == '@' { last_at = .Some(i) }
+        }
+        let host = match last_at {
+            .Some(ai) => auth[(ai + 1)..auth.len()].clone()
+            .None => auth
+        }
+        if host.is_empty() || has_bad_host_byte(host) {
+            return "git"
+        }
+        clean = "${clean[0..after]}$host${clean[auth_end..clean.len()]}"
+    }
+    let clow = std.text.ascii_lower_str(clean)
+    let sel = if !g.tag.trim().is_empty() {
+        sanitize_git_sel(g.tag)
+    } else if !g.rev.trim().is_empty() {
+        sanitize_git_sel(g.rev)
+    } else if !g.branch.trim().is_empty() {
+        sanitize_git_sel(g.branch)
+    } else {
+        ""
+    }
+    let sub_raw = g.path.trim()
+    if sub_raw.starts_with("/") {
+        return "git"
+    }
+    let sub_start: u64 = 0
+    while sub_start + 2 <= sub_raw.len() && sub_raw.byte(sub_start) == '.' && sub_raw.byte(sub_start + 1) == '/' {
+        sub_start += 2
+    }
+    let sub_end = sub_raw.len()
+    while sub_end > sub_start && sub_raw.byte(sub_end - 1) == '/' {
+        sub_end -= 1
+    }
+    let sub_clean = sub_raw[sub_start..sub_end].clone()
+    let sub_s = if sub_clean.is_empty() || sub_clean == "." {
+        ""
+    } else if core.is_safe_subpath(sub_clean) {
+        "#$sub_clean"
+    } else {
+        return "git"
+    }
+    // Matches Blood 0.0.22 `pkg_parse_github_spec` (case-sensitive `github:owner/repo[@ref]`).
+    if clean.starts_with("github:") {
+        let body = clean[7..clean.len()]
+        let at_pos = body.find("@") ?? body.len()
+        let coord = body[0..at_pos]
+        let inline_sel = if at_pos < body.len() {
+            let s = sanitize_git_sel(body[(at_pos + 1)..body.len()])
+            if s.is_empty() { return "git" }
+            s
+        } else {
+            ""
+        }
+        let stripped = if coord.ends_with(".git") && coord.len() > 4 {
+            coord[0..(coord.len() - 4)].clone()
+        } else {
+            coord.clone()
+        }
+        if core.is_safe_repo_slug(stripped) {
+            let eff_sel = if sel.is_empty() { inline_sel } else { sel }
+            return "github:$stripped$eff_sel$sub_s"
+        }
+        return "git"
+    }
+    let gh_prefix = if clow.starts_with("https://github.com/") {
+        19u64
+    } else if clow.starts_with("http://github.com/") {
+        18u64
+    } else if clow.starts_with("ssh://github.com/") {
+        17u64
+    } else if clow.starts_with("git@github.com:") {
+        15u64
+    } else {
+        0u64
+    }
+    if gh_prefix > 0 {
+        if gh_prefix >= clean.len() { return "git" }
+        let rest = trim_trailing_slashes(clean[gh_prefix..clean.len()])
+        let stripped = if rest.ends_with(".git") && rest.len() > 4 {
+            rest[0..(rest.len() - 4)].clone()
+        } else {
+            rest
+        }
+        if core.is_safe_repo_slug(stripped) {
+            return "github:$stripped$sel$sub_s"
+        }
+        return "git"
+    }
+    if clow.starts_with("https://") || clow.starts_with("http://") {
+        if clean.contains("\\") { return "git" }
+        // Strip query/fragment from arbitrary URLs.
+        let q = clean.find("?") ?? clean.len()
+        let h = clean.find("#") ?? clean.len()
+        let cut = std.num.min(q, h)
+        return "git:${truncate_chars(clean[0..cut], 160)}$sel$sub_s"
+    }
+    "git"
+}
+
+priv fn parse_dep_source(toks: [Tok], mut pos: u64) -> str {
+    let tag = read_dotted_tag(toks, mut pos)
+    if tag == ".Blood" || tag == "DepSource.Blood" || tag == "Blood" {
+        if tk_at(toks, pos) == .LBrace { skip_balanced(toks, mut pos, .LBrace, .RBrace) }
+        return "blood"
+    }
+    if tag == ".Workspace" || tag == "DepSource.Workspace" {
+        if tk_at(toks, pos) == .LBrace { skip_balanced(toks, mut pos, .LBrace, .RBrace) }
+        return "workspace"
+    }
+    if (tag == ".Path" || tag == "DepSource.Path" || tag == "Path") && tk_at(toks, pos) == .LBrace {
+        pos += 1
+        let p = ""
+        loop {
+            skip_seps(toks, mut pos)
+            let k = tk_at(toks, pos)
+            if k == .RBrace { pos += 1; break }
+            if k == .Eof { break }
+            if k == .Ident && tk_at(toks, pos + 1) == .Colon {
+                let f = tk_text(toks, pos).clone()
+                pos += 2
+                if f == "path" { p = read_str_val(toks, mut pos) }
+                else { skip_value(toks, mut pos) }
+            } else {
+                skip_unexpected(toks, mut pos)
+            }
+        }
+        return if p.is_empty() { "path" } else { "path:$p" }
+    }
+    if (tag == ".Git" || tag == "DepSource.Git" || tag == "Git") && tk_at(toks, pos) == .LBrace {
+        pos += 1
+        let url = ""
+        let gtag = ""
+        let rev = ""
+        let branch = ""
+        let sub = ""
+        loop {
+            skip_seps(toks, mut pos)
+            let k = tk_at(toks, pos)
+            if k == .RBrace { pos += 1; break }
+            if k == .Eof { break }
+            if k == .Ident && tk_at(toks, pos + 1) == .Colon {
+                let f = tk_text(toks, pos).clone()
+                pos += 2
+                match f {
+                    "url" => url = read_str_val(toks, mut pos)
+                    "tag" => gtag = read_str_val(toks, mut pos)
+                    "rev" => rev = read_str_val(toks, mut pos)
+                    "branch" => branch = read_str_val(toks, mut pos)
+                    "path" => sub = read_str_val(toks, mut pos)
+                    _ => skip_value(toks, mut pos)
+                }
+            } else {
+                skip_unexpected(toks, mut pos)
+            }
+        }
+        return sanitize_git_dep_source(GitDepRef { url, tag: gtag, rev, branch, path: sub })
+    }
+    if tk_at(toks, pos) == .LBrace { skip_balanced(toks, mut pos, .LBrace, .RBrace) }
+    else if tk_at(toks, pos) == .LParen { skip_balanced(toks, mut pos, .LParen, .RParen) }
+    if tag.is_empty() { "workspace" } else { tag }
+}
+
+priv fn parse_deps_list(toks: [Tok], mut pos: u64) -> Vec<core.PkgDep> {
+    let out: Vec<core.PkgDep> = []
+    if tk_at(toks, pos) != .LBracket {
+        skip_value(toks, mut pos)
+        return out
+    }
+    pos += 1
+    loop {
+        skip_seps(toks, mut pos)
+        let k = tk_at(toks, pos)
+        if k == .RBracket { pos += 1; break }
+        if k == .Eof { break }
+        if k == .Ident || k == .Dot {
+            let _ = read_dotted_tag(toks, mut pos)
+            if tk_at(toks, pos) == .LBrace {
+                pos += 1
+                let d = core.PkgDep { source: "workspace" }
+                loop {
+                    skip_seps(toks, mut pos)
+                    let fk = tk_at(toks, pos)
+                    if fk == .RBrace { pos += 1; break }
+                    if fk == .Eof { break }
+                    if fk == .Ident && tk_at(toks, pos + 1) == .Colon {
+                        let f = tk_text(toks, pos).clone()
+                        pos += 2
+                        match f {
+                            "name" => d.name = read_str_val(toks, mut pos).trim().clone()
+                            "source" => d.source = parse_dep_source(toks, mut pos)
+                            "caps" => { d.caps = read_caps_list(toks, mut pos, 0).1 }
+                            "allow_ffi" => d.allow_ffi = read_bool_val(toks, mut pos)
+                            "allow_callbacks" => d.allow_callbacks = core.sort_dedup_strs(move read_str_list(toks, mut pos))
+                            _ => skip_value(toks, mut pos)
+                        }
+                    } else {
+                        skip_unexpected(toks, mut pos)
+                    }
+                }
+                if !d.name.is_empty() {
+                    out.push(d)
+                }
+            }
+        } else {
+            skip_unexpected(toks, mut pos)
+        }
+    }
+    out
+}
+
+priv fn parse_grants_list(toks: [Tok], mut pos: u64) -> Vec<core.PkgGrant> {
+    let out: Vec<core.PkgGrant> = []
+    if tk_at(toks, pos) != .LBracket {
+        skip_value(toks, mut pos)
+        return out
+    }
+    pos += 1
+    loop {
+        skip_seps(toks, mut pos)
+        let k = tk_at(toks, pos)
+        if k == .RBracket { pos += 1; break }
+        if k == .Eof { break }
+        if k == .Ident || k == .Dot {
+            let _ = read_dotted_tag(toks, mut pos)
+            if tk_at(toks, pos) == .LBrace {
+                pos += 1
+                let g = core.PkgGrant {}
+                loop {
+                    skip_seps(toks, mut pos)
+                    let fk = tk_at(toks, pos)
+                    if fk == .RBrace { pos += 1; break }
+                    if fk == .Eof { break }
+                    if fk == .Ident && tk_at(toks, pos + 1) == .Colon {
+                        let f = tk_text(toks, pos).clone()
+                        pos += 2
+                        match f {
+                            "via" => g.via = read_str_list(toks, mut pos)
+                            "caps" => { g.caps = read_caps_list(toks, mut pos, 0).1 }
+                            "allow_ffi" => g.allow_ffi = read_bool_val(toks, mut pos)
+                            "allow_callbacks" => g.allow_callbacks = core.sort_dedup_strs(move read_str_list(toks, mut pos))
+                            _ => skip_value(toks, mut pos)
+                        }
+                    } else {
+                        skip_unexpected(toks, mut pos)
+                    }
+                }
+                if g.via.len() >= 2 && (!g.caps.is_empty() || g.allow_ffi || !g.allow_callbacks.is_empty()) {
+                    out.push(g)
+                }
+            }
+        } else {
+            skip_unexpected(toks, mut pos)
+        }
+    }
+    out
+}
+
+priv fn cap_vec_len(move xs: Vec<str>, max_n: u64) -> Vec<str> {
+    let dedup = core.sort_dedup_strs(move xs)
+    if dedup.len() <= max_n {
+        dedup
+    } else {
+        dedup.slice(0, max_n)
+    }
+}
+
+/// Parses a `package.blood` manifest, returning `.None` unless it begins with `Package { name: "..." }`.
+pub fn parse_package_manifest(src: str) -> Option<ParsedPackage> {
+    let (toks, lead_docs, unterminated) = lex_manifest(src)
+    if unterminated { return .None }
+    let tv = toks.view_of()
+    let pos: u64 = 0
+    skip_leading_attrs(tv, mut pos)
+    if tk_at(tv, pos) != .Ident || tk_text(tv, pos) != "Package" || tk_at(tv, pos + 1) != .LBrace {
+        return .None
+    }
+    pos += 2
+    let (doc, mentions_unaudited) = summarize_doc_lines(lead_docs.view_of(), 200)
+    let pkg = ParsedPackage { doc, mentions_unaudited }
+    loop {
+        skip_seps(tv, mut pos)
+        let k = tk_at(tv, pos)
+        if k == .RBrace { break }
+        if k == .Eof { return .None }
+        if k == .Ident && tk_at(tv, pos + 1) == .Colon {
+            let field = tk_text(tv, pos).clone()
+            pos += 2
+            match field {
+                "name" => pkg.name = read_str_val(tv, mut pos).trim().clone()
+                "version" => pkg.version = read_str_val(tv, mut pos).trim().clone()
+                "src" => pkg.src = read_str_val(tv, mut pos).trim().clone()
+                "entry" => pkg.entry = read_str_val(tv, mut pos).trim().clone()
+                "toolchain" => pkg.toolchain = read_str_val(tv, mut pos).trim().clone()
+                "trust" => {
+                    let t = read_dotted_tag(tv, mut pos)
+                    pkg.trust = if t.starts_with(".") { t[1..t.len()].clone() } else { t }
+                }
+                "caps" => {
+                    let res = read_caps_list(tv, mut pos, 0)
+                    if res.0 {
+                        pkg.caps_declared = true
+                        pkg.caps = res.1
+                    } else {
+                        pkg.caps_declared = false
+                        pkg.caps = []
+                    }
+                }
+                "test_caps" => {
+                    pkg.test_caps = read_caps_list(tv, mut pos, 0).1
+                }
+                "ffi" => parse_ffi_val(tv, mut pos, mut pkg, 0)
+                "deps" => pkg.deps = parse_deps_list(tv, mut pos)
+                "grants" => pkg.grants = parse_grants_list(tv, mut pos)
+                _ => skip_value(tv, mut pos)
+            }
+        } else {
+            skip_unexpected(tv, mut pos)
+        }
+    }
+    if pkg.name.is_empty() {
+        return .None
+    }
+    pkg.ffi_symbols = cap_vec_len(move pkg.ffi_symbols, MAX_FFI_SYMBOLS)
+    pkg.ffi_c_sources = cap_vec_len(move pkg.ffi_c_sources, MAX_FFI_LIST)
+    pkg.ffi_libs = cap_vec_len(move pkg.ffi_libs, MAX_FFI_LIST)
+    pkg.ffi_frameworks = cap_vec_len(move pkg.ffi_frameworks, MAX_FFI_LIST)
+    .Some(pkg)
+}
+
+/// Parses a `workspace.blood` manifest, returning `.None` unless it begins with `Workspace { ... }`.
+pub fn parse_workspace_manifest(src: str) -> Option<ParsedWorkspace> {
+    let (toks, _, unterminated) = lex_manifest(src)
+    if unterminated { return .None }
+    let tv = toks.view_of()
+    let pos: u64 = 0
+    skip_leading_attrs(tv, mut pos)
+    if tk_at(tv, pos) != .Ident || tk_text(tv, pos) != "Workspace" || tk_at(tv, pos + 1) != .LBrace {
+        return .None
+    }
+    pos += 2
+    let ws = ParsedWorkspace {}
+    loop {
+        skip_seps(tv, mut pos)
+        let k = tk_at(tv, pos)
+        if k == .RBrace { break }
+        if k == .Eof { return .None }
+        if k == .Ident && tk_at(tv, pos + 1) == .Colon {
+            let field = tk_text(tv, pos).clone()
+            pos += 2
+            match field {
+                "members" => ws.members = read_str_list(tv, mut pos)
+                "default" => ws.default_members = read_str_list(tv, mut pos)
+                "toolchain" => ws.toolchain = read_str_val(tv, mut pos).trim().clone()
+                "grants" => ws.grants = parse_grants_list(tv, mut pos)
+                _ => skip_value(tv, mut pos)
+            }
+        } else {
+            skip_unexpected(tv, mut pos)
+        }
+    }
+    .Some(ws)
+}
+
+// ---------------------------------------------------------------------------
+// Core metadata parsers (`pkg/README.md`, `tools.json`, `stable.json`, tap, GQL)
+// ---------------------------------------------------------------------------
+
+priv fn split_readme_lhs(lhs: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pdepth: u64 = 0
+    let start: u64 = 0
+    let len = lhs.len()
+    for i in 0..len {
+        let b = lhs.byte(i)
+        if b == '(' {
+            pdepth += 1
+        } else if b == ')' && pdepth > 0 {
+            pdepth -= 1
+        } else if b == ',' && pdepth == 0 {
+            let part = lhs[start..i].trim()
+            if !part.is_empty() { out.push(part.clone()) }
+            start = i + 1
+        }
+    }
+    let tail = lhs[start..len].trim()
+    if !tail.is_empty() { out.push(tail.clone()) }
+    out
+}
+
+/// Parses `anomalyco/blood`'s `pkg/README.md` into `name -> { category, early, summary }`.
+pub fn parse_pkg_readme(text: str) -> Map<str, PkgReadmeMeta> {
+    let out: Map<str, PkgReadmeMeta> = Map.new()
+    let cat = ""
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("## ") {
+            cat = line[3..line.len()].trim().clone()
+            continue
+        }
+        if !line.starts_with("- `") {
+            continue
+        }
+        let colon = line.find(": ") ?? line.len()
+        if colon >= line.len() { continue }
+        let lhs = line[2..colon].trim()
+        let rhs = core.collapse_ws(line[(colon + 2)..line.len()])
+        let items = split_readme_lhs(lhs)
+        if items.is_empty() { continue }
+        let last_idx = items.len() - 1
+        let last_early = items[last_idx].contains("(early)")
+        let earlier_has_paren = for idx in 0..last_idx {
+            if items[idx].contains("(") { break true }
+        } else {
+            false
+        }
+        let shared_early = last_early && !earlier_has_paren
+        for item in items {
+            let item_early = item.contains("(early)") || shared_early
+            let paren = item.find("(") ?? item.len()
+            let head = item[0..paren]
+            let i: u64 = 0
+            while i < head.len() {
+                if head.byte(i) == '`' {
+                    let end = head.find_from("`", i + 1) ?? head.len()
+                    if end < head.len() && end > i + 1 {
+                        let name = head[(i + 1)..end].trim().clone()
+                        out.insert(name, PkgReadmeMeta {
+                            category: cat.clone(),
+                            early: item_early,
+                            summary: rhs.clone(),
+                        })
+                        i = end + 1
+                        continue
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct RawToolSpec {
+    priv app: Option<str> = .None
+    priv summary: Option<str> = .None
+    priv targets: Option<Vec<str>> = .None
+}
+
+/// Parses `.github/release/tools.json`.
+pub fn parse_tools_json(text: str) -> Vec<ToolReleaseSpec> fails { std.json.Bad } {
+    let m = std.json.decode<Map<str, RawToolSpec>>(text)?
+    let keys = m.keys()
+    keys.sort_by { a, b => std.text.cmp(a, b) }
+    let out: Vec<ToolReleaseSpec> = Vec.with_capacity(keys.len())
+    for k in keys {
+        if m.lookup(k) is .Some(v) {
+            let app_dir = match v.app {
+                .Some(a) => if a.trim().is_empty() { k.clone() } else { a.trim().clone() }
+                .None => k.clone()
+            }
+            out.push(ToolReleaseSpec {
+                tool: k.clone(),
+                app_dir,
+                summary: v.summary ?? "",
+                targets: v.targets ?? [],
+            })
+        }
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct RawStableTarget {
+    priv url: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct RawStableInner {
+    priv version: Option<str> = .None
+    priv rollout_percent: Option<u64> = .None
+    priv targets: Option<Map<str, RawStableTarget>> = .None
+}
+
+@derive(std.Json)
+priv struct RawStableDoc {
+    priv schema: Option<u64> = .None
+    priv app: Option<str> = .None
+    priv artifact: Option<str> = .None
+    priv channel: Option<str> = .None
+    priv release: Option<RawStableInner> = .None
+}
+
+/// Parses `https://anoma.ly/release/<tool>/cli/stable.json`, verifying schema, artifact, channel, app, and rollout.
+pub fn parse_stable_release_json(text: str, expected_app: str) -> Option<StableRelease> {
+    let doc = std.json.decode<RawStableDoc>(text) catch { std.json.Bad { .. } => return .None }
+    if doc.schema != .Some(1u64) { return .None }
+    if (doc.artifact ?? "") != "cli" { return .None }
+    if (doc.channel ?? "") != "stable" { return .None }
+    if !expected_app.is_empty() && (doc.app ?? "") != expected_app { return .None }
+    let .Some(rel) = doc.release else { return .None }
+    if rel.rollout_percent is .Some(rp) && rp == 0 { return .None }
+    let ver = (rel.version ?? "").trim().clone()
+    if ver.is_empty() { return .None }
+    let targets: Vec<str> = match rel.targets {
+        .Some(tm) => {
+            let ks = tm.keys()
+            ks.sort_by { a, b => std.text.cmp(a, b) }
+            ks
+        }
+        .None => []
+    }
+    .Some(StableRelease { version: ver, targets })
+}
+
+priv fn parse_semver_tag(t: str) -> Option<(u64, u64, u64, bool)> {
+    let body = if t.starts_with("v") && t.len() > 1 { t[1..t.len()] } else { t }
+    let plus = body.find("+") ?? body.len()
+    if plus < body.len() && plus + 1 >= body.len() { return .None }
+    let no_build = body[0..plus]
+    let dash = no_build.find("-") ?? no_build.len()
+    let is_pre = dash < no_build.len()
+    if is_pre && dash + 1 >= no_build.len() { return .None }
+    let core_ver = no_build[0..dash]
+    let d1 = core_ver.find(".") ?? core_ver.len()
+    if d1 >= core_ver.len() { return .None }
+    let d2 = core_ver.find_from(".", d1 + 1) ?? core_ver.len()
+    if d2 >= core_ver.len() { return .None }
+    let .Some(maj) = core.parse_u64_ascii(core_ver[0..d1]) else { return .None }
+    let .Some(min) = core.parse_u64_ascii(core_ver[(d1 + 1)..d2]) else { return .None }
+    let .Some(pat) = core.parse_u64_ascii(core_ver[(d2 + 1)..core_ver.len()]) else { return .None }
+    .Some((maj, min, pat, is_pre))
+}
+
+priv fn semver_gt(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool {
+    a.0 > b.0 || (a.0 == b.0 && (a.1 > b.1 || (a.1 == b.1 && a.2 > b.2)))
+}
+
+/// Picks the best safe release tag from a newest-first list of Git tag names.
+pub fn pick_best_tag(tags: [str]) -> Option<str> {
+    // Prefer highest numeric stable semver, else highest numeric prerelease (newest-first on tie), else newest safe tag.
+    let first_safe: Option<str> = .None
+    let best_stable: Option<((u64, u64, u64), str)> = .None
+    let best_pre: Option<((u64, u64, u64), str)> = .None
+    for raw in tags {
+        let t = raw.trim()
+        if !core.is_safe_git_tag(t) { continue }
+        if first_safe.is_none() { first_safe = .Some(t.clone()) }
+        if parse_semver_tag(t) is .Some(sv) {
+            let ver = (sv.0, sv.1, sv.2)
+            if !sv.3 {
+                let better = match best_stable {
+                    .Some(cur) => semver_gt(ver, cur.0)
+                    .None => true
+                }
+                if better { best_stable = .Some((ver, t.clone())) }
+            } else {
+                let better = match best_pre {
+                    .Some(cur) => semver_gt(ver, cur.0)
+                    .None => true
+                }
+                if better { best_pre = .Some((ver, t.clone())) }
+            }
+        }
+    }
+    if best_stable is .Some(bs) { return .Some(bs.1) }
+    if best_pre is .Some(bp) { return .Some(bp.1) }
+    first_safe
+}
+
+/// Builds a batched GraphQL query checking `isPrivate`, `isFork`, latest tags, and topics.
+pub fn build_pkg_gql_query(chunk: [str]) -> str {
+    let out = std.text.with_capacity(chunk.len() * 320 + 16)
+    out.push("query { ")
+    let first = true
+    for j in 0..chunk.len() {
+        let full = chunk[j]
+        if !is_valid_repo(full) { continue }
+        let slash = full.find("/") ?? 0
+        let owner = full[0..slash]
+        let repo = full[(slash + 1)..full.len()]
+        if !first { out.push(" ") }
+        first = false
+        out.push("r$j: repository(owner:\"$owner\", name:\"$repo\") {")
+        out.push(" nameWithOwner isPrivate isFork isArchived")
+        out.push(" refs(refPrefix: \"refs/tags/\", first: 10, orderBy: {field: TAG_COMMIT_DATE, direction: DESC}) { nodes { name } }")
+        out.push(" repositoryTopics(first: 12) { nodes { topic { name } } }")
+        out.push(" }")
+    }
+    if first { return "" }
+    out.push(" }")
+    out
+}
+
+@derive(std.Json)
+priv struct PkgGqlTagNode { priv name: Option<str> = .None }
+
+@derive(std.Json)
+priv struct PkgGqlRefs { priv nodes: Option<Vec<Option<PkgGqlTagNode>>> = .None }
+
+@derive(std.Json)
+priv struct PkgGqlTopic { priv name: Option<str> = .None }
+
+@derive(std.Json)
+priv struct PkgGqlTopicNode { priv topic: Option<PkgGqlTopic> = .None }
+
+@derive(std.Json)
+priv struct PkgGqlTopics { priv nodes: Option<Vec<Option<PkgGqlTopicNode>>> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PkgGqlRepo {
+    priv name_with_owner: Option<str> = .None
+    priv is_private: Option<bool> = .None
+    priv is_fork: Option<bool> = .None
+    priv is_archived: Option<bool> = .None
+    priv refs: Option<PkgGqlRefs> = .None
+    priv repository_topics: Option<PkgGqlTopics> = .None
+}
+
+@derive(std.Json)
+priv struct PkgGqlResp {
+    priv data: Option<Map<str, Option<PkgGqlRepo>>> = .None
+    priv errors: Option<Vec<GqlError>> = .None
+    priv message: Option<str> = .None
+}
+
+/// Parses one batched GraphQL response from `build_pkg_gql_query`, failing closed on private/fork/unknown/redirected repos.
+pub fn parse_pkg_gql_batch(body: str, chunk: [str]) -> PkgGqlOutcome {
+    let any_valid = for full in chunk {
+        if is_valid_repo(full) { break true }
+    } else {
+        false
+    }
+    if !any_valid {
+        let invalid: Vec<str> = Vec.with_capacity(chunk.len())
+        for full in chunk { invalid.push(full.clone()) }
+        return .Ok { metas: [], unavailable: invalid, transient: [] }
+    }
+    let resp = std.json.decode<PkgGqlResp>(body) catch {
+        e => return .Transient { reason: "invalid JSON: ${e.format()}" }
+    }
+    let .Some(data) = resp.data else {
+        let reason = match resp.message {
+            .Some(m) => if m.is_empty() { "missing data" } else { truncate_chars(m, 200) }
+            .None => "missing data"
+        }
+        return .Transient { reason }
+    }
+    let perm: Set<str> = Set.new()
+    let trans_set: Set<str> = Set.new()
+    for err in resp.errors ?? [] {
+        if err.path is .Some(p) && p.root is .Some(alias) {
+            let kind = err.err_type ?? ""
+            if kind == "NOT_FOUND" || kind == "FORBIDDEN" {
+                let _ = perm.insert(alias.clone())
+            } else {
+                let _ = trans_set.insert(alias.clone())
+            }
+        }
+    }
+    let metas: Vec<PkgRepoMeta> = []
+    let unavailable: Vec<str> = []
+    let transient: Vec<str> = []
+    for j in 0..chunk.len() {
+        let full = chunk[j]
+        if !is_valid_repo(full) {
+            unavailable.push(full.clone())
+            continue
+        }
+        let alias = "r$j"
+        let entry = data.lookup(alias) ?? .None
+        let .Some(r) = entry else {
+            if perm.contains(alias) && !trans_set.contains(alias) {
+                unavailable.push(full.clone())
+            } else {
+                transient.push(full.clone())
+            }
+            continue
+        }
+        // Reject rename/transfer redirects so a different or denylisted repo cannot sneak in.
+        let .Some(nwo) = r.name_with_owner else {
+            unavailable.push(full.clone())
+            continue
+        }
+        if std.text.ascii_lower_str(nwo) != std.text.ascii_lower_str(full) {
+            unavailable.push(full.clone())
+            continue
+        }
+        // Fail closed: explicit private/fork is unavailable; any transient alias error retries later.
+        if r.is_private == .Some(true) || r.is_fork == .Some(true) {
+            unavailable.push(full.clone())
+            continue
+        }
+        if trans_set.contains(alias) {
+            transient.push(full.clone())
+            continue
+        }
+        if r.is_private != .Some(false) || r.is_fork != .Some(false) {
+            unavailable.push(full.clone())
+            continue
+        }
+        let tags: Vec<str> = []
+        if r.refs is .Some(rf) {
+            for node in rf.nodes ?? [] {
+                if node is .Some(tn) && tn.name is .Some(nm) {
+                    tags.push(nm.clone())
+                }
+            }
+        }
+        let topics: Vec<str> = []
+        if r.repository_topics is .Some(rt) {
+            for node in rt.nodes ?? [] {
+                if node is .Some(tn) && tn.topic is .Some(tp) && tp.name is .Some(nm) {
+                    let clean = std.text.ascii_lower_str(nm.trim())
+                    if !clean.is_empty() && topics.len() < 12 {
+                        topics.push(clean)
+                    }
+                }
+            }
+        }
+        metas.push(PkgRepoMeta {
+            name: full.clone(),
+            is_public: true,
+            archived: r.is_archived ?? false,
+            latest_tag: pick_best_tag(tags.view_of()),
+            topics: core.sort_dedup_strs(move topics),
+        })
+    }
+    .Ok { metas, unavailable, transient }
+}

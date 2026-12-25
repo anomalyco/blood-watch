@@ -8,7 +8,7 @@ pub enum ResolvedRoute {
     NotFound
 }
 
-/// Serve `dist/` over local HTTP/1.1 with production headers.
+/// Serve `dist/` over local HTTP/1.1 with production headers and live package search endpoints.
 @derive(cli.Command, Eq, std.Show)
 pub struct ServeOpts {
     /// Directory to serve
@@ -98,6 +98,9 @@ pub fn resolve_request_target(target: str, base: str) -> ResolvedRoute {
     if stripped == "/" {
         return .File { rel: "index.html", url_path: "/" }
     }
+    if stripped == "/packages" {
+        return .Redirect { location: "$base/packages/$query" }
+    }
     let trailing = stripped.ends_with("/")
     let body_end = if trailing { stripped.len() - 1 } else { stripped.len() }
     if body_end <= 1 {
@@ -122,15 +125,35 @@ pub fn resolve_request_target(target: str, base: str) -> ResolvedRoute {
 /// Returns the MIME `Content-Type` header value for a served relative file path.
 pub fn content_type_for(rel: str) -> str {
     let mime = std.mime.from_path(rel) ?? "application/octet-stream"
-    if mime == "text/markdown" {
-        return "text/plain; charset=utf-8"
-    }
     if mime.starts_with("text/") || mime == "application/json" ||
-        mime == "application/xml" || mime == "application/manifest+json" {
+        mime == "application/xml" || mime == "application/manifest+json"
+    {
         "$mime; charset=utf-8"
     } else {
         mime
     }
+}
+
+/// Computes a strong quoted `ETag` (`"<16-hex-sha256>"`) for `body`.
+pub fn compute_etag(body: [u8]) -> str {
+    let hex = std.enc.hex_str(std.crypto.sha256(body))
+    "\"${hex[0..16]}\""
+}
+
+/// Returns `true` when an `If-None-Match` header matches `etag` (RFC 9110 weak comparison, `*`, or list).
+pub fn etag_matches(inm: str, etag: str) -> bool {
+    let t = inm.trim()
+    if t.is_empty() || etag.is_empty() { return false }
+    if t == "*" { return true }
+    let want = if etag.starts_with("W/") { etag[2..etag.len()].clone() } else { etag.clone() }
+    for part in t.split(",") {
+        let p = part.trim()
+        let cand = if p.starts_with("W/") { p[2..p.len()].clone() } else { p.clone() }
+        if cand == want {
+            return true
+        }
+    }
+    false
 }
 
 /// Builds an `http.Response` with `core.headers_for` applied as the single source of truth.
@@ -155,56 +178,520 @@ pub fn build_response(
     resp
 }
 
-priv fn read_regular_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
-    if st.kind != .File { return .None }
-    (try std.sys.Fs.read(path)).ok()
+priv fn should_etag(url_path: str) -> bool {
+    url_path == "/index.json" ||
+        url_path == "/llms.txt" ||
+        url_path == "/llms-full.txt" ||
+        url_path == "/packages/llms.txt" ||
+        url_path == "/packages/llms-full.txt" ||
+        url_path.starts_with("/data/") ||
+        url_path.ends_with(".md")
+}
+
+priv fn build_etag_response(
+    url_path: str,
+    content_type: str,
+    move body: Vec<u8>,
+    inm: str,
+    vary_accept: bool,
+    cors: bool,
+) -> http.Response {
+    let extra: Vec<(str, str)> = []
+    if vary_accept {
+        extra.push(("Vary", "Accept"))
+    }
+    if cors {
+        extra.push(("Access-Control-Allow-Origin", "*"))
+    }
+    if should_etag(url_path) || vary_accept {
+        let etag = compute_etag(body.view_of())
+        extra.push(("ETag", etag.clone()))
+        if !inm.is_empty() && etag_matches(inm, etag) {
+            let empty: Vec<u8> = []
+            return build_response(304, url_path, "", move empty, extra.view_of())
+        }
+    }
+    build_response(200, url_path, content_type, move body, extra.view_of())
+}
+
+/// Reads a regular file at `rel` beneath `root`, rejecting symlinks on every intermediate directory and the leaf.
+priv fn read_regular_file_under(root: str, rel: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if rel.is_empty() || rel.starts_with("/") { return .None }
+    let parts: Vec<str> = []
+    for seg in rel.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." { return .None }
+        parts.push(seg.clone())
+    }
+    if parts.is_empty() { return .None }
+    let cur = root.clone()
+    for i in 0..parts.len() {
+        cur = std.path.join(cur, parts[i])
+        let st = std.sys.Fs.lstat(cur) catch { std.sys.IoError { .. } => return .None }
+        if i + 1 < parts.len() {
+            if st.kind != .Dir { return .None }
+        } else if st.kind != .File {
+            return .None
+        }
+    }
+    (try std.sys.Fs.read(cur)).ok()
+}
+
+priv fn not_found_response_with(dir: str, vary_accept: bool) -> http.Response needs { std.sys.Fs } {
+    let extra: Vec<(str, str)> = []
+    if vary_accept {
+        extra.push(("Vary", "Accept"))
+    }
+    if read_regular_file_under(dir, "404.html") is .Some(page) {
+        build_response(404, "/404.html", "text/html; charset=utf-8", move page, extra.view_of())
+    } else {
+        let msg = std.bytes.of_str("Not Found\n")
+        build_response(404, "/404.html", "text/plain; charset=utf-8", move msg, extra.view_of())
+    }
 }
 
 priv fn not_found_response(dir: str) -> http.Response needs { std.sys.Fs } {
+    not_found_response_with(dir, false)
+}
+
+priv fn api_error_with(status: u16, url_path: str, code: str, msg: str, extra: [(str, str)]) -> http.Response {
+    let payload = std.json.encode(core.PkgErrorResponse {
+        ok: false,
+        code: code.clone(),
+        error: msg.clone(),
+    })
+    let body = std.bytes.of_str("$payload\n")
+    build_response(status, url_path, "application/json; charset=utf-8", move body, extra)
+}
+
+priv fn api_error(status: u16, url_path: str, code: str, msg: str) -> http.Response {
     let no_extra: Vec<(str, str)> = []
-    if read_regular_file(std.path.join(dir, "404.html")) is .Some(page) {
-        build_response(404, "/404.html", "text/html; charset=utf-8", move page, no_extra)
-    } else {
-        let msg = std.bytes.of_str("Not Found\n")
-        build_response(404, "/404.html", "text/plain; charset=utf-8", move msg, no_extra)
+    api_error_with(status, url_path, code, msg, no_extra)
+}
+
+/// Auto-reloading in-memory cache of `dist/index.json` keyed by file identity, size, and mtime.
+priv struct IndexCache {
+    has_stat: bool
+    failed_stat: bool
+    dev: u64
+    inode: u64
+    len: u64
+    mtime_ns: i64
+    index: Option<core.PkgIndex>
+}
+
+priv fn record_cache_stat(mut cache: IndexCache, st: std.sys.Stat, failed: bool) {
+    cache.has_stat = true
+    cache.failed_stat = failed
+    cache.dev = st.dev
+    cache.inode = st.inode
+    cache.len = st.len
+    cache.mtime_ns = st.modified.ns
+}
+
+priv fn refresh_index_cache(mut cache: IndexCache, dir: str) needs { std.sys.Fs } {
+    let path = std.path.join(dir, "index.json")
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                cache.index = .None
+                cache.has_stat = false
+                cache.failed_stat = false
+            }
+            return
+        }
+    }
+    if st.kind != .File {
+        cache.index = .None
+        cache.has_stat = false
+        cache.failed_stat = false
+        return
+    }
+    if cache.has_stat && cache.dev == st.dev && cache.inode == st.inode &&
+        cache.len == st.len && cache.mtime_ns == st.modified.ns &&
+        (cache.index.is_some() || cache.failed_stat)
+    {
+        return
+    }
+    let .Ok(raw) = (try std.sys.Fs.read(path)) else {
+        // Retain last-good `cache.index` on transient read error.
+        return
+    }
+    let stable = match try std.sys.Fs.lstat(path) {
+        .Ok(st2) => st2.kind == .File && st2.dev == st.dev && st2.inode == st.inode &&
+            st2.len == st.len && st2.modified.ns == st.modified.ns
+        .Err(_) => false
+    }
+    match try std.json.decode_bytes<core.PkgIndex>(raw) {
+        .Ok(idx) => {
+            if idx.schema_version == core.PKG_SCHEMA_VERSION && idx.format == core.PKG_FORMAT {
+                cache.index = .Some(idx)
+                if stable {
+                    record_cache_stat(mut cache, st, false)
+                } else {
+                    cache.has_stat = false
+                    cache.failed_stat = false
+                }
+            } else if stable {
+                record_cache_stat(mut cache, st, true)
+            }
+        }
+        .Err(_) => {
+            // Retain last-good `cache.index`, but memoize the bad stat so corrupt files are not re-parsed per request.
+            if stable {
+                record_cache_stat(mut cache, st, true)
+            }
+        }
     }
 }
 
-priv fn handle_static(req: http.Request, dir: str, base: str) -> http.Response needs { std.sys.Fs } {
-    let method = req.method()
-    if method != .Get && method != .Head {
+priv fn handle_api_search(index: core.PkgIndex, query_str: str, want_md: bool, inm: str) -> http.Response {
+    let pairs = core.parse_query(query_str)
+    let q = match core.parse_pkg_query(pairs.view_of(), true) {
+        .Ok(pq) => pq
+        .Err(e) => return api_error(400, "/api/search", e.code, e.message)
+    }
+    let idxs = core.search_packages(index, q)
+    let as_md = q.format == "md" || (q.format.is_empty() && want_md)
+    if as_md {
+        let md = core.render_search_md(index, q, idxs.view_of())
+        let body = std.bytes.of_str(md)
+        return build_etag_response("/api/search", "text/markdown; charset=utf-8", move body, inm, true, false)
+    }
+    let resp = core.build_search_response(index, q, idxs.view_of())
+    let json = std.json.encode(resp)
+    let body = std.bytes.of_str("$json\n")
+    build_etag_response("/api/search", "application/json; charset=utf-8", move body, inm, true, false)
+}
+
+priv fn handle_api_info(index: core.PkgIndex, dir: str, query_str: str, want_md: bool, inm: str) -> http.Response needs { std.sys.Fs } {
+    let pairs = core.parse_query(query_str)
+    let raw_id = ""
+    let fmt = ""
+    for kv in pairs {
+        if kv.0 == "id" { raw_id = kv.1.trim().clone() }
+        else if kv.0 == "format" { fmt = std.text.ascii_lower_str(kv.1.trim()) }
+    }
+    if raw_id.is_empty() {
+        return api_error(400, "/api/info", "missing_param", "missing required query parameter: id")
+    }
+    if !fmt.is_empty() && fmt != "json" && fmt != "md" && fmt != "markdown" {
+        return api_error(400, "/api/info", "invalid_param", "invalid format: '$fmt' (expected json or md)")
+    }
+    let .Some(pi) = core.resolve_pkg_id(index, raw_id) else {
+        return api_error(404, "/api/info", "not_found", "package not found: $raw_id")
+    }
+    let pkg = index.packages[pi]
+    let md_bytes: Option<Vec<u8>> = match core.pkg_md_rel_path(pkg.id) {
+        .Some(rel) => read_regular_file_under(dir, rel)
+        .None => .None
+    }
+    let as_md = fmt == "md" || fmt == "markdown" || (fmt.is_empty() && want_md)
+    if as_md {
+        if md_bytes is .Some(b) {
+            return build_etag_response("/api/info", "text/markdown; charset=utf-8", move b, inm, true, false)
+        }
+        let extra: Vec<(str, str)> = []
+        if fmt.is_empty() && want_md {
+            extra.push(("Vary", "Accept"))
+        }
+        return api_error_with(404, "/api/info", "not_found", "markdown sheet missing for ${pkg.id}", extra.view_of())
+    }
+    let sigs: Vec<str> = match md_bytes {
+        .Some(b) => match try std.text.from_utf8_slice(b) {
+            .Ok(txt) => core.extract_md_api_signatures(txt)
+            .Err(_) => []
+        }
+        .None => []
+    }
+    let resp = core.PkgInfoResponse {
+        ok: true,
+        schema_version: core.PKG_SCHEMA_VERSION,
+        generated_at: index.generated_at.clone(),
+        package: pkg.clone(),
+        api_signatures: sigs,
+        docs_md_url: pkg.docs_md_url.clone(),
+    }
+    let json = std.json.encode(resp)
+    let body = std.bytes.of_str("$json\n")
+    build_etag_response("/api/info", "application/json; charset=utf-8", move body, inm, true, false)
+}
+
+/// Restricts Markdown alias stems to `<pkg>`, `apps/<tool>`, or `github/<owner>/<repo>[/<sub>]`.
+priv fn is_allowed_pkg_alias_sub(stem: str) -> bool {
+    if stem.is_empty() || stem == "index.html" { return false }
+    if !stem.contains("/") {
+        return core.is_safe_subpath(stem)
+    }
+    if stem.starts_with("apps/") {
+        let tool = stem[5..stem.len()]
+        return !tool.is_empty() && !tool.contains("/") && core.is_safe_subpath(tool)
+    }
+    if stem.starts_with("github/") {
+        let rest = stem[7..stem.len()]
+        let s1 = rest.find("/") ?? rest.len()
+        if s1 == 0 || s1 + 1 >= rest.len() { return false }
+        let after_owner = rest[(s1 + 1)..rest.len()]
+        let s2 = after_owner.find("/") ?? after_owner.len()
+        let owner = rest[0..s1]
+        let repo = after_owner[0..s2]
+        if !core.is_safe_repo_slug("$owner/$repo") { return false }
+        if s2 < after_owner.len() {
+            let sub = after_owner[(s2 + 1)..after_owner.len()]
+            if sub.is_empty() || !core.is_safe_subpath(sub) { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn find_pkg_md_alias(dir: str, rel: str, index_opt: Option<core.PkgIndex>) -> Option<(str, Vec<u8>)> needs { std.sys.Fs } {
+    if rel.ends_with("/index.html") { return .None }
+    // Strip optional leading `packages/` and at most one trailing `.md`.
+    let sub = if rel.starts_with("packages/") { rel[9..rel.len()].clone() } else { rel.clone() }
+    if sub.is_empty() || sub == "index.html" { return .None }
+    let stem = if sub.ends_with(".md") {
+        if sub.len() <= 3 { return .None }
+        let s = sub[0..(sub.len() - 3)].clone()
+        if std.text.ascii_lower_str(s).ends_with(".md") { return .None }
+        s
+    } else {
+        sub.clone()
+    }
+    if !is_allowed_pkg_alias_sub(stem) { return .None }
+    let md_sub = "$stem.md"
+    let direct_rel = "packages/$md_sub"
+    if read_regular_file_under(dir, direct_rel) is .Some(b) {
+        return .Some(("/$direct_rel", b))
+    }
+    // Try `packages/apps/<tool>.md` for bare tool names like `/bgrep.md`.
+    if !md_sub.contains("/") {
+        let app_rel = "packages/apps/$md_sub"
+        if read_regular_file_under(dir, app_rel) is .Some(b) {
+            return .Some(("/$app_rel", b))
+        }
+    }
+    // Fall back to canonical `resolve_pkg_id` (e.g. workspace-only `/github/anomalyco/thorn.md` -> primary member).
+    if index_opt is .Some(idx) {
+        if core.resolve_pkg_id(idx, stem) is .Some(pi) {
+            if core.pkg_md_rel_path(idx.packages[pi].id) is .Some(prel) {
+                if read_regular_file_under(dir, prel) is .Some(b) {
+                    return .Some(("/$prel", b))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Normalized request inputs accepted by `dispatch_serve_request`.
+pub struct ServeRequest {
+    pub is_get_or_head: bool = true
+    pub target: str = ""
+    pub accept: str = ""
+    pub if_none_match: str = ""
+    pub dir: str = ""
+    pub base: str = ""
+}
+
+priv fn dispatch_resolved_request(
+    req: ServeRequest,
+    route: ResolvedRoute,
+    index_opt: Option<core.PkgIndex>,
+) -> http.Response needs { std.sys.Fs } {
+    let target = req.target
+    let accept = req.accept
+    let inm = req.if_none_match
+    let dir = req.dir
+    let base = req.base
+    if !req.is_get_or_head {
         let allow: Vec<(str, str)> = [("Allow", "GET, HEAD")]
+        if route is .File { url_path, .. } && url_path.starts_with("/api/") {
+            return api_error_with(405, url_path, "method_not_allowed", "method not allowed", allow.view_of())
+        }
         let msg = std.bytes.of_str("Method Not Allowed\n")
         return build_response(405, "/", "text/plain; charset=utf-8", move msg, allow)
     }
-    let off = req.head.target.off.to_u64()
-    let end = off + req.head.target.len.to_u64()
-    let target = std.text.from_utf8_slice(req.rx.view_range(off, end)) catch {
-        std.Malformed { .. } => return not_found_response(dir)
-    }
-    let no_extra: Vec<(str, str)> = []
-    match resolve_request_target(target, base) {
+    let want_md = core.accepts_markdown(accept)
+    let want_api_md = core.accepts_markdown_over_json(accept)
+    let qpos = target.find("?") ?? target.len()
+    let query_str = if qpos < target.len() { target[qpos..target.len()].clone() } else { "" }
+
+    match route {
         .Redirect { location } => {
-            let loc: Vec<(str, str)> = [("Location", location)]
+            // Serve `packages/llms.txt` directly on `GET /packages` when `Accept: text/markdown`.
+            let pkg_loc = "$base/packages/"
+            let is_pkg_redir = location == pkg_loc || location.starts_with("$pkg_loc?")
+            if want_md && is_pkg_redir {
+                if read_regular_file_under(dir, "packages/llms.txt") is .Some(b) {
+                    return build_etag_response("/packages/", "text/markdown; charset=utf-8", move b, inm, true, true)
+                }
+            }
+            let loc: Vec<(str, str)> = [("Location", location.clone())]
+            if is_pkg_redir {
+                loc.push(("Vary", "Accept"))
+            }
             let empty: Vec<u8> = []
             build_response(301, "/", "", move empty, loc)
         }
         .File { rel, url_path } => {
-            if read_regular_file(std.path.join(dir, rel)) is .Some(body) {
-                build_response(200, url_path, content_type_for(rel), move body, no_extra)
-            } else {
-                not_found_response(dir)
+            if url_path == "/api/search" {
+                let .Some(idx) = index_opt else {
+                    return api_error(404, "/api/search", "index_unavailable", "package index (index.json) is not built in this directory")
+                }
+                return handle_api_search(idx, query_str, want_api_md, inm)
             }
+            if url_path == "/api/info" {
+                let .Some(idx) = index_opt else {
+                    return api_error(404, "/api/info", "index_unavailable", "package index (index.json) is not built in this directory")
+                }
+                return handle_api_info(idx, dir, query_str, want_api_md, inm)
+            }
+            if url_path.starts_with("/api/") {
+                return api_error(404, url_path, "not_found", "unknown API endpoint: $url_path")
+            }
+            // Content negotiation on `/` and `/packages/`.
+            if url_path == "/" {
+                if want_md {
+                    if read_regular_file_under(dir, "llms.txt") is .Some(b) {
+                        return build_etag_response("/", "text/markdown; charset=utf-8", move b, inm, true, true)
+                    }
+                }
+                if read_regular_file_under(dir, rel) is .Some(b) {
+                    return build_etag_response("/", "text/html; charset=utf-8", move b, inm, true, false)
+                }
+                return not_found_response(dir)
+            }
+            if url_path == "/packages/" {
+                if want_md {
+                    if read_regular_file_under(dir, "packages/llms.txt") is .Some(b) {
+                        return build_etag_response("/packages/", "text/markdown; charset=utf-8", move b, inm, true, true)
+                    }
+                }
+                if read_regular_file_under(dir, rel) is .Some(b) {
+                    return build_etag_response("/packages/", "text/html; charset=utf-8", move b, inm, true, false)
+                }
+                return not_found_response(dir)
+            }
+            if read_regular_file_under(dir, rel) is .Some(body) {
+                return build_etag_response(url_path, content_type_for(rel), move body, inm, false, false)
+            }
+            // Markdown aliases: `/<pkg>.md`, `/github/<owner>/<repo>.md`, `/packages/<pkg>`, and `Accept: text/markdown` on `/<pkg>`.
+            if rel.ends_with(".md") {
+                if find_pkg_md_alias(dir, rel, index_opt) is .Some(hit) {
+                    return build_etag_response(hit.0, "text/markdown; charset=utf-8", move hit.1, inm, false, false)
+                }
+                return not_found_response(dir)
+            }
+            if rel.starts_with("packages/") {
+                if find_pkg_md_alias(dir, rel, index_opt) is .Some(hit) {
+                    if want_md {
+                        return build_etag_response(hit.0, "text/markdown; charset=utf-8", move hit.1, inm, true, false)
+                    }
+                    let loc: Vec<(str, str)> = [("Location", "$base${hit.0}"), ("Vary", "Accept")]
+                    let empty: Vec<u8> = []
+                    return build_response(302, "/", "", move empty, loc)
+                }
+                return not_found_response(dir)
+            }
+            if !rel.ends_with("/index.html") && is_allowed_pkg_alias_sub(rel) {
+                if want_md {
+                    if find_pkg_md_alias(dir, rel, index_opt) is .Some(hit) {
+                        return build_etag_response(hit.0, "text/markdown; charset=utf-8", move hit.1, inm, true, false)
+                    }
+                }
+                return not_found_response_with(dir, true)
+            }
+            not_found_response(dir)
         }
         .NotFound => not_found_response(dir)
     }
 }
 
-priv layer StaticSite(dir: str, base: str): http.App needs { std.sys.Fs } {
+/// Request dispatcher shared by `StaticSite` and unit tests.
+priv fn dispatch_serve_request(
+    req: ServeRequest,
+    index_opt: Option<core.PkgIndex>,
+) -> http.Response needs { std.sys.Fs } {
+    let route = resolve_request_target(req.target, req.base)
+    dispatch_resolved_request(req, route, index_opt)
+}
+
+/// Joins repeated HTTP request header lines matching lowercase `name_lower` with `", "` (RFC 9110 §5.3).
+priv fn join_request_headers(req: http.Request, name_lower: str) -> str {
+    let off = req.head.headers.off.to_u64()
+    let end = off + req.head.headers.len.to_u64()
+    if end > req.rx.len() || off >= end {
+        return req.header(name_lower) ?? ""
+    }
+    let raw = std.text.from_utf8_slice(req.rx.view_range(off, end)) catch {
+        std.Malformed { .. } => return req.header(name_lower) ?? ""
+    }
+    let out = ""
+    for line in raw.lines() {
+        let colon = line.find(":") ?? line.len()
+        if colon == line.len() { continue }
+        let k = std.text.ascii_lower_str(line[0..colon].clone())
+        if k != name_lower { continue }
+        let v = line[(colon + 1)..line.len()].trim()
+        if v.is_empty() { continue }
+        out = if out.is_empty() { v.clone() } else { "$out, $v" }
+    }
+    out
+}
+
+priv fn handle_static(req: http.Request, dir: str, base: str, cache_h: u64) -> http.Response needs { std.sys.Fs } {
+    let method = req.method()
+    let is_ok = method == .Get || method == .Head
+    let off = req.head.target.off.to_u64()
+    let end = off + req.head.target.len.to_u64()
+    let target = std.text.from_utf8_slice(req.rx.view_range(off, end)) catch {
+        std.Malformed { .. } => return not_found_response(dir)
+    }
+    let route = resolve_request_target(target, base)
+    let accept = if is_ok { join_request_headers(req, "accept") } else { "" }
+    let inm = if is_ok { join_request_headers(req, "if-none-match") } else { "" }
+    let want_md = is_ok && core.accepts_markdown(accept)
+    let (needs_index, api_path): (bool, str) = if !is_ok {
+        (false, "")
+    } else {
+        match route {
+            .File { rel, url_path } => {
+                let is_api = url_path == "/api/search" || url_path == "/api/info"
+                let need = is_api || rel.ends_with(".md") ||
+                    (rel.starts_with("packages/") && !rel.ends_with("/index.html")) ||
+                    (want_md && url_path != "/" && !rel.ends_with("/index.html") && is_allowed_pkg_alias_sub(rel))
+                (need, if is_api { url_path.clone() } else { "" })
+            }
+            .Redirect { .. } | .NotFound => (false, "")
+        }
+    }
+    let sreq = ServeRequest {
+        is_get_or_head: is_ok,
+        target: target.clone(),
+        accept,
+        if_none_match: inm,
+        dir: dir.clone(),
+        base: base.clone(),
+    }
+    if needs_index && cache_h != 0 {
+        if std.hot.try_box_take<IndexCache>(cache_h) is .Some(c) {
+            let cache = c
+            refresh_index_cache(mut cache, dir)
+            let resp = dispatch_resolved_request(sreq, route, cache.index)
+            std.hot.box_put(cache_h, move cache)
+            return resp
+        }
+        if !api_path.is_empty() {
+            return api_error(503, api_path, "busy", "index cache temporarily unavailable")
+        }
+    }
+    dispatch_resolved_request(sreq, route, .None)
+}
+
+priv layer StaticSite(dir: str, base: str, cache_h: u64): http.App needs { std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
     fn handle(mut req: http.Request) -> http.Response {
-        handle_static(req, dir, base)
+        handle_static(req, dir, base, cache_h)
     }
 }
 
@@ -223,9 +710,17 @@ pub fn run_serve(opts: ServeOpts) needs { std.sys.Fs, std.sys.Net, std.sys.Poll,
         e => fail cli_io_err("listen ${opts.host}:${opts.port}", e)
     }
     defer std.sys.Net.close_quiet(move listener)
+    let init_cache = IndexCache { has_stat: false, failed_stat: false, dev: 0, inode: 0, len: 0, mtime_ns: 0, index: .None }
+    refresh_index_cache(mut init_cache, opts.dir)
+    let pkg_note = match init_cache.index {
+        .Some(idx) => " (${idx.packages.len()} packages indexed for /api/search)"
+        .None => ""
+    }
+    let cache_h = std.hot.box_new(move init_cache)
+    defer { let _ = std.hot.try_box_drop<IndexCache>(cache_h) }
     let bound_port = std.sys.Net.local_port(listener) ?? opts.port
-    cli_println("Serving ${opts.dir} at http://${opts.host}:$bound_port$base/")?
-    provide { StaticSite(opts.dir.clone(), base) } {
+    cli_println("Serving ${opts.dir} at http://${opts.host}:$bound_port$base/$pkg_note")?
+    provide { StaticSite(opts.dir.clone(), base, cache_h) } {
         http.serve_on(listener, http.ServeOptions {}, { _ => .Continue }) catch {
             std.sys.IoError { kind, path, .. } => fail .Fail { msg: "serve ($path): ${kind.message()}" }
             _ => fail .Fail { msg: "serve: route conflict" }

@@ -736,6 +736,148 @@ priv fn make_git_fetch_cmd(tmp_dir: str, git_env: Vec<str>, repo: str, oids: [st
     cmd
 }
 
+/// Result of initializing and fetching one bounded wave of anonymous bare `git` repositories.
+priv struct FetchedWave {
+    pub jobs: Vec<BlobJob>
+    pub dirs: Vec<str>
+    pub ok: Vec<bool>
+    pub failed: Vec<str>
+}
+
+/// Initializes temporary bare `git` repos and fetches exact blob OIDs anonymously for `order[start..end]`.
+priv fn fetch_anon_git_wave(
+    need: [(str, Vec<(str, u64)>)],
+    order: [u64],
+    start: u64,
+    end: u64,
+    workers: u64,
+    git_env: Vec<str>,
+    log_prefix: str,
+) -> FetchedWave needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let jobs: Vec<BlobJob> = []
+    let dirs: Vec<str> = []
+    let failed: Vec<str> = []
+    for pos in start..end {
+        let i = order[pos]
+        let repo = need[i].0
+        let .Some(job) = make_blob_job(repo, need[i].1.view_of()) else {
+            std.sys.Stdio.eprintln("$log_prefix   blob fetch failed for $repo: invalid repo or oid")
+            failed.push(repo.clone())
+            continue
+        }
+        match try make_temp_git_dir(i) {
+            .Err(e) => {
+                std.sys.Stdio.eprintln("$log_prefix   blob fetch failed for $repo: tempdir ${e.kind.message()}")
+                failed.push(repo.clone())
+            }
+            .Ok(d) => {
+                jobs.push(job)
+                dirs.push(d)
+            }
+        }
+    }
+
+    // 1. Initialize temporary bare repositories in parallel.
+    let ok: Vec<bool> = Vec.with_capacity(jobs.len())
+    let init_cmds: Vec<std.sys.Command> = Vec.with_capacity(jobs.len())
+    for j in 0..jobs.len() {
+        ok.push(true)
+        let cmd = std.sys.command("git")
+        std.sys.arg(mut cmd, "init")
+        std.sys.arg(mut cmd, "-q")
+        std.sys.arg(mut cmd, "--bare")
+        if jobs[j].is_sha256 {
+            std.sys.arg(mut cmd, "--object-format=sha256")
+        }
+        std.sys.arg(mut cmd, dirs[j])
+        cmd.env = .Some(git_env.clone())
+        std.sys.timeout(mut cmd, 20 * SEC_NS)
+        init_cmds.push(cmd)
+    }
+    if !init_cmds.is_empty() {
+        match try std.sys.run_capture_batch(init_cmds, workers) {
+            .Err(e) => {
+                for j in 0..jobs.len() {
+                    ok[j] = false
+                    std.sys.Stdio.eprintln("$log_prefix   blob fetch failed for ${jobs[j].repo}: git init ${e.kind.message()}")
+                    failed.push(jobs[j].repo.clone())
+                }
+            }
+            .Ok(outs) => {
+                for j in 0..outs.len() {
+                    let bo = outs[j]
+                    if bo.spawn is .Some(_) || bo.timed_out || exit_code(bo.status) != 0 {
+                        ok[j] = false
+                        let msg = truncate_chars(std.text.from_utf8_lossy(bo.stderr).trim(), 140)
+                        std.sys.Stdio.eprintln("$log_prefix   blob fetch failed for ${jobs[j].repo}: git init failed: $msg")
+                        failed.push(jobs[j].repo.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fetch exact blob OIDs in rounds of GIT_FETCH_BATCH, up to `workers` repos at once.
+    let round: u64 = 0
+    loop {
+        let offset = round * GIT_FETCH_BATCH
+        let fetch_cmds: Vec<std.sys.Command> = []
+        let fetch_map: Vec<u64> = []
+        for j in 0..jobs.len() {
+            if !ok[j] || offset >= jobs[j].oids.len() {
+                continue
+            }
+            let to = std.num.min(offset + GIT_FETCH_BATCH, jobs[j].oids.len())
+            fetch_cmds.push(make_git_fetch_cmd(dirs[j], git_env, jobs[j].repo, jobs[j].oids.view_of(), offset, to))
+            fetch_map.push(j)
+        }
+        if fetch_cmds.is_empty() {
+            break
+        }
+        match try std.sys.run_capture_batch(fetch_cmds, workers) {
+            .Err(e) => {
+                for j in fetch_map {
+                    if ok[j] {
+                        ok[j] = false
+                        std.sys.Stdio.eprintln("$log_prefix   blob fetch failed for ${jobs[j].repo}: git fetch ${e.kind.message()}")
+                        failed.push(jobs[j].repo.clone())
+                    }
+                }
+            }
+            .Ok(outs) => {
+                for k in 0..outs.len() {
+                    let j = fetch_map[k]
+                    let bo = outs[k]
+                    let rc = exit_code(bo.status)
+                    if bo.spawn is .Some(_) || bo.timed_out || rc != 0 {
+                        if ok[j] {
+                            ok[j] = false
+                            let msg = if bo.timed_out {
+                                "timeout"
+                            } else {
+                                truncate_chars(std.text.from_utf8_lossy(bo.stderr).trim(), 140)
+                            }
+                            std.sys.Stdio.eprintln("$log_prefix   blob fetch failed for ${jobs[j].repo}: git fetch failed ($rc): $msg")
+                            failed.push(jobs[j].repo.clone())
+                        }
+                    }
+                }
+            }
+        }
+        round += 1
+    }
+    FetchedWave { jobs, dirs, ok, failed }
+}
+
+/// Removes temporary bare `git` directories created by `fetch_anon_git_wave`.
+priv fn cleanup_wave_dirs(dirs: [str], log_prefix: str) needs { std.sys.Fs, std.sys.Stdio } {
+    for d in dirs {
+        std.sys.Fs.remove_tree(d) catch {
+            e => std.sys.Stdio.eprintln("$log_prefix   warn: failed to remove temp dir $d: ${e.kind.message()}")
+        }
+    }
+}
+
 /// Fetches missing blobs across repos in bounded parallel waves using anonymous
 /// bare `git` repositories (no checkout, no hooks, no credentials).
 priv fn fetch_blobs_parallel(
@@ -760,126 +902,18 @@ priv fn fetch_blobs_parallel(
     let done: u64 = 0
     while start < total {
         let end = std.num.min(start + wave_size, total)
-        let jobs: Vec<BlobJob> = []
-        let dirs: Vec<str> = []
-        for pos in start..end {
-            let i = order[pos]
-            let repo = need_blobs[i].0
-            let .Some(job) = make_blob_job(repo, need_blobs[i].1.view_of()) else {
-                log_msg("  blob fetch failed for $repo: invalid repo or oid")
-                let _ = failed.insert(repo.clone())
-                continue
-            }
-            let dir_res = try make_temp_git_dir(i)
-            match dir_res {
-                .Err(e) => {
-                    log_msg("  blob fetch failed for $repo: tempdir ${e.kind.message()}")
-                    let _ = failed.insert(repo.clone())
-                }
-                .Ok(d) => {
-                    jobs.push(job)
-                    dirs.push(d)
-                }
-            }
-        }
-
-        // 1. Initialize temporary bare repositories in parallel.
-        let ok_flags: Vec<bool> = Vec.with_capacity(jobs.len())
-        let init_cmds: Vec<std.sys.Command> = Vec.with_capacity(jobs.len())
-        for j in 0..jobs.len() {
-            ok_flags.push(true)
-            let cmd = std.sys.command("git")
-            std.sys.arg(mut cmd, "init")
-            std.sys.arg(mut cmd, "-q")
-            std.sys.arg(mut cmd, "--bare")
-            if jobs[j].is_sha256 {
-                std.sys.arg(mut cmd, "--object-format=sha256")
-            }
-            std.sys.arg(mut cmd, dirs[j])
-            cmd.env = .Some(git_env.clone())
-            std.sys.timeout(mut cmd, 20 * SEC_NS)
-            init_cmds.push(cmd)
-        }
-        if !init_cmds.is_empty() {
-            match try std.sys.run_capture_batch(init_cmds, workers) {
-                .Err(e) => {
-                    for j in 0..jobs.len() {
-                        ok_flags[j] = false
-                        log_msg("  blob fetch failed for ${jobs[j].repo}: git init ${e.kind.message()}")
-                        let _ = failed.insert(jobs[j].repo.clone())
-                    }
-                }
-                .Ok(outs) => {
-                    for j in 0..outs.len() {
-                        let bo = outs[j]
-                        if bo.spawn is .Some(_) || bo.timed_out || exit_code(bo.status) != 0 {
-                            ok_flags[j] = false
-                            let msg = truncate_chars(std.text.from_utf8_lossy(bo.stderr).trim(), 140)
-                            log_msg("  blob fetch failed for ${jobs[j].repo}: git init failed: $msg")
-                            let _ = failed.insert(jobs[j].repo.clone())
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Fetch exact blob OIDs in rounds of GIT_FETCH_BATCH, up to `workers` repos at once.
-        let round: u64 = 0
-        loop {
-            let offset = round * GIT_FETCH_BATCH
-            let fetch_cmds: Vec<std.sys.Command> = []
-            let fetch_map: Vec<u64> = []
-            for j in 0..jobs.len() {
-                if !ok_flags[j] || offset >= jobs[j].oids.len() {
-                    continue
-                }
-                let to = if offset + GIT_FETCH_BATCH < jobs[j].oids.len() {
-                    offset + GIT_FETCH_BATCH
-                } else {
-                    jobs[j].oids.len()
-                }
-                fetch_cmds.push(make_git_fetch_cmd(dirs[j], git_env, jobs[j].repo, jobs[j].oids.view_of(), offset, to))
-                fetch_map.push(j)
-            }
-            if fetch_cmds.is_empty() {
-                break
-            }
-            match try std.sys.run_capture_batch(fetch_cmds, workers) {
-                .Err(e) => {
-                    for j in fetch_map {
-                        ok_flags[j] = false
-                        log_msg("  blob fetch failed for ${jobs[j].repo}: git fetch ${e.kind.message()}")
-                        let _ = failed.insert(jobs[j].repo.clone())
-                    }
-                }
-                .Ok(outs) => {
-                    for k in 0..outs.len() {
-                        let j = fetch_map[k]
-                        let bo = outs[k]
-                        let rc = exit_code(bo.status)
-                        if bo.spawn is .Some(_) || bo.timed_out || rc != 0 {
-                            ok_flags[j] = false
-                            let msg = if bo.timed_out {
-                                "timeout"
-                            } else {
-                                truncate_chars(std.text.from_utf8_lossy(bo.stderr).trim(), 140)
-                            }
-                            log_msg("  blob fetch failed for ${jobs[j].repo}: git fetch failed ($rc): $msg")
-                            let _ = failed.insert(jobs[j].repo.clone())
-                        }
-                    }
-                }
-            }
-            round += 1
+        let wave = fetch_anon_git_wave(need_blobs, order.view_of(), start, end, workers, git_env, "[collect]")
+        for fr in wave.failed {
+            let _ = failed.insert(fr.clone())
         }
 
         // 3. Stream blobs out via `git cat-file --batch`, count/verify, and remove temp dirs.
-        for j in 0..jobs.len() {
-            if ok_flags[j] {
-                match try read_cat_file_blobs(dirs[j], git_env, jobs[j]) {
+        for j in 0..wave.jobs.len() {
+            if wave.ok[j] {
+                match try read_cat_file_blobs(wave.dirs[j], git_env, wave.jobs[j]) {
                     .Err(e) => {
-                        log_msg("  blob fetch failed for ${jobs[j].repo}: ${e.message()}")
-                        let _ = failed.insert(jobs[j].repo.clone())
+                        log_msg("  blob fetch failed for ${wave.jobs[j].repo}: ${e.message()}")
+                        let _ = failed.insert(wave.jobs[j].repo.clone())
                     }
                     .Ok(got) => {
                         updated_blobs += got.len()
@@ -889,10 +923,8 @@ priv fn fetch_blobs_parallel(
                     }
                 }
             }
-            std.sys.Fs.remove_tree(dirs[j]) catch {
-                e => log_msg("  warn: failed to remove temp dir ${dirs[j]}: ${e.kind.message()}")
-            }
         }
+        cleanup_wave_dirs(wave.dirs.view_of(), "[collect]")
 
         done += end - start
         log_msg("  blobs $done/$total repos")
