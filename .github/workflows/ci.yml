@@ -55,8 +55,8 @@ jobs:
           fi
           clang_bin="$(command -v clang)"
           wasm_ld_bin="$(command -v wasm-ld)"
-          "$clang_bin" --version | head -n 1
-          "$wasm_ld_bin" --version | head -n 1
+          "$clang_bin" --version
+          "$wasm_ld_bin" --version
           {
             echo "BLOOD_CC=$clang_bin"
             echo "BLOOD_WASM_LD=$wasm_ld_bin"
@@ -187,9 +187,9 @@ jobs:
           }
           $clang = Join-Path $llvmBin 'clang.exe'
           $wasmLd = Join-Path $llvmBin 'wasm-ld.exe'
-          & $clang --version | Select-Object -First 1
+          & $clang --version
           if ($LASTEXITCODE -ne 0) { throw "clang --version failed ($LASTEXITCODE)" }
-          & $wasmLd --version | Select-Object -First 1
+          & $wasmLd --version
           if ($LASTEXITCODE -ne 0) { throw "wasm-ld --version failed ($LASTEXITCODE)" }
 
           $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
@@ -308,8 +308,9 @@ jobs:
             $rc = 0
             try {
               $ErrorActionPreference = 'Continue'
-              $guardOut = (& $exe build --data-dir nonexistent-guard-data --dist-dir $bad --wasm $wasm --skip-og 2>&1 | Out-String)
+              $guardLines = @(& $exe build --data-dir nonexistent-guard-data --dist-dir $bad --wasm $wasm --skip-og 2>&1)
               $rc = $LASTEXITCODE
+              $guardOut = ($guardLines | ForEach-Object { "$_" }) -join "`n"
             } finally {
               $ErrorActionPreference = 'Stop'
               $global:LASTEXITCODE = 0
