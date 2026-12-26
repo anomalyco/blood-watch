@@ -63,6 +63,26 @@ pub fn percent_decode_path(raw: str) -> Option<str> {
     .Some(out)
 }
 
+/// Rejects path segments that Windows normalizes, aliases, or routes to DOS devices or NTFS streams.
+priv fn is_unsafe_win_segment(seg: str) -> bool {
+    if seg.ends_with(".") || seg.ends_with(" ") || std.bytes.count_byte(seg, ':') > 0 {
+        return true
+    }
+    let end = seg.find(".") ?? seg.len()
+    while end > 0 && seg.byte(end - 1) == ' ' {
+        end -= 1
+    }
+    let stem = std.text.ascii_upper_str(seg[0..end].clone())
+    if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" {
+        return true
+    }
+    if stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) {
+        let d = stem.byte(3)
+        return d >= '1' && d <= '9'
+    }
+    false
+}
+
 /// Resolves a raw request target against a normalized `base` path into a safe relative file path.
 pub fn resolve_request_target(target: str, base: str) -> ResolvedRoute {
     if !target.starts_with("/") {
@@ -108,8 +128,14 @@ pub fn resolve_request_target(target: str, base: str) -> ResolvedRoute {
         if seg.is_empty() || seg.starts_with(".") {
             return .NotFound
         }
+        if std.os.target() is .Windows {
+            if is_unsafe_win_segment(seg) {
+                return .NotFound
+            }
+        }
     }
-    if body == "_headers" || body == "_redirects" {
+    let meta_key = if std.os.target() is .Windows { std.text.ascii_lower_str(body) } else { body.clone() }
+    if meta_key == "_headers" || meta_key == "_redirects" {
         return .NotFound
     }
     if trailing {
@@ -163,7 +189,7 @@ priv fn read_regular_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
 
 priv fn not_found_response(dir: str) -> http.Response needs { std.sys.Fs } {
     let no_extra: Vec<(str, str)> = []
-    if read_regular_file(std.path.join(dir, "404.html")) is .Some(page) {
+    if read_regular_file(host_join(dir, "404.html")) is .Some(page) {
         build_response(404, "/404.html", "text/html; charset=utf-8", move page, no_extra)
     } else {
         let msg = std.bytes.of_str("Not Found\n")
@@ -191,7 +217,7 @@ priv fn handle_static(req: http.Request, dir: str, base: str) -> http.Response n
             build_response(301, "/", "", move empty, loc)
         }
         .File { rel, url_path } => {
-            if read_regular_file(std.path.join(dir, rel)) is .Some(body) {
+            if read_regular_file(host_join(dir, rel)) is .Some(body) {
                 build_response(200, url_path, content_type_for(rel), move body, no_extra)
             } else {
                 not_found_response(dir)

@@ -6,8 +6,16 @@ priv const MAX_GZIP_OUT: u64 = 256 * 1024 * 1024
 /// Nanoseconds per second.
 priv const SEC_NS: u64 = 1_000_000_000
 
-/// Maximum OIDs passed per `git fetch` invocation (keeps argv well under OS `ARG_MAX`).
+/// Maximum OIDs passed per `git fetch` invocation on POSIX (keeps argv well under OS `ARG_MAX`).
 priv const GIT_FETCH_BATCH: u64 = 800
+
+/// Maximum OIDs passed per `git fetch` invocation on Windows (`CreateProcessW` caps
+/// `lpCommandLine` at 32,767 UTF-16 code units; 400 SHA-256 OIDs stay well below that).
+priv const GIT_FETCH_BATCH_WIN: u64 = 400
+
+priv fn git_fetch_batch() -> u64 {
+    if std.os.target() is .Windows { GIT_FETCH_BATCH_WIN } else { GIT_FETCH_BATCH }
+}
 
 /// Number of `gh api` tree requests dispatched per `run_capture_batch` progress window.
 priv const TREE_WINDOW: u64 = 500
@@ -47,7 +55,7 @@ priv fn sleep_secs(secs: u64) needs { std.sys.Clock } {
 }
 
 priv fn atomic_write(path: str, data: [u8]) needs { std.sys.Fs } fails { CliError } {
-    let parent = std.path.parent(path) ?? ""
+    let parent = host_parent(path)
     if !parent.is_empty() {
         std.sys.Fs.make_dir_all(parent) catch {
             e => fail cli_io_err("mkdir", e)
@@ -553,14 +561,15 @@ priv fn fetch_trees_parallel(
 
 /// Filters an environment for anonymous third-party `git` calls, stripping every
 /// inherited `GIT_*` variable (repo-location, config, askpass, hooks) and `SSH_ASKPASS*`.
-priv fn filter_anon_git_env(vars: [(str, str)]) -> Vec<str> {
+priv fn filter_anon_git_env_for(flavor: std.path.PathFlavor, vars: [(str, str)]) -> Vec<str> {
     let out: Vec<str> = Vec.with_capacity(vars.len() + 3)
     for kv in vars {
         let k = kv.0
+        let key = if flavor is .Windows { std.text.ascii_upper_str(k) } else { k.clone() }
         if k.is_empty() ||
-            k.starts_with("GIT_") ||
-            k == "SSH_ASKPASS" ||
-            k == "SSH_ASKPASS_REQUIRE"
+            key.starts_with("GIT_") ||
+            key == "SSH_ASKPASS" ||
+            key == "SSH_ASKPASS_REQUIRE"
         {
             continue
         }
@@ -572,6 +581,10 @@ priv fn filter_anon_git_env(vars: [(str, str)]) -> Vec<str> {
     out
 }
 
+priv fn filter_anon_git_env(vars: [(str, str)]) -> Vec<str> {
+    filter_anon_git_env_for(std.path.host_flavor(), vars)
+}
+
 /// Builds an environment for anonymous third-party `git` calls from the current process env.
 priv fn build_anon_git_env() -> Vec<str> needs { std.sys.Env } {
     filter_anon_git_env(std.sys.Env.vars())
@@ -581,7 +594,7 @@ priv fn make_temp_git_dir(seq: u64) -> str needs { std.sys.Fs, std.sys.Env } fai
     let base = std.sys.temp_dir()
     for attempt in 0..32u64 {
         let seed = std.sys.Fs.temp_seed("bw-git")
-        let dir = std.path.join(base, "bw-git-${seed.0}-${seed.1}-$seq-$attempt")
+        let dir = host_join(base, "bw-git-${seed.0}-${seed.1}-$seq-$attempt")
         let res = try std.sys.Fs.create_dir_mode(dir, 448)
         match res {
             .Ok(_) => return dir
@@ -823,18 +836,19 @@ priv fn fetch_blobs_parallel(
             }
         }
 
-        // 2. Fetch exact blob OIDs in rounds of GIT_FETCH_BATCH, up to `workers` repos at once.
+        // 2. Fetch exact blob OIDs in bounded rounds, up to `workers` repos at once.
+        let batch = git_fetch_batch()
         let round: u64 = 0
         loop {
-            let offset = round * GIT_FETCH_BATCH
+            let offset = round * batch
             let fetch_cmds: Vec<std.sys.Command> = []
             let fetch_map: Vec<u64> = []
             for j in 0..jobs.len() {
                 if !ok_flags[j] || offset >= jobs[j].oids.len() {
                     continue
                 }
-                let to = if offset + GIT_FETCH_BATCH < jobs[j].oids.len() {
-                    offset + GIT_FETCH_BATCH
+                let to = if offset + batch < jobs[j].oids.len() {
+                    offset + batch
                 } else {
                     jobs[j].oids.len()
                 }
@@ -1038,7 +1052,7 @@ priv fn write_snapshot_outputs(
     snap: core.Snapshot,
     check_drop_guard: bool,
 ) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
-    let latest_path = std.path.join(data_dir, "latest.json")
+    let latest_path = host_join(data_dir, "latest.json")
     if check_drop_guard {
         let has_prev = std.sys.Fs.exists(latest_path) catch { e => fail cli_io_err("stat", e) }
         if has_prev {
@@ -1054,11 +1068,11 @@ priv fn write_snapshot_outputs(
 
     save_text_atomic(latest_path, std.json.encode(snap))?
     let pt = summary_point(snap)
-    let snap_dir = std.path.join(data_dir, "snapshots")
-    let snap_path = std.path.join(snap_dir, "${snap.date}.json")
+    let snap_dir = host_join(data_dir, "snapshots")
+    let snap_path = host_join(snap_dir, "${snap.date}.json")
     save_text_atomic(snap_path, std.json.encode_pretty(pt))?
 
-    let hist_path = std.path.join(data_dir, "history.json")
+    let hist_path = host_join(data_dir, "history.json")
     let has_hist = std.sys.Fs.exists(hist_path) catch { e => fail cli_io_err("stat", e) }
     let existing_pts: Vec<core.HistoryPoint> = []
     if has_hist {
@@ -1105,8 +1119,8 @@ priv fn run_offline(opts: CollectOpts, src_path: str) needs { std.sys.Fs, std.sy
     let src = std.json.decode_bytes<core.Snapshot>(src_raw) catch {
         e => fail .Fail { msg: "invalid snapshot JSON in $src_path: ${e.format()}" }
     }
-    let trees_path = std.path.join(opts.cache_dir, "trees.json.gz")
-    let blobs_path = std.path.join(opts.cache_dir, "blobs.json.gz")
+    let trees_path = host_join(opts.cache_dir, "trees.json.gz")
+    let blobs_path = host_join(opts.cache_dir, "blobs.json.gz")
     let trees = load_trees_cache(trees_path)?
     let blobs = load_blobs_cache(blobs_path)?
     log_msg("offline cache loaded: ${trees.len()} trees, ${blobs.len()} blobs")
@@ -1132,11 +1146,11 @@ priv fn run_offline(opts: CollectOpts, src_path: str) needs { std.sys.Fs, std.sy
 
 priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { CliError } {
     let t_total = std.sys.Clock.now()
-    let known_path = std.path.join(opts.cache_dir, "known_repos.json")
-    let trees_path = std.path.join(opts.cache_dir, "trees.json.gz")
-    let blobs_path = std.path.join(opts.cache_dir, "blobs.json.gz")
-    let stars_path = std.path.join(opts.cache_dir, "stars.json")
-    let releases_path = std.path.join(opts.cache_dir, "releases.json")
+    let known_path = host_join(opts.cache_dir, "known_repos.json")
+    let trees_path = host_join(opts.cache_dir, "trees.json.gz")
+    let blobs_path = host_join(opts.cache_dir, "blobs.json.gz")
+    let stars_path = host_join(opts.cache_dir, "stars.json")
+    let releases_path = host_join(opts.cache_dir, "releases.json")
 
     let t_load = std.sys.Clock.now()
     let known = load_known_repos(known_path)?
@@ -1370,9 +1384,9 @@ pub fn run_collect(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, std.sys.S
     }
 
     std.sys.Fs.make_dir_all(opts.cache_dir) catch { e => fail cli_io_err("mkdir", e) }
-    let parent_raw = std.path.parent(opts.cache_dir) ?? "."
+    let parent_raw = host_parent(opts.cache_dir)
     let lock_parent = if parent_raw.is_empty() { "." } else { parent_raw }
-    let lock_path = std.path.join(lock_parent, "collect.lock")
+    let lock_path = host_join(lock_parent, "collect.lock")
     let lock_fd = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow) catch {
         e => fail cli_io_err("open lock", e)
     }

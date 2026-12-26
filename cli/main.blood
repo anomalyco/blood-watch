@@ -58,9 +58,14 @@ priv fn run_update(opts: UpdateOpts) needs { std.sys.Fs, std.sys.Env, std.sys.St
     if !opts.skip_deploy {
         if opts.deploy_cmd is .Some(raw_cmd) {
             if !raw_cmd.trim().is_empty() {
-                let cmd = std.sys.command("sh")
-                std.sys.arg(mut cmd, "-c")
-                std.sys.arg(mut cmd, raw_cmd)
+                let cmd = if std.os.target() is .Windows {
+                    std.sys.shell_command(raw_cmd)
+                } else {
+                    let c = std.sys.command("sh")
+                    std.sys.arg(mut c, "-c")
+                    std.sys.arg(mut c, raw_cmd)
+                    c
+                }
                 cmd.stdout = .Inherit
                 cmd.stderr = .Inherit
                 let out = std.sys.Process.run_status(cmd) catch { e => fail cli_io_err("deploy", e) }

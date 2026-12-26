@@ -204,6 +204,31 @@ test "serve request parsing, traversal rejection, base path, and headers" {
     assert resolve_request_target("/watch/_headers", "/watch") == .NotFound
     assert resolve_request_target("/watch/%2e%2e/x", "/watch") == .NotFound
 
+    // Windows segment and meta-file alias guards.
+    assert is_unsafe_win_segment("_headers.")
+    assert is_unsafe_win_segment("_headers ")
+    assert is_unsafe_win_segment("index.html:$$DATA")
+    assert is_unsafe_win_segment("NUL")
+    assert is_unsafe_win_segment("con.txt")
+    assert is_unsafe_win_segment("CON .txt")
+    assert is_unsafe_win_segment("NUL .txt")
+    assert is_unsafe_win_segment("COM1 .txt")
+    assert is_unsafe_win_segment("COM1")
+    assert is_unsafe_win_segment("lpt9.json")
+    assert !is_unsafe_win_segment("console.js")
+    assert !is_unsafe_win_segment("com10")
+    assert !is_unsafe_win_segment("index.html")
+    if std.os.target() is .Windows {
+        assert resolve_request_target("/_HEADERS", "") == .NotFound
+        assert resolve_request_target("/_Redirects", "") == .NotFound
+        assert resolve_request_target("/_headers.", "") == .NotFound
+        assert resolve_request_target("/_headers%20", "") == .NotFound
+        assert resolve_request_target("/index.html:$$DATA", "") == .NotFound
+        assert resolve_request_target("/NUL", "") == .NotFound
+        assert resolve_request_target("/con.txt", "") == .NotFound
+        assert resolve_request_target("/CON%20.txt", "") == .NotFound
+    }
+
     // Response headers: Content-Type via std.mime, no HSTS on HTTP, Allow on 405.
     assert content_type_for("assets/app.abc.wasm") == "application/wasm"
     assert content_type_for("index.html") == "text/html; charset=utf-8"
@@ -272,26 +297,93 @@ test "derived CLI subcommand parsing" {
 test "build path-safety guard" {
     let root = "/work/blood-watch"
     let data = "/work/blood-watch/data"
-    assert !is_safe_dist_dir(root, data, "/")
-    assert !is_safe_dist_dir(root, data, "/work")
-    assert !is_safe_dist_dir(root, data, root)
-    assert !is_safe_dist_dir(root, data, "/work/blood-watch/")
-    assert !is_safe_dist_dir(root, data, "/work/blood-watch/core")
-    assert !is_safe_dist_dir(root, data, "/work/blood-watch/core/sub")
-    assert !is_safe_dist_dir(root, data, "/work/blood-watch/og")
-    assert !is_safe_dist_dir(root, data, "/work/blood-watch/web")
-    assert !is_safe_dist_dir(root, data, "/work/blood-watch/cli")
-    assert !is_safe_dist_dir(root, data, "/work/blood-watch/assets")
-    assert !is_safe_dist_dir(root, data, "/work/blood-watch/static")
-    assert !is_safe_dist_dir(root, data, "/work/blood-watch/data")
-    assert !is_safe_dist_dir(root, "/ext/data", "/ext/data")
-    assert !is_safe_dist_dir(root, "/ext/data", "/ext/data/out")
-    assert !is_safe_dist_dir(root, "/ext/data", "/ext")
+    assert !is_safe_dist_dir_in(.Posix, root, data, "/")
+    assert !is_safe_dist_dir_in(.Posix, root, data, "/work")
+    assert !is_safe_dist_dir_in(.Posix, root, data, root)
+    assert !is_safe_dist_dir_in(.Posix, root, data, "/work/blood-watch/")
+    assert !is_safe_dist_dir_in(.Posix, root, data, "/work/blood-watch/core")
+    assert !is_safe_dist_dir_in(.Posix, root, data, "/work/blood-watch/core/sub")
+    assert !is_safe_dist_dir_in(.Posix, root, data, "/work/blood-watch/og")
+    assert !is_safe_dist_dir_in(.Posix, root, data, "/work/blood-watch/web")
+    assert !is_safe_dist_dir_in(.Posix, root, data, "/work/blood-watch/cli")
+    assert !is_safe_dist_dir_in(.Posix, root, data, "/work/blood-watch/assets")
+    assert !is_safe_dist_dir_in(.Posix, root, data, "/work/blood-watch/static")
+    assert !is_safe_dist_dir_in(.Posix, root, data, "/work/blood-watch/data")
+    assert !is_safe_dist_dir_in(.Posix, root, "/ext/data", "/ext/data")
+    assert !is_safe_dist_dir_in(.Posix, root, "/ext/data", "/ext/data/out")
+    assert !is_safe_dist_dir_in(.Posix, root, "/ext/data", "/ext")
 
-    assert is_safe_dist_dir(root, data, "/work/blood-watch/dist")
-    assert is_safe_dist_dir(root, data, "/work/blood-watch/.local/dist-watch")
-    assert is_safe_dist_dir(root, data, "/work/blood-watch/core-out")
-    assert is_safe_dist_dir(root, data, "/tmp/bw-dist")
+    assert is_safe_dist_dir_in(.Posix, root, data, "/work/blood-watch/dist")
+    assert is_safe_dist_dir_in(.Posix, root, data, "/work/blood-watch/.local/dist-watch")
+    assert is_safe_dist_dir_in(.Posix, root, data, "/work/blood-watch/core-out")
+    assert is_safe_dist_dir_in(.Posix, root, data, "/tmp/bw-dist")
+    assert !is_safe_dist_dir_in(.Posix, root, data, "/work/blood-watch/dist/../core")
+    assert is_safe_dist_dir_in(.Posix, root, data, "/work/blood-watch/CORE")
+
+    // Windows flavor: drive roots, mixed separators, and ASCII case-insensitivity.
+    let wroot = "C:\\work\\blood-watch"
+    let wdata = "C:\\work\\blood-watch\\data"
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "C:\\")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "C:/")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "D:\\")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "C:\\work")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "c:/WORK")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "c:\\WORK\\blood-watch\\")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "C:/work/blood-watch/CORE")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "C:\\work\\blood-watch\\Core\\sub")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "C:\\work\\blood-watch\\dist\\..\\cli")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "\\\\?\\C:\\work\\blood-watch\\CORE")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "\\\\.\\C:\\work\\blood-watch\\dist\\..\\core")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "\\\\?\\C:\\")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "\\\\?\\C:")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "\\\\?\\C:core")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "\\\\?\\C:\\work\\blood-watch\\core\\..\\dist")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "\\\\?\\C:\\work\\blood-watch\\dist\\..\\core")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "C:")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "D:")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "C:core")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "C:data")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "C:..\\blood-watch")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "\\work\\blood-watch\\core")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "dist")
+    assert !is_safe_dist_dir_in(.Windows, "C:blood-watch", wdata, "C:\\work\\blood-watch\\dist")
+    assert !is_safe_dist_dir_in(.Windows, wroot, "C:data", "C:\\work\\blood-watch\\dist")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "C:\\work\\blood-watch\\core.")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "C:\\work\\blood-watch\\core ")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "C:\\work\\blood-watch\\data.")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "C:\\work\\blood-watch.")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "C:\\work\\blood-watch\\core.\\sub")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "\\\\.\\Global\\C:\\work\\blood-watch\\core")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "\\\\?\\Global\\C:\\work\\blood-watch\\core")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\core")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\core")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "//./C:\\work\\blood-watch\\core")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "//?/C:\\work\\blood-watch\\core")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "//./Global/C:/work/blood-watch/core")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "\\\\?\\UNC\\?\\C:\\work\\blood-watch\\core")
+    assert !is_safe_dist_dir_in(.Windows, "\\\\srv\\share\\bw", "\\\\srv\\share\\bw\\data", "\\\\?\\UNC\\srv\\share\\bw\\core")
+    assert !is_safe_dist_dir_in(.Windows, "\\\\srv\\share\\bw", "\\\\srv\\share\\bw\\data", "\\\\.\\UNC\\srv\\share\\bw\\core")
+    assert !is_safe_dist_dir_in(.Windows, "\\\\srv\\share\\bw", "\\\\srv\\share\\bw\\data", "\\\\srv\\share")
+    assert !is_safe_dist_dir_in(.Windows, "\\\\srv\\share\\bw", "\\\\srv\\share\\bw\\data", "\\\\srv\\share\\")
+    assert !is_safe_dist_dir_in(.Windows, "\\\\srv\\share\\bw", "\\\\srv\\share\\bw\\data", "\\\\?\\UNC\\srv\\share")
+    assert !is_safe_dist_dir_in(.Windows, wroot, wdata, "\\\\srv\\share")
+    assert !is_safe_dist_dir_in(.Windows, wroot, "D:\\ext\\data", "d:/ext")
+    assert !is_safe_dist_dir_in(.Windows, wroot, "D:\\ext\\data", "d:\\EXT\\data\\out")
+    assert is_safe_dist_dir_in(.Windows, wroot, wdata, "C:\\work\\blood-watch\\dist")
+    assert is_safe_dist_dir_in(.Windows, wroot, wdata, "C:\\work\\blood-watch\\.local\\dist-watch")
+    assert is_safe_dist_dir_in(.Windows, wroot, wdata, "\\\\?\\C:\\work\\blood-watch\\dist")
+    assert is_safe_dist_dir_in(.Windows, wroot, wdata, "C:\\work\\blood-watch\\core-out")
+    assert is_safe_dist_dir_in(.Windows, wroot, wdata, "D:\\bw-dist")
+    assert is_safe_dist_dir_in(.Windows, "\\\\srv\\share\\bw", "\\\\srv\\share\\bw\\data", "\\\\srv\\share\\bw\\dist")
+
+    if std.os.target() is .Windows {
+        assert is_safe_dist_dir(wroot, wdata, "C:\\work\\blood-watch\\dist")
+        assert !is_safe_dist_dir(wroot, wdata, "C:core")
+        assert !is_safe_dist_dir(wroot, wdata, "C:\\work\\blood-watch\\core.")
+    } else {
+        assert is_safe_dist_dir(root, data, "/work/blood-watch/dist")
+        assert !is_safe_dist_dir(root, data, "/work/blood-watch/core")
+    }
 }
 
 priv fn find_repo_root() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -321,11 +413,11 @@ test "build and verify subpath /watch in TempDir" {
             }
         }
         let base_dir = tmp.path()
-        let wasm_path = std.path.join(base_dir, "stub.wasm")
-        let dist_dir = std.path.join(base_dir, "dist-watch")
+        let wasm_path = host_join(base_dir, "stub.wasm")
+        let dist_dir = host_join(base_dir, "dist-watch")
         let ok: Result<(), CliError> = try {
             let root = find_repo_root() catch { e => fail cli_io_err("root", e) }
-            let snap = read_json<core.Snapshot>(std.path.join(root, "data/latest.json"))?
+            let snap = read_json<core.Snapshot>(host_join(root, "data/latest.json"))?
             snap.repos[0].license = .Some("=FORMULA(\"text\",2)")
             let csv_s = std.text.from_utf8_lossy(render_csv(snap))
             if !csv_s.contains(",\"'=FORMULA(\"\"text\"\",2)\",") || std.text.count(csv_s, "\r\n") != snap.repos.len() + 1 {
@@ -341,8 +433,8 @@ test "build and verify subpath /watch in TempDir" {
                 skip_og: true,
                 build_wasm: false,
             })?
-            write_public_file(std.path.join(dist_dir, "og.png"), mk_stub_og_png())?
-            let idx_path = std.path.join(dist_dir, "index.html")
+            write_public_file(host_join(dist_dir, "og.png"), mk_stub_og_png())?
+            let idx_path = host_join(dist_dir, "index.html")
             let st = std.sys.Fs.lstat(idx_path) catch { e => fail cli_io_err("stat", e) }
             if (st.mode & 0o777) != 0o644 {
                 fail CliError.Fail { msg: "expected 0644 on index.html, got ${st.mode & 0o777}" }
@@ -359,6 +451,13 @@ test "build and verify subpath /watch in TempDir" {
                 site_url: "https://blood-lang.org/watch",
                 denylist_path: .None,
             })?
+            let nested = host_join(base_dir, "nested/sub/out.txt")
+            save_text_atomic(nested, "ok")?
+            if read_text(nested)? != "ok\n" {
+                fail CliError.Fail { msg: "save_text_atomic nested roundtrip mismatch" }
+            }
+            let git_tmp = make_temp_git_dir(0) catch { e => fail cli_io_err("temp git dir", e) }
+            std.sys.Fs.remove_tree(git_tmp) catch { e => fail cli_io_err("remove temp git dir", e) }
         }
         tmp.close_quiet()
         assert ok.is_ok()

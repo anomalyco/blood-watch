@@ -35,7 +35,20 @@ blood build cmd.main --release -o .local/blood-watch
 ./.local/blood-watch serve --port 4173
 ```
 
-`blood-watch build` also accepts `--build-wasm` (and automatically invokes `blood build` if the `--wasm` / `WASM_PATH` file is missing).
+On Windows x64 (PowerShell), install LLVM (`clang.exe`, `lld-link.exe`, `wasm-ld.exe`) plus MSVC C++ Build Tools and the Windows SDK, set `BLOOD_CC` to `clang.exe`, and build `.local\blood-watch.exe`:
+
+```powershell
+$env:BLOOD_CC = "C:\Program Files\LLVM\bin\clang.exe"
+$env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+New-Item -ItemType Directory -Force -Path .local | Out-Null
+blood build web.open --target wasm32-unknown-unknown --emit cdylib --release --opt z -o .local\app.wasm
+blood build cmd.main --release -o .local\blood-watch.exe
+.\.local\blood-watch.exe build
+.\.local\blood-watch.exe verify
+.\.local\blood-watch.exe serve --port 4173
+```
+
+`blood-watch build` also accepts `--build-wasm` (and automatically invokes `blood build` if the `--wasm` / `WASM_PATH` file is missing). On Windows, `blood-watch update --deploy-cmd` runs the command through `cmd.exe` (`%ComSpec%`) instead of `sh`.
 
 ### Commands
 
