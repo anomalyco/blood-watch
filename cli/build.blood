@@ -65,9 +65,68 @@ priv fn trim_trailing_slashes(p: str) -> str {
     p[0..end].clone()
 }
 
-priv fn with_trailing_slash(p: str) -> str {
-    let clean = trim_trailing_slashes(p)
-    if clean == "/" { "/" } else { "$clean/" }
+priv fn host_join(base: str, child: str) -> str {
+    let flavor = std.path.host_flavor()
+    if flavor is .Windows && child.contains("/") {
+        return std.path.join_in(flavor, base, child.replace("/", "\\"))
+    }
+    std.path.join_in(flavor, base, child)
+}
+
+priv fn host_parent(path: str) -> str {
+    std.path.parent_in(std.path.host_flavor(), path) ?? ""
+}
+
+priv fn clean_dir_in(flavor: std.path.PathFlavor, p: str) -> str {
+    if p.is_empty() { return "" }
+    let norm = std.path.trim_dir_in(flavor, std.path.normalize_in(flavor, p))
+    if !(flavor is .Windows) {
+        return norm
+    }
+    let lower = std.text.ascii_lower_str(norm)
+    let stripped = if lower.starts_with("\\\\?\\unc\\") || lower.starts_with("\\\\.\\unc\\") {
+        let rest = lower[8..lower.len()]
+        "\\\\$rest"
+    } else if (lower.starts_with("\\\\?\\") || lower.starts_with("\\\\.\\")) &&
+        lower.len() >= 6 &&
+        std.text.is_ascii_alpha(lower.byte(4)) &&
+        lower.byte(5) == ':'
+    {
+        lower[4..lower.len()].clone()
+    } else {
+        return lower
+    }
+    std.path.trim_dir_in(flavor, std.path.normalize_in(flavor, stripped))
+}
+
+priv fn is_safe_dist_dir_in(flavor: std.path.PathFlavor, root: str, data_dir: str, dist_dir: str) -> bool {
+    let r = clean_dir_in(flavor, root)
+    let d = clean_dir_in(flavor, data_dir)
+    let out = clean_dir_in(flavor, dist_dir)
+    if r.is_empty() || d.is_empty() || out.is_empty() || std.path.is_root_in(flavor, out) {
+        return false
+    }
+    let protected: Vec<str> = [
+        r.clone(),
+        d,
+        std.path.join_in(flavor, r, "core"),
+        std.path.join_in(flavor, r, "og"),
+        std.path.join_in(flavor, r, "web"),
+        std.path.join_in(flavor, r, "cli"),
+        std.path.join_in(flavor, r, "assets"),
+        std.path.join_in(flavor, r, "static"),
+        std.path.join_in(flavor, r, "data"),
+    ]
+    for dir in protected {
+        let clean = clean_dir_in(flavor, dir)
+        if out == clean ||
+            std.path.is_under_in(flavor, clean, out) ||
+            (clean != r && std.path.is_under_in(flavor, out, clean))
+        {
+            return false
+        }
+    }
+    true
 }
 
 /// Returns `true` when `dist_dir` is separate from `root`, `data_dir`, and all source directories.
@@ -76,37 +135,16 @@ priv fn with_trailing_slash(p: str) -> str {
 /// `root` (such as `root/dist`), but may not equal or contain `root`, and may neither contain
 /// nor sit inside `data_dir` or any tracked source/asset directory.
 pub fn is_safe_dist_dir(root: str, data_dir: str, dist_dir: str) -> bool {
-    let r = trim_trailing_slashes(root)
-    let d = trim_trailing_slashes(data_dir)
-    let out = trim_trailing_slashes(dist_dir)
-    if r.is_empty() || out.is_empty() {
-        return false
-    }
-    let out_sep = with_trailing_slash(out)
-    let protected: Vec<str> = [
-        r.clone(),
-        d,
-        std.path.join(r, "core"),
-        std.path.join(r, "og"),
-        std.path.join(r, "web"),
-        std.path.join(r, "cli"),
-        std.path.join(r, "assets"),
-        std.path.join(r, "static"),
-        std.path.join(r, "data"),
-    ]
-    for dir in protected {
-        let clean = trim_trailing_slashes(dir)
-        let dir_sep = with_trailing_slash(clean)
-        if dir_sep.starts_with(out_sep) || (clean != r && out_sep.starts_with(dir_sep)) {
-            return false
-        }
-    }
-    true
+    is_safe_dist_dir_in(std.path.host_flavor(), root, data_dir, dist_dir)
 }
 
-/// Creates `path` and sets mode `0755` so generated site directories are world-readable.
+/// Creates `path` and sets mode `0755` on POSIX so generated site directories are world-readable.
 priv fn ensure_public_dir(path: str) needs { std.sys.Fs } fails { CliError } {
     std.sys.Fs.make_dir_all(path) catch { e => fail cli_io_err("mkdir", e) }
+    if std.os.target() is .Windows {
+        // Windows rejects Fs.open(dir, .Read) with EISDIR and set_file_mode is a no-op on directories.
+        return
+    }
     // Fs.make_dir_all / Fs.write may apply restrictive modes (e.g. 0600 on files); normalize explicitly.
     let fd = std.sys.Fs.open(path, .Read) catch { e => fail cli_io_err("open dir", e) }
     defer std.sys.Fs.close_quiet(move fd)
@@ -260,7 +298,7 @@ pub struct BuildReport {
 }
 
 priv fn compile_wasm(root: str, wasm_path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CliError } {
-    let parent = std.path.parent(wasm_path) ?? ""
+    let parent = host_parent(wasm_path)
     if !parent.is_empty() {
         std.sys.Fs.make_dir_all(parent) catch { e => fail cli_io_err("mkdir wasm parent", e) }
     }
@@ -287,9 +325,9 @@ priv fn compile_wasm(root: str, wasm_path: str) needs { std.sys.Fs, std.sys.Env,
 /// Renders the 1200x630 Open Graph PNG for `snap` using TrueType fonts in `fonts_dir`.
 pub fn render_og_for_snapshot(snap: core.Snapshot, fonts_dir: str, out_path: str) needs { std.sys.Fs } fails { CliError } {
     let fonts = og.Fonts {
-        anton: read_bytes(std.path.join(fonts_dir, "anton.ttf"))?,
-        kinky: read_bytes(std.path.join(fonts_dir, "openmono-kinky-400.ttf"))?,
-        brand: read_bytes(std.path.join(fonts_dir, "openmono-brand-700.ttf"))?,
+        anton: read_bytes(host_join(fonts_dir, "anton.ttf"))?,
+        kinky: read_bytes(host_join(fonts_dir, "openmono-kinky-400.ttf"))?,
+        brand: read_bytes(host_join(fonts_dir, "openmono-brand-700.ttf"))?,
     }
     let input = og.CardInput {
         date: snap.date.clone(),
@@ -301,7 +339,7 @@ pub fn render_og_for_snapshot(snap: core.Snapshot, fonts_dir: str, out_path: str
     let png = og.render_png(input, fonts) catch {
         e => fail .Fail { msg: "failed to render og.png: ${e.message()}" }
     }
-    let parent = std.path.parent(out_path) ?? ""
+    let parent = host_parent(out_path)
     if !parent.is_empty() {
         std.sys.Fs.make_dir_all(parent) catch { e => fail cli_io_err("mkdir", e) }
     }
@@ -309,7 +347,7 @@ pub fn render_og_for_snapshot(snap: core.Snapshot, fonts_dir: str, out_path: str
 }
 
 priv fn resolve_from_root(root: str, p: str) -> str needs { std.sys.Fs } fails { CliError } {
-    let joined = if p.starts_with("/") { p.clone() } else { std.path.join(root, p) }
+    let joined = host_join(root, p)
     std.sys.Fs.resolve(joined) catch { e => fail cli_io_err("resolve path", e) }
 }
 
@@ -328,8 +366,8 @@ pub fn build_site(opts: BuildOpts) -> BuildReport needs { std.sys.Fs, std.sys.En
         fail .Fail { msg: "DIST_DIR must be separate from source and data directories: $dist" }
     }
 
-    let latest_path = std.path.join(data, "latest.json")
-    let history_path = std.path.join(data, "history.json")
+    let latest_path = host_join(data, "latest.json")
+    let history_path = host_join(data, "history.json")
     let latest_bytes = read_bytes(latest_path)?
     let history_bytes = read_bytes(history_path)?
     let snap = decode_json<core.Snapshot>(latest_bytes, latest_path)?
@@ -365,11 +403,11 @@ pub fn build_site(opts: BuildOpts) -> BuildReport needs { std.sys.Fs, std.sys.En
         compile_wasm(root, wasm_path)?
     }
 
-    let boot_bytes = read_bytes(std.path.join(root, "web/boot.js"))?
+    let boot_bytes = read_bytes(host_join(root, "web/boot.js"))?
     let wasm_bytes = read_bytes(wasm_path)?
     let boot_rel = "assets/boot.${sha256_hex10(boot_bytes)}.js"
     let wasm_rel = "assets/app.${sha256_hex10(wasm_bytes)}.wasm"
-    let css = core.rewrite_css(read_text(std.path.join(root, "assets/styles.css"))?, site.base)
+    let css = core.rewrite_css(read_text(host_join(root, "assets/styles.css"))?, site.base)
 
     let index_html = core.render_index(snap, hist, site, css, site.path("/$boot_rel"), site.path("/$wasm_rel"))
     let missing_html = core.render_missing(site, css)
@@ -377,32 +415,32 @@ pub fn build_site(opts: BuildOpts) -> BuildReport needs { std.sys.Fs, std.sys.En
 
     std.sys.Fs.remove_tree(dist) catch { e => fail cli_io_err("remove dist", e) }
     ensure_public_dir(dist)?
-    ensure_public_dir(std.path.join(dist, "assets"))?
-    ensure_public_dir(std.path.join(dist, "data"))?
-    ensure_public_dir(std.path.join(dist, "fonts"))?
+    ensure_public_dir(host_join(dist, "assets"))?
+    ensure_public_dir(host_join(dist, "data"))?
+    ensure_public_dir(host_join(dist, "fonts"))?
 
-    write_public_file(std.path.join(dist, boot_rel), boot_bytes)?
-    write_public_file(std.path.join(dist, wasm_rel), wasm_bytes)?
-    write_public_text(std.path.join(dist, "print.svg"), core.render_print_tile())?
-    write_public_text(std.path.join(dist, "_headers"), core.render_headers_file())?
-    write_public_text(std.path.join(dist, "index.html"), index_html)?
-    write_public_text(std.path.join(dist, "404.html"), missing_html)?
-    write_public_file(std.path.join(dist, "data/latest.json"), latest_bytes)?
-    write_public_file(std.path.join(dist, "data/history.json"), history_bytes)?
-    write_public_file(std.path.join(dist, "data/repos.csv"), render_csv(snap))?
-    write_public_text(std.path.join(dist, "llms.txt"), docs.0)?
-    write_public_text(std.path.join(dist, "llms-full.txt"), docs.1)?
-    write_public_text(std.path.join(dist, "site.webmanifest"), core.render_manifest(site))?
-    write_public_text(std.path.join(dist, "robots.txt"), core.render_robots(site))?
-    write_public_text(std.path.join(dist, "sitemap.xml"), core.render_sitemap(snap, site))?
+    write_public_file(host_join(dist, boot_rel), boot_bytes)?
+    write_public_file(host_join(dist, wasm_rel), wasm_bytes)?
+    write_public_text(host_join(dist, "print.svg"), core.render_print_tile())?
+    write_public_text(host_join(dist, "_headers"), core.render_headers_file())?
+    write_public_text(host_join(dist, "index.html"), index_html)?
+    write_public_text(host_join(dist, "404.html"), missing_html)?
+    write_public_file(host_join(dist, "data/latest.json"), latest_bytes)?
+    write_public_file(host_join(dist, "data/history.json"), history_bytes)?
+    write_public_file(host_join(dist, "data/repos.csv"), render_csv(snap))?
+    write_public_text(host_join(dist, "llms.txt"), docs.0)?
+    write_public_text(host_join(dist, "llms-full.txt"), docs.1)?
+    write_public_text(host_join(dist, "site.webmanifest"), core.render_manifest(site))?
+    write_public_text(host_join(dist, "robots.txt"), core.render_robots(site))?
+    write_public_text(host_join(dist, "sitemap.xml"), core.render_sitemap(snap, site))?
 
-    let static_dir = std.path.join(root, "static")
+    let static_dir = host_join(root, "static")
     for rel in static_allowlist() {
-        write_public_file(std.path.join(dist, rel), read_bytes(std.path.join(static_dir, rel))?)?
+        write_public_file(host_join(dist, rel), read_bytes(host_join(static_dir, rel))?)?
     }
 
     if !opts.skip_og {
-        render_og_for_snapshot(snap, std.path.join(root, "assets/fonts"), std.path.join(dist, "og.png"))?
+        render_og_for_snapshot(snap, host_join(root, "assets/fonts"), host_join(dist, "og.png"))?
     }
 
     BuildReport {

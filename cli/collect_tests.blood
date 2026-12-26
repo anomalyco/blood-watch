@@ -621,6 +621,33 @@ test "rate-limit delay clamping and anonymous git env stripping" {
     assert clean.contains("GIT_TERMINAL_PROMPT=0")
     assert clean.contains("GIT_CONFIG_NOSYSTEM=1")
     assert clean.contains("GIT_CONFIG_GLOBAL=/dev/null")
+
+    // Windows env var names are case-insensitive; POSIX keeps lowercase names distinct.
+    let mixed: Vec<(str, str)> = [
+        ("Path", "C:\\Windows\\System32"),
+        ("git_dir", "C:\\other\\.git"),
+        ("Git_Config_Global", "C:\\other\\.gitconfig"),
+        ("ssh_askpass", "C:\\other\\ask.exe"),
+        ("Ssh_Askpass_Require", "force"),
+    ]
+    let win_clean = filter_anon_git_env_for(.Windows, mixed.view_of())
+    assert win_clean.len() == 4
+    assert win_clean.contains("Path=C:\\Windows\\System32")
+    let posix_clean = filter_anon_git_env_for(.Posix, mixed.view_of())
+    assert posix_clean.len() == 8
+
+    // Windows CreateProcessW caps lpCommandLine at 32,767 UTF-16 code units (including NUL).
+    let sha1 = "0123456789abcdef0123456789abcdef01234567"
+    let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let sha1_oids: Vec<str> = Vec.with_capacity(GIT_FETCH_BATCH)
+    for _ in 0..GIT_FETCH_BATCH { sha1_oids.push(sha1.clone()) }
+    let sha256_oids: Vec<str> = Vec.with_capacity(GIT_FETCH_BATCH_WIN)
+    for _ in 0..GIT_FETCH_BATCH_WIN { sha256_oids.push(sha256.clone()) }
+    let empty_env: Vec<str> = []
+    let big_cmd = make_git_fetch_cmd("C:\\tmp\\g", empty_env, "anomalyco/blood", sha1_oids.view_of(), 0, GIT_FETCH_BATCH)
+    assert std.sys.win_command_line_for(big_cmd).len() >= 32_767
+    let win_cmd = make_git_fetch_cmd("C:\\tmp\\g", empty_env, "anomalyco/blood", sha256_oids.view_of(), 0, GIT_FETCH_BATCH_WIN)
+    assert std.sys.win_command_line_for(win_cmd).len() < 32_767
 }
 
 test "star_page_is_fresh, order_blob_jobs_lpt, and fmt_elapsed_ms" {

@@ -510,14 +510,14 @@ priv fn check_snapshot_invariants(snap: core.Snapshot, hist: core.HistoryFile) f
 }
 
 priv fn walk_dist(root: str, prefix: str, mut out: Vec<str>) needs { std.sys.Fs } fails { CliError } {
-    let dir = if prefix.is_empty() { root.clone() } else { std.path.join(root, prefix) }
+    let dir = if prefix.is_empty() { root.clone() } else { host_join(root, prefix) }
     let entries = std.sys.Fs.list(dir) catch { e => fail cli_io_err("list", e) }
     for entry in entries {
         let rel = if prefix.is_empty() { entry.name.clone() } else { "$prefix/${entry.name}" }
         if entry.name.starts_with(".") {
             fail .Fail { msg: "dotfile in dist: $rel" }
         }
-        let st = std.sys.Fs.lstat(std.path.join(root, rel)) catch { e => fail cli_io_err("lstat", e) }
+        let st = std.sys.Fs.lstat(host_join(root, rel)) catch { e => fail cli_io_err("lstat", e) }
         match st.kind {
             .Symlink => fail .Fail { msg: "symlink forbidden in dist: $rel" }
             .Dir => walk_dist(root, rel, mut out)?
@@ -566,7 +566,7 @@ pub fn verify_dist(opts: VerifyOpts) -> VerifyReport needs { std.sys.Fs } fails 
         if !is_meta && !is_allowed_ext(ext) {
             fail .Fail { msg: "unexpected extension in dist: $rel" }
         }
-        let buf = read_bytes(std.path.join(opts.dist_dir, rel))?
+        let buf = read_bytes(host_join(opts.dist_dir, rel))?
         if buf.is_empty() { fail .Fail { msg: "empty file in dist: $rel" } }
         if buf.len() >= MAX_DIST_FILE_BYTES { fail .Fail { msg: "file exceeds 25 MiB: dist/$rel" } }
         total_bytes += buf.len()
@@ -591,15 +591,15 @@ pub fn verify_dist(opts: VerifyOpts) -> VerifyReport needs { std.sys.Fs } fails 
         }
     }
 
-    let og_buf = read_bytes(std.path.join(opts.dist_dir, "og.png"))?
+    let og_buf = read_bytes(host_join(opts.dist_dir, "og.png"))?
     check_og_png(og_buf)?
 
-    let snap = read_json<core.Snapshot>(std.path.join(opts.dist_dir, "data/latest.json"))?
-    let hist = read_json<core.HistoryFile>(std.path.join(opts.dist_dir, "data/history.json"))?
+    let snap = read_json<core.Snapshot>(host_join(opts.dist_dir, "data/latest.json"))?
+    let hist = read_json<core.HistoryFile>(host_join(opts.dist_dir, "data/history.json"))?
     check_snapshot_invariants(snap, hist)?
 
-    check_csv(read_text(std.path.join(opts.dist_dir, "data/repos.csv"))?, snap.totals.repos)?
-    check_html(pats, read_text(std.path.join(opts.dist_dir, "index.html"))?, site.base, snap.totals.lines, rel_set, true)?
+    check_csv(read_text(host_join(opts.dist_dir, "data/repos.csv"))?, snap.totals.repos)?
+    check_html(pats, read_text(host_join(opts.dist_dir, "index.html"))?, site.base, snap.totals.lines, rel_set, true)?
 
     VerifyReport {
         files: files.len(),
