@@ -79,24 +79,53 @@ priv fn host_parent(path: str) -> str {
 
 priv fn clean_dir_in(flavor: std.path.PathFlavor, p: str) -> str {
     if p.is_empty() { return "" }
-    let norm = std.path.trim_dir_in(flavor, std.path.normalize_in(flavor, p))
     if !(flavor is .Windows) {
-        return norm
+        return std.path.trim_dir_in(flavor, std.path.normalize_in(flavor, p))
     }
+    let slashed = p.replace("/", "\\")
+    let norm = std.path.trim_dir_in(flavor, std.path.normalize_in(flavor, slashed))
     let lower = std.text.ascii_lower_str(norm)
     let stripped = if lower.starts_with("\\\\?\\unc\\") || lower.starts_with("\\\\.\\unc\\") {
         let rest = lower[8..lower.len()]
         "\\\\$rest"
     } else if (lower.starts_with("\\\\?\\") || lower.starts_with("\\\\.\\")) &&
-        lower.len() >= 6 &&
+        lower.len() >= 7 &&
         std.text.is_ascii_alpha(lower.byte(4)) &&
-        lower.byte(5) == ':'
+        lower.byte(5) == ':' &&
+        lower.byte(6) == '\\'
     {
         lower[4..lower.len()].clone()
     } else {
         return lower
     }
+    if lower.starts_with("\\\\?\\") {
+        // Verbatim paths treat `.` and `..` literally; keep the prefix so the guard rejects them.
+        for seg in stripped.split("\\") {
+            if seg == "." || seg == ".." {
+                return lower
+            }
+        }
+    }
     std.path.trim_dir_in(flavor, std.path.normalize_in(flavor, stripped))
+}
+
+priv fn is_canonical_win_dir(p: str) -> bool {
+    if !std.path.is_fully_qualified_win(p) ||
+        p.starts_with("\\\\?\\") ||
+        p.starts_with("\\\\.\\")
+    {
+        return false
+    }
+    let wp = std.path.parse_win_prefix(p)
+    if !(wp.kind is .DriveAbs || wp.kind is .Unc) {
+        return false
+    }
+    for seg in p.split("\\") {
+        if !seg.is_empty() && (seg.ends_with(".") || seg.ends_with(" ")) {
+            return false
+        }
+    }
+    true
 }
 
 priv fn is_safe_dist_dir_in(flavor: std.path.PathFlavor, root: str, data_dir: str, dist_dir: str) -> bool {
@@ -104,6 +133,11 @@ priv fn is_safe_dist_dir_in(flavor: std.path.PathFlavor, root: str, data_dir: st
     let d = clean_dir_in(flavor, data_dir)
     let out = clean_dir_in(flavor, dist_dir)
     if r.is_empty() || d.is_empty() || out.is_empty() || std.path.is_root_in(flavor, out) {
+        return false
+    }
+    if flavor is .Windows &&
+        (!is_canonical_win_dir(r) || !is_canonical_win_dir(d) || !is_canonical_win_dir(out))
+    {
         return false
     }
     let protected: Vec<str> = [

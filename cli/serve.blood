@@ -68,8 +68,11 @@ priv fn is_unsafe_win_segment(seg: str) -> bool {
     if seg.ends_with(".") || seg.ends_with(" ") || std.bytes.count_byte(seg, ':') > 0 {
         return true
     }
-    let dot = seg.find(".") ?? seg.len()
-    let stem = std.text.ascii_upper_str(seg[0..dot].clone())
+    let end = seg.find(".") ?? seg.len()
+    while end > 0 && seg.byte(end - 1) == ' ' {
+        end -= 1
+    }
+    let stem = std.text.ascii_upper_str(seg[0..end].clone())
     if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" {
         return true
     }
