@@ -1,0 +1,346 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.22"
+  BLOOD_LINUX_X64_SHA256: "f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b"
+  BLOOD_WINDOWS_X64_SHA256: "52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff"
+  SOURCE_DATE_EPOCH: "1700000000"
+
+jobs:
+  linux:
+    name: Linux (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Configure Git LF line endings
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ensure Clang and wasm-ld are installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1 || ! command -v wasm-ld >/dev/null 2>&1; then
+            apt_opts=(
+              -o Acquire::ForceIPv4=true
+              -o Acquire::http::Timeout=30
+              -o Acquire::https::Timeout=30
+              -o Acquire::Retries=3
+            )
+            sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" install -y -qq --no-install-recommends clang lld
+          fi
+          clang_bin="$(command -v clang)"
+          wasm_ld_bin="$(command -v wasm-ld)"
+          "$clang_bin" --version | head -n 1
+          "$wasm_ld_bin" --version | head -n 1
+          {
+            echo "BLOOD_CC=$clang_bin"
+            echo "BLOOD_WASM_LD=$wasm_ld_bin"
+          } >> "$GITHUB_ENV"
+
+      - name: Install pinned Blood toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver_re="${BLOOD_VERSION//./\\.}"
+          if ! grep -qE "toolchain:[[:space:]]*\"${ver_re}\"" workspace.blood; then
+            echo "::error::workspace.blood toolchain pin does not match BLOOD_VERSION=${BLOOD_VERSION}"
+            exit 1
+          fi
+
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          dl_path="${RUNNER_TEMP}/${archive}"
+          tc_dir="${RUNNER_TEMP}/blood-${BLOOD_VERSION}"
+
+          curl -fsSL --retry 3 --retry-delay 2 -o "$dl_path" "$url"
+          printf '%s  %s\n' "$BLOOD_LINUX_X64_SHA256" "$dl_path" | sha256sum -c -
+
+          rm -rf "$tc_dir"
+          mkdir -p "$tc_dir"
+          tar -xzf "$dl_path" -C "$tc_dir"
+          rm -f "$dl_path"
+
+          test -x "$tc_dir/blood"
+          test -s "$tc_dir/std-store/sysroot.k2"
+
+          cache_dir="${RUNNER_TEMP}/blood-cache"
+          db_dir="${RUNNER_TEMP}/blood-store"
+          home_dir="${RUNNER_TEMP}/blood-home"
+          rm -rf "$cache_dir" "$db_dir" "$home_dir"
+          mkdir -m 700 "$cache_dir" "$home_dir"
+
+          echo "$tc_dir" >> "$GITHUB_PATH"
+          {
+            echo "BLOOD_CACHE_DIR=$cache_dir"
+            echo "BLOOD_DB=$db_dir"
+            echo "BLOOD_HOME=$home_dir"
+          } >> "$GITHUB_ENV"
+
+          "$tc_dir/blood" --version
+
+      - name: Fetch, check, lint, and test
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood --db "$BLOOD_DB" check --all-errors
+          blood --db "$BLOOD_DB" lint core og web cli
+          blood --db "$BLOOD_DB" test --engine native
+
+      - name: Build WASM and CLI and run offline smoke checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/bw-out"
+          rm -rf "$out"
+          mkdir -p "$out"
+
+          blood --db "$BLOOD_DB" build web.open --target wasm32-unknown-unknown --emit cdylib --release --opt z -o "$out/app.wasm"
+          blood --db "$BLOOD_DB" build cmd.main --release -o "$out/blood-watch"
+          test -s "$out/app.wasm"
+          test -x "$out/blood-watch"
+
+          "$out/blood-watch" --help
+          guard_out=""
+          if guard_out="$("$out/blood-watch" build --data-dir nonexistent-guard-data --dist-dir / --wasm "$out/app.wasm" --skip-og 2>&1)"; then
+            echo "::error::expected build to reject root DIST_DIR"
+            exit 1
+          fi
+          printf '%s\n' "$guard_out"
+          case "$guard_out" in
+            *"DIST_DIR must be separate"*) ;;
+            *)
+              echo "::error::unexpected error for root DIST_DIR guard"
+              exit 1
+              ;;
+          esac
+
+          "$out/blood-watch" build --dist-dir "$out/dist" --wasm "$out/app.wasm"
+          "$out/blood-watch" verify --dist-dir "$out/dist"
+
+          "$out/blood-watch" build --site-url https://blood-lang.org/watch --dist-dir "$out/dist-watch" --wasm "$out/app.wasm"
+          "$out/blood-watch" verify --site-url https://blood-lang.org/watch --dist-dir "$out/dist-watch"
+
+          "$out/blood-watch" og data/latest.json "$out/og-nested/sub/og.png"
+          test -s "$out/og-nested/sub/og.png"
+
+          test -z "$(git status --porcelain)"
+
+  windows:
+    name: Windows (windows-2025)
+    runs-on: windows-2025
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Configure Git LF line endings
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          git config --global core.autocrlf false
+          if ($LASTEXITCODE -ne 0) { throw "git config core.autocrlf failed ($LASTEXITCODE)" }
+          git config --global core.eol lf
+          if ($LASTEXITCODE -ne 0) { throw "git config core.eol failed ($LASTEXITCODE)" }
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Locate LLVM toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $llvmBin = 'C:\Program Files\LLVM\bin'
+          foreach ($tool in @('clang.exe', 'lld-link.exe', 'wasm-ld.exe')) {
+            $toolPath = Join-Path $llvmBin $tool
+            if (-not (Test-Path -LiteralPath $toolPath -PathType Leaf)) {
+              throw "Missing required LLVM tool: $toolPath"
+            }
+          }
+          $clang = Join-Path $llvmBin 'clang.exe'
+          $wasmLd = Join-Path $llvmBin 'wasm-ld.exe'
+          & $clang --version | Select-Object -First 1
+          if ($LASTEXITCODE -ne 0) { throw "clang --version failed ($LASTEXITCODE)" }
+          & $wasmLd --version | Select-Object -First 1
+          if ($LASTEXITCODE -ne 0) { throw "wasm-ld --version failed ($LASTEXITCODE)" }
+
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "BLOOD_CC=$clang" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BLOOD_WASM_LD=$wasmLd" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install pinned Blood toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $ver = $env:BLOOD_VERSION
+          $ws = Get-Content -LiteralPath 'workspace.blood' -Raw
+          if ($ws -notmatch ('toolchain:\s*"' + [regex]::Escape($ver) + '"')) {
+            throw "workspace.blood toolchain pin does not match BLOOD_VERSION=$ver"
+          }
+
+          $archive = "blood-$ver-windows-x86_64.zip"
+          $url = "https://github.com/anomalyco/blood/releases/download/v$ver/$archive"
+          $dlPath = Join-Path $env:RUNNER_TEMP $archive
+          $tcDir = Join-Path $env:RUNNER_TEMP "blood-$ver"
+
+          & curl.exe -fsSL --retry 3 --retry-delay 2 -o $dlPath $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download $url ($LASTEXITCODE)" }
+
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $dlPath).Hash.ToLowerInvariant()
+          $expected = $env:BLOOD_WINDOWS_X64_SHA256.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "SHA-256 mismatch for ${archive}: got $actual, expected $expected"
+          }
+
+          if (Test-Path -LiteralPath $tcDir) {
+            Remove-Item -LiteralPath $tcDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $tcDir | Out-Null
+          $tar = Join-Path $env:WINDIR 'System32\tar.exe'
+          & $tar -xf $dlPath -C $tcDir
+          if ($LASTEXITCODE -ne 0) { throw "tar.exe failed to extract $archive ($LASTEXITCODE)" }
+          Remove-Item -LiteralPath $dlPath -Force
+
+          $bloodExe = Join-Path $tcDir 'bin\blood.exe'
+          $sysroot = Join-Path $tcDir 'share\blood\std-store\sysroot.k2'
+          if (-not (Test-Path -LiteralPath $bloodExe -PathType Leaf)) {
+            throw "Missing $bloodExe in extracted archive"
+          }
+          if (-not (Test-Path -LiteralPath $sysroot -PathType Leaf) -or (Get-Item -LiteralPath $sysroot).Length -eq 0) {
+            throw "Missing or empty $sysroot in extracted archive"
+          }
+
+          $cacheDir = Join-Path $env:RUNNER_TEMP 'blood-cache'
+          $dbDir = Join-Path $env:RUNNER_TEMP 'blood-store'
+          $homeDir = Join-Path $env:RUNNER_TEMP 'blood-home'
+          foreach ($d in @($cacheDir, $dbDir, $homeDir)) {
+            if (Test-Path -LiteralPath $d) {
+              Remove-Item -LiteralPath $d -Recurse -Force
+            }
+          }
+          New-Item -ItemType Directory -Force -Path $cacheDir, $homeDir | Out-Null
+
+          (Join-Path $tcDir 'bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "BLOOD_CACHE_DIR=$cacheDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BLOOD_DB=$dbDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BLOOD_HOME=$homeDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          & $bloodExe --version
+          if ($LASTEXITCODE -ne 0) { throw "blood --version failed ($LASTEXITCODE)" }
+
+      - name: Fetch, check, lint, and test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          & blood.exe pkg fetch
+          if ($LASTEXITCODE -ne 0) { throw "blood pkg fetch failed ($LASTEXITCODE)" }
+          & blood.exe --db $env:BLOOD_DB check --all-errors
+          if ($LASTEXITCODE -ne 0) { throw "blood check failed ($LASTEXITCODE)" }
+          & blood.exe --db $env:BLOOD_DB lint core og web cli
+          if ($LASTEXITCODE -ne 0) { throw "blood lint failed ($LASTEXITCODE)" }
+          & blood.exe --db $env:BLOOD_DB test --engine native
+          if ($LASTEXITCODE -ne 0) { throw "blood test failed ($LASTEXITCODE)" }
+
+      - name: Build WASM and CLI and run offline smoke checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $out = Join-Path $env:RUNNER_TEMP 'bw-out'
+          if (Test-Path -LiteralPath $out) {
+            Remove-Item -LiteralPath $out -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          $wasm = Join-Path $out 'app.wasm'
+          $exe = Join-Path $out 'blood-watch.exe'
+          & blood.exe --db $env:BLOOD_DB build web.open --target wasm32-unknown-unknown --emit cdylib --release --opt z -o $wasm
+          if ($LASTEXITCODE -ne 0) { throw "WASM build failed ($LASTEXITCODE)" }
+          & blood.exe --db $env:BLOOD_DB build cmd.main --release -o $exe
+          if ($LASTEXITCODE -ne 0) { throw "CLI build failed ($LASTEXITCODE)" }
+          if (-not (Test-Path -LiteralPath $wasm -PathType Leaf) -or (Get-Item -LiteralPath $wasm).Length -eq 0) {
+            throw "Missing or empty $wasm"
+          }
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf) -or (Get-Item -LiteralPath $exe).Length -eq 0) {
+            throw "Missing or empty $exe"
+          }
+
+          & $exe --help
+          if ($LASTEXITCODE -ne 0) { throw "blood-watch --help failed ($LASTEXITCODE)" }
+
+          $badDirs = @(
+            'C:\',
+            (Join-Path $env:GITHUB_WORKSPACE 'CORE'),
+            ('\\?\' + (Join-Path $env:GITHUB_WORKSPACE 'CORE'))
+          )
+          foreach ($bad in $badDirs) {
+            $guardOut = ''
+            $rc = 0
+            try {
+              $ErrorActionPreference = 'Continue'
+              $guardOut = (& $exe build --data-dir nonexistent-guard-data --dist-dir $bad --wasm $wasm --skip-og 2>&1 | Out-String)
+              $rc = $LASTEXITCODE
+            } finally {
+              $ErrorActionPreference = 'Stop'
+              $global:LASTEXITCODE = 0
+            }
+            Write-Host $guardOut.Trim()
+            if ($rc -eq 0 -or $guardOut -notmatch 'DIST_DIR must be separate') {
+              throw "Expected DIST_DIR guard rejection for $bad (exit $rc)"
+            }
+          }
+
+          $dist = Join-Path $out 'dist'
+          & $exe build --dist-dir $dist --wasm $wasm
+          if ($LASTEXITCODE -ne 0) { throw "blood-watch build (root) failed ($LASTEXITCODE)" }
+          & $exe verify --dist-dir $dist
+          if ($LASTEXITCODE -ne 0) { throw "blood-watch verify (root) failed ($LASTEXITCODE)" }
+
+          $distWatch = Join-Path $out 'dist-watch'
+          & $exe build --site-url 'https://blood-lang.org/watch' --dist-dir $distWatch --wasm $wasm
+          if ($LASTEXITCODE -ne 0) { throw "blood-watch build (/watch) failed ($LASTEXITCODE)" }
+          & $exe verify --site-url 'https://blood-lang.org/watch' --dist-dir $distWatch
+          if ($LASTEXITCODE -ne 0) { throw "blood-watch verify (/watch) failed ($LASTEXITCODE)" }
+
+          $ogOut = Join-Path $out 'og-nested\sub\og.png'
+          & $exe og data/latest.json $ogOut
+          if ($LASTEXITCODE -ne 0) { throw "blood-watch og failed ($LASTEXITCODE)" }
+          if (-not (Test-Path -LiteralPath $ogOut -PathType Leaf) -or (Get-Item -LiteralPath $ogOut).Length -eq 0) {
+            throw "Missing or empty $ogOut"
+          }
+
+          $dirty = & git status --porcelain
+          if ($LASTEXITCODE -ne 0) { throw "git status failed ($LASTEXITCODE)" }
+          if (-not [string]::IsNullOrWhiteSpace(($dirty | Out-String))) {
+            throw "Working tree is dirty after CI run:`n$($dirty | Out-String)"
+          }
