@@ -1,0 +1,387 @@
+namespace cmd
+
+priv fn assert_civil(day: i64, y: i64, m: u64, d: u64) {
+    let c = civil_from_days(day)
+    assert c.0 == y && c.1 == m && c.2 == d
+}
+
+priv fn assert_date_split(slice: DateSlice, today: i64, want_first: DateSlice, want_second: DateSlice) {
+    let .Some(pair) = split_date_slice(slice, today) else {
+        assert false
+        return
+    }
+    assert pair.0 == want_first
+    assert pair.1 == want_second
+}
+
+priv fn assert_size_split(r: SizeRange, want_first: SizeRange, want_second: SizeRange) {
+    let .Some(pair) = split_size_range(r) else {
+        assert false
+        return
+    }
+    assert pair.0 == want_first
+    assert pair.1 == want_second
+}
+
+test "civil date round-trip and epoch_secs_to_day" {
+    assert days_from_civil(1970, 1, 1) == 0
+    assert_civil(0, 1970, 1, 1)
+    assert days_from_civil(1969, 12, 31) == -1
+    assert_civil(-1, 1969, 12, 31)
+
+    // Leap year 2024-02-29 and non-leap 2026-02-28 -> 2026-03-01.
+    let leap = days_from_civil(2024, 2, 29)
+    assert_civil(leap, 2024, 2, 29)
+    assert format_epoch_day(leap - 1) == "2024-02-28"
+    assert format_epoch_day(leap) == "2024-02-29"
+    assert format_epoch_day(leap + 1) == "2024-03-01"
+
+    let feb26 = days_from_civil(2026, 2, 28)
+    assert format_epoch_day(feb26 + 1) == "2026-03-01"
+
+    // Century leap rules (2000 leap, 1900 non-leap).
+    assert format_epoch_day(days_from_civil(2000, 2, 28) + 1) == "2000-02-29"
+    assert format_epoch_day(days_from_civil(1900, 2, 28) + 1) == "1900-03-01"
+
+    // Month and year rollover.
+    let nov30 = days_from_civil(2026, 11, 30)
+    assert format_epoch_day(nov30 + 1) == "2026-12-01"
+    let nye = days_from_civil(2026, 12, 31)
+    assert_civil(nye, 2026, 12, 31)
+    assert format_epoch_day(nye + 1) == "2027-01-01"
+    assert_civil(nye + 1, 2027, 1, 1)
+
+    // epoch_secs_to_day floors UTC timestamps, including negative epochs and day boundaries.
+    assert epoch_secs_to_day(0) == 0
+    assert epoch_secs_to_day(-1) == -1
+    assert epoch_secs_to_day(-86_400) == -1
+    assert epoch_secs_to_day(-86_401) == -2
+    assert epoch_secs_to_day(1_709_164_800) == leap
+    assert epoch_secs_to_day(1_798_092_922) == days_from_civil(2026, 12, 24)
+    assert epoch_secs_to_day(nye * 86_400 + 86_399) == nye
+    assert epoch_secs_to_day((nye + 1) * 86_400) == nye + 1
+}
+
+test "date-range formatting and newest-first bisection" {
+    let dec01 = days_from_civil(2026, 12, 1)
+    let dec10 = days_from_civil(2026, 12, 10)
+    let dec11 = days_from_civil(2026, 12, 11)
+    let dec20 = days_from_civil(2026, 12, 20)
+    let dec26 = days_from_civil(2026, 12, 26)
+    let dec27 = days_from_civil(2026, 12, 27)
+    let nov30 = days_from_civil(2026, 11, 30)
+    let y2020 = days_from_civil(2020, 1, 1)
+
+    // Formatting.
+    assert format_date_qualifier(.Created, .Unbounded) is .None
+    assert format_repo_query("topic:blood-lang", .Created, .Unbounded) == "topic:blood-lang"
+    assert format_date_qualifier(.Created, .Before { before_day: dec01 }) == .Some("created:<2026-12-01")
+    assert format_date_qualifier(.Pushed, .Since { since_day: dec01 }) == .Some("pushed:>=2026-12-01")
+    assert format_date_qualifier(.Created, .Days { lo_day: dec10, hi_day: dec10 }) == .Some("created:2026-12-10")
+    assert format_date_qualifier(.Created, .Days { lo_day: dec01, hi_day: dec27 }) == .Some("created:2026-12-01..2026-12-27")
+    assert format_date_qualifier(.Pushed, .Hours { day: dec26, lo_hour: 0, hi_hour: 11 }) == .Some("pushed:2026-12-26T00:00:00Z..2026-12-26T11:59:59Z")
+    assert format_date_qualifier(.Pushed, .Hours { day: dec26, lo_hour: 5, hi_hour: 5 }) == .Some("pushed:2026-12-26T05:00:00Z..2026-12-26T05:59:59Z")
+
+    // Unbounded split: newest (2026-12-01..today+1) first, then <2026-12-01.
+    assert_date_split(.Unbounded, dec26, .Days { lo_day: dec01, hi_day: dec27 }, .Before { before_day: dec01 })
+    // <2026-12-01 splits into 2020-01-01..2026-11-30 and <2020-01-01; <2020-01-01 is terminal.
+    assert_date_split(.Before { before_day: dec01 }, dec26, .Days { lo_day: y2020, hi_day: nov30 }, .Before { before_day: y2020 })
+    assert split_date_slice(.Before { before_day: y2020 }, dec26) is .None
+
+    // Initial `Since` probe uses hi_day = today + 1 and bisects newest-first.
+    assert_date_split(.Since { since_day: dec26 }, dec26, .Days { lo_day: dec27, hi_day: dec27 }, .Days { lo_day: dec26, hi_day: dec26 })
+
+    // Multi-day bisection (10..20 -> mid 15 -> 16..20 then 10..15).
+    let dec15 = days_from_civil(2026, 12, 15)
+    let dec16 = days_from_civil(2026, 12, 16)
+    assert_date_split(.Days { lo_day: dec10, hi_day: dec20 }, dec26, .Days { lo_day: dec16, hi_day: dec20 }, .Days { lo_day: dec10, hi_day: dec15 })
+
+    // 2-day bisection.
+    assert_date_split(.Days { lo_day: dec10, hi_day: dec11 }, dec26, .Days { lo_day: dec11, hi_day: dec11 }, .Days { lo_day: dec10, hi_day: dec10 })
+
+    // Single-day -> UTC hours [12, 23] then [0, 11].
+    assert_date_split(.Days { lo_day: dec26, hi_day: dec26 }, dec26, .Hours { day: dec26, lo_hour: 12, hi_hour: 23 }, .Hours { day: dec26, lo_hour: 0, hi_hour: 11 })
+
+    // Hour bisection and single-hour terminal.
+    assert_date_split(.Hours { day: dec26, lo_hour: 12, hi_hour: 23 }, dec26, .Hours { day: dec26, lo_hour: 18, hi_hour: 23 }, .Hours { day: dec26, lo_hour: 12, hi_hour: 17 })
+    assert_date_split(.Hours { day: dec26, lo_hour: 4, hi_hour: 5 }, dec26, .Hours { day: dec26, lo_hour: 5, hi_hour: 5 }, .Hours { day: dec26, lo_hour: 4, hi_hour: 4 })
+    assert split_date_slice(.Hours { day: dec26, lo_hour: 5, hi_hour: 5 }, dec26) is .None
+}
+
+test "size-range formatting and bisection" {
+    let r_span = SizeRange { lo: 0, hi: .Some(100) }
+    let r_eq = SizeRange { lo: 50, hi: .Some(50) }
+    let r_open = SizeRange { lo: 2001, hi: .None }
+    assert r_span.format() == "size:0..100"
+    assert r_eq.format() == "size:50"
+    assert r_open.format() == "size:>=2001"
+    assert format_code_query("filename:main.blood", .None) == "filename:main.blood"
+    assert format_code_query("filename:main.blood", .Some(r_span)) == "filename:main.blood size:0..100"
+
+    assert_size_split(r_span, SizeRange { lo: 0, hi: .Some(50) }, SizeRange { lo: 51, hi: .Some(100) })
+    assert split_size_range(r_eq) is .None
+
+    // Open-ended quadruples up to MAX_CODE_SIZE (384,000), then terminates.
+    assert_size_split(r_open, SizeRange { lo: 2001, hi: .Some(8004) }, SizeRange { lo: 8005, hi: .None })
+    assert_size_split(
+        SizeRange { lo: 100_000, hi: .None },
+        SizeRange { lo: 100_000, hi: .Some(MAX_CODE_SIZE) },
+        SizeRange { lo: MAX_CODE_SIZE + 1, hi: .None },
+    )
+    assert split_size_range(SizeRange { lo: MAX_CODE_SIZE, hi: .None }) is .None
+    assert split_size_range(SizeRange { lo: MAX_CODE_SIZE + 1, hi: .None }) is .None
+    assert_size_split(SizeRange { lo: 0, hi: .None }, SizeRange { lo: 0, hi: .Some(1024) }, SizeRange { lo: 1025, hi: .None })
+}
+
+test "discovery cursor JSON, wrap-around, and anti-starvation advance" {
+    let cur = DiscoveryCursor { code_cursor: 17, owner_cursor: 3_000 }
+    let raw = encode_discovery_cursor_json(cur)
+    assert decode_discovery_cursor_json(raw)? == cur
+    assert (try decode_discovery_cursor_json(std.bytes.of_str("{not json"))).is_err()
+    assert decode_discovery_cursor_json(std.bytes.of_str("{}"))? == DiscoveryCursor { code_cursor: 0, owner_cursor: 0 }
+    assert decode_discovery_cursor_json(std.bytes.of_str("{\"code_cursor\":5}"))? == DiscoveryCursor { code_cursor: 5, owner_cursor: 0 }
+
+    // Out-of-range normalization and wrap-around.
+    assert normalize_cursor(0, 0) == 0
+    assert normalize_cursor(28, 28) == 0
+    assert normalize_cursor(31, 28) == 3
+    assert advance_cursor(0, 0) == 0
+    assert advance_cursor(27, 28) == 0
+    assert advance_cursor(99, 28) == 16
+
+    // Anti-starvation cursor advance rules.
+    assert should_advance_code_shard(.Completed, 3, 0)
+    assert should_advance_code_shard(.ShardCap, CODE_SHARD_REQ_CAP, 0)
+    assert should_advance_code_shard(.ShardCap, CODE_SHARD_REQ_CAP, 2)
+    // Global budget ran out mid-shard after >= 1 completed: stay on this shard.
+    assert !should_advance_code_shard(.GlobalBudget, 5, 1)
+    assert !should_advance_code_shard(.GlobalBudget, 20, 1)
+    // Zero completed: advance if >= 15 reqs used or global budget ran out after trying it.
+    assert should_advance_code_shard(.Incomplete, CODE_SHARD_STUCK_REQS, 0)
+    assert !should_advance_code_shard(.Incomplete, CODE_SHARD_STUCK_REQS - 1, 0)
+    assert should_advance_code_shard(.GlobalBudget, 1, 0)
+    // Untried shard (0 reqs) never advances.
+    assert !should_advance_code_shard(.GlobalBudget, 0, 0)
+
+    // Priority code-search per-query cap preserves budget for later priority queries and rotating shards.
+    assert priority_code_req_cap(0, 2) == 0
+    assert priority_code_req_cap(60, 0) == 0
+    assert priority_code_req_cap(1, 2) == 1
+    assert priority_code_req_cap(2, 2) == 1
+    assert priority_code_req_cap(3, 2) == 1
+    assert priority_code_req_cap(12, 2) == 4
+    assert priority_code_req_cap(60, 2) == 20
+    assert priority_code_req_cap(75, 2) == CODE_SHARD_REQ_CAP
+    assert priority_code_req_cap(120, 2) == CODE_SHARD_REQ_CAP
+}
+
+test "owner-scan selection, GraphQL query builder, and response parser" {
+    let known: Set<str> = Set.new()
+    let _ = known.insert("anomalyco/blood")
+    let _ = known.insert("AnomalyCo/tool")
+    let _ = known.insert("Zed/one")
+    let _ = known.insert("zed/two")
+    let _ = known.insert("alice/a")
+    let _ = known.insert("bob/b")
+    let _ = known.insert("bad\"owner/x")
+    let _ = known.insert("noslash")
+
+    let all_sel = select_owners_for_scan(known, 0, 10)
+    assert all_sel.owners == ["alice", "bob", "Zed"]
+    assert all_sel.total == 3 && all_sel.next_cursor == 0
+
+    let rot1 = select_owners_for_scan(known, 0, 2)
+    assert rot1.owners == ["alice", "bob"] && rot1.total == 3 && rot1.next_cursor == 2
+    let rot2 = select_owners_for_scan(known, rot1.next_cursor, 2)
+    assert rot2.owners == ["Zed", "alice"] && rot2.total == 3 && rot2.next_cursor == 1
+
+    // Failed owner-scan batches hold the cursor at the first failed batch instead of skipping it.
+    assert commit_owner_cursor(0, 5000, 3000, .None) == 3000
+    assert commit_owner_cursor(0, 5000, 3000, .Some(0)) == 0
+    assert commit_owner_cursor(0, 5000, 3000, .Some(1500)) == 1500
+    assert commit_owner_cursor(4000, 5000, 3000, .Some(1500)) == 500
+    assert commit_owner_cursor(5005, 5000, 3000, .Some(0)) == 5
+    assert commit_owner_cursor(0, 5000, 3000, .Some(9999)) == 3000
+    assert commit_owner_cursor(2, 3, 10, .Some(1)) == 0
+    assert commit_owner_cursor(0, 0, 3000, .Some(0)) == 0
+    assert commit_owner_cursor(0, 5000, 0, .None) == 0
+
+    // Query builder rejects invalid logins (no GraphQL injection).
+    let bad_only: Vec<str> = ["", "a\"b", "x y", "o) { viewer { login } }", "a/b"]
+    assert build_owner_scan_query(bad_only.view_of()) is .None
+
+    let mixed: Vec<str> = ["alice", "bad\"login", "bob-2"]
+    let .Some(q) = build_owner_scan_query(mixed.view_of()) else {
+        assert false
+        return
+    }
+    assert q.contains("o0: repositoryOwner(login: \"alice\")")
+    assert q.contains("o2: repositoryOwner(login: \"bob-2\")")
+    assert !q.contains("bad")
+    assert !q.contains("o1:")
+    assert q.contains("HEAD:package.blood")
+    assert q.contains("HEAD:workspace.blood")
+    assert q.contains("... on Tree { entries { name } }")
+
+    // Response parser keeps pkg, ws, and root .blood; skips empty, pre-launch, unrelated, invalid, and null owners.
+    let body = "{\"data\":{\"o0\":{\"repositories\":{\"nodes\":["
+    body.push("{\"nameWithOwner\":\"alice/with-pkg\",\"isEmpty\":false,\"pushedAt\":\"2026-12-12T00:00:00Z\",\"pkg\":{\"oid\":\"aaa\"},\"ws\":null,\"root\":{\"entries\":[{\"name\":\"README.md\"}]}},")
+    body.push("{\"nameWithOwner\":\"alice/with-ws\",\"isEmpty\":false,\"pushedAt\":\"2026-12-20T12:00:00Z\",\"pkg\":null,\"ws\":{\"oid\":\"bbb\"},\"root\":null},")
+    body.push("{\"nameWithOwner\":\"alice/with-root\",\"isEmpty\":false,\"pushedAt\":\"2026-12-25T00:00:00Z\",\"pkg\":null,\"ws\":null,\"root\":{\"entries\":[{\"name\":\"README.md\"},{\"name\":\"main.blood\"}]}},")
+    body.push("{\"nameWithOwner\":\"alice/empty\",\"isEmpty\":true,\"pushedAt\":\"2026-12-25T00:00:00Z\",\"pkg\":{\"oid\":\"ccc\"},\"ws\":null,\"root\":null},")
+    body.push("{\"nameWithOwner\":\"alice/old\",\"isEmpty\":false,\"pushedAt\":\"2026-12-11T23:59:59Z\",\"pkg\":{\"oid\":\"ddd\"},\"ws\":null,\"root\":null},")
+    body.push("{\"nameWithOwner\":\"alice/unrelated\",\"isEmpty\":false,\"pushedAt\":\"2026-12-25T00:00:00Z\",\"pkg\":null,\"ws\":null,\"root\":{\"entries\":[{\"name\":\"main.rs\"}]}},")
+    body.push("{\"nameWithOwner\":\"alice/bad name\",\"isEmpty\":false,\"pushedAt\":\"2026-12-25T00:00:00Z\",\"pkg\":{\"oid\":\"eee\"},\"ws\":null,\"root\":null},")
+    body.push("null")
+    body.push("]}},\"o1\":null,\"o2\":{\"repositories\":{\"nodes\":[{\"nameWithOwner\":\"bob/non-tree\",\"isEmpty\":false,\"pushedAt\":\"2026-12-25T00:00:00Z\",\"pkg\":null,\"ws\":null,\"root\":{}}]}}}}")
+
+    let parsed = parse_owner_scan_batch(body)
+    assert parsed == .Ok { repos: ["alice/with-pkg", "alice/with-root", "alice/with-ws"] }
+
+    assert parse_owner_scan_batch("{\"message\":\"rate limited\"}") == .Err { reason: "rate limited" }
+    assert parse_owner_scan_batch("{\"data\":null}") == .Err { reason: "missing data" }
+    assert parse_owner_scan_batch("not-json") is .Err { .. }
+}
+
+test "query list invariants, fast vs full tier filtering, and CollectOpts budget validation" {
+    let today = days_from_civil(2026, 12, 26)
+    let dec01 = days_from_civil(2026, 12, 1)
+    let dec24 = days_from_civil(2026, 12, 24)
+
+    let full = select_repo_queries(false, today)
+    let seen_bases: Set<str> = Set.new()
+    let deep_count: u64 = 0
+    let broad_count: u64 = 0
+    let pushed_refs: u64 = 0
+    for q in full {
+        assert !seen_bases.contains(q.base)
+        let _ = seen_bases.insert(q.base.clone())
+        assert !q.base.contains(" OR ")
+        assert !q.base.contains("created:") && !q.base.contains("pushed:")
+        if q.tier == .Deep { deep_count += 1 }
+        if q.tier == .Broad { broad_count += 1 }
+        if q.base.starts_with("\"blood-lang.org\"") || q.base.starts_with("\"anomalyco/blood\"") || q.base.starts_with("\"blood-lang\"") {
+            assert q.field == .Pushed && q.since_day == .Some(dec01)
+            pushed_refs += 1
+        }
+    }
+    assert deep_count == 1
+    assert broad_count == 7
+    assert pushed_refs == 3
+
+    let fast = select_repo_queries(true, today)
+    assert fast.len() == full.len() - deep_count
+    for q in fast {
+        assert q.tier != .Deep
+        if q.tier == .Broad {
+            assert q.since_day == .Some(dec24)
+        }
+    }
+
+    // Priority code queries and rotating shards have no duplicates and contiguous buckets.
+    let prios = priority_code_queries()
+    assert prios.len() == 2
+    for pq in prios {
+        assert pq.initial_buckets[0].lo == 0
+        for i in 1..pq.initial_buckets.len() {
+            let prev_hi = pq.initial_buckets[i - 1].hi ?? 0
+            assert pq.initial_buckets[i].lo == prev_hi + 1
+        }
+        assert pq.initial_buckets[pq.initial_buckets.len() - 1].hi is .None
+    }
+
+    let shards = rotating_code_shards()
+    assert shards.len() == 28
+    let seen_shards: Set<str> = Set.new()
+    for s in shards {
+        let label = format_code_query(s.base, s.range)
+        assert !seen_shards.contains(label)
+        let _ = seen_shards.insert(label)
+    }
+    // Verify 19 package.blood buckets (0..19) and 8 main.blood buckets (19..27) are contiguous.
+    for i in 1..19u64 {
+        let .Some(prev) = shards[i - 1].range else {
+            assert false
+            return
+        }
+        let .Some(curr) = shards[i].range else {
+            assert false
+            return
+        }
+        assert curr.lo == (prev.hi ?? 0) + 1
+    }
+    for i in 20..27u64 {
+        let .Some(prev) = shards[i - 1].range else {
+            assert false
+            return
+        }
+        let .Some(curr) = shards[i].range else {
+            assert false
+            return
+        }
+        assert curr.lo == (prev.hi ?? 0) + 1
+    }
+    assert !shards[27].splittable && shards[27].max_pages == 3 && shards[27].range is .None
+
+    // CollectOpts defaults and zero-budget rejection.
+    let defs = cli.parse<CollectOpts>([])?
+    defs.validate()?
+    assert !defs.skip_owner_scan
+    assert defs.repo_search_budget == 240
+    assert defs.code_search_budget == 60
+
+    let custom = cli.parse<CollectOpts>(["--skip-owner-scan", "--repo-search-budget", "50", "--code-search-budget=12"])?
+    custom.validate()?
+    assert custom.skip_owner_scan && custom.repo_search_budget == 50 && custom.code_search_budget == 12
+
+    let zero_repo = cli.parse<CollectOpts>(["--repo-search-budget", "0"])?
+    assert (try zero_repo.validate()).is_err()
+    let zero_code = cli.parse<CollectOpts>(["--code-search-budget", "0"])?
+    assert (try zero_code.validate()).is_err()
+}
+
+test "empty-tree negative cache retention, cap, and non-error lookup" {
+    let full_run: Vec<str> = ["b/two@222", "a/one@111", "c/three@333", "a/one@111"]
+    let none: Vec<str> = []
+    let after_full = merge_empty_trees(full_run.view_of(), none.view_of(), EMPTY_TREES_CAP)
+    assert after_full == ["a/one@111", "b/two@222", "c/three@333"]
+
+    // Fast run sees only one new empty tree and one prior entry; full-run entries are preserved.
+    let fast_run: Vec<str> = ["d/four@444", "c/three@333"]
+    let after_fast = merge_empty_trees(fast_run.view_of(), after_full.view_of(), EMPTY_TREES_CAP)
+    assert after_fast == ["c/three@333", "d/four@444", "a/one@111", "b/two@222"]
+
+    // Cap evicts oldest prior entries while keeping current-run entries first.
+    let capped = merge_empty_trees(fast_run.view_of(), after_full.view_of(), 3)
+    assert capped == ["c/three@333", "d/four@444", "a/one@111"]
+    assert merge_empty_trees(fast_run.view_of(), after_full.view_of(), 0).is_empty()
+
+    // JSON round-trip.
+    assert decode_empty_trees_json(encode_empty_trees_json(after_fast))? == after_fast
+
+    // is_truly_empty_tree excludes trees with ignored/oversized counts or non-ok status.
+    let clean_empty = TreeEntry { status: "ok", files: [], ignored: 0, oversized: .Some(0), error: .None }
+    let has_ignored = TreeEntry { status: "ok", files: [], ignored: 1, oversized: .Some(0), error: .None }
+    let has_oversized = TreeEntry { status: "ok", files: [], ignored: 0, oversized: .Some(2), error: .None }
+    let trunc = TreeEntry { status: "truncated", files: [], ignored: 0, oversized: .None, error: .None }
+    let err_t = TreeEntry.err("boom")
+    assert is_truly_empty_tree(clean_empty)
+    assert !is_truly_empty_tree(has_ignored)
+    assert !is_truly_empty_tree(has_oversized)
+    assert !is_truly_empty_tree(trunc)
+    assert !is_truly_empty_tree(err_t)
+
+    // Empty-tree hits are classified as .Empty (never .MissingOrError, so never fetched or counted as errors).
+    let trees: Map<str, TreeEntry> = Map.new()
+    trees.insert("ok/r@1", has_ignored)
+    trees.insert("tr/r@2", trunc)
+    trees.insert("er/r@3", err_t)
+    let empty_set: Set<str> = Set.new()
+    let _ = empty_set.insert("a/one@111")
+
+    assert tree_cache_state(trees, empty_set, "ok/r@1") == .Ok
+    assert tree_cache_state(trees, empty_set, "tr/r@2") == .Truncated
+    assert tree_cache_state(trees, empty_set, "er/r@3") == .MissingOrError
+    assert tree_cache_state(trees, empty_set, "a/one@111") == .Empty
+    assert tree_cache_state(trees, empty_set, "new/r@9") == .MissingOrError
+}

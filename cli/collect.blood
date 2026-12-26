@@ -150,6 +150,46 @@ priv fn load_releases_cache(path: str) -> Vec<core.ReleaseEntry> needs { std.sys
     }
 }
 
+priv fn load_discovery_cursor(path: str) -> DiscoveryCursor needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let exists = std.sys.Fs.exists(path) catch { e => fail cli_io_err("stat", e) }
+    if !exists {
+        return DiscoveryCursor { code_cursor: 0, owner_cursor: 0 }
+    }
+    let raw = std.sys.Fs.read(path) catch { e => fail cli_io_err("read", e) }
+    decode_discovery_cursor_json(raw) catch {
+        e => {
+            log_msg("warn: ignoring invalid JSON in $path: ${e.format()}")
+            DiscoveryCursor { code_cursor: 0, owner_cursor: 0 }
+        }
+    }
+}
+
+priv fn load_empty_trees(path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let exists = std.sys.Fs.exists(path) catch { e => fail cli_io_err("stat", e) }
+    if !exists {
+        return []
+    }
+    let raw = std.sys.Fs.read(path) catch { e => fail cli_io_err("read", e) }
+    decode_empty_trees_json(raw) catch {
+        e => {
+            log_msg("warn: ignoring invalid JSON in $path: ${e.format()}")
+            []
+        }
+    }
+}
+
+priv fn collect_inactive_empty_trees(trees: Map<str, TreeEntry>, active_keys: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let tk = trees.keys_view()
+    let tv = trees.values_view()
+    for i in 0..tk.len() {
+        if !active_keys.contains(tk[i]) && is_truly_empty_tree(tv[i]) {
+            out.push(tk[i].clone())
+        }
+    }
+    out
+}
+
 priv fn tree_key_repo_in(key: str, repos_lower: Set<str>) -> bool {
     if repos_lower.is_empty() {
         return false
@@ -218,77 +258,226 @@ priv fn retry_after_delay_secs(rv: u64) -> u64 {
     if rv >= 68 { 70 } else { rv + 2 }
 }
 
-priv fn search_paginated(
-    endpoint: str,
+priv struct SliceRun {
+    pub reqs_left: u64
+    pub found: Set<str>
+    pub stats: QueryStats
+}
+
+priv fn fetch_search_page(
     query: str,
-    max_pages: u64,
-    bucket: str,
+    page: u64,
     is_code: bool,
-) -> (Set<str>, u64, bool) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
-    let found: Set<str> = Set.new()
-    let total: u64 = 0
-    let incomplete = false
-    for page in 1..=max_pages {
-        let ok = false
-        let resp = HttpResponse { headers: Map.new(), body: "" }
-        for attempt in 0..3u64 {
-            let args: Vec<str> = [
-                "-X", "GET", endpoint.clone(),
-                "-f", "q=$query",
-                "-F", "per_page=100",
-                "-F", "page=$page",
-            ]
-            let res = try gh_api_with_headers(args.view_of(), 45)
-            let .Ok(pair) = res else {
-                log_msg("search failed ($endpoint p$page '$query'): process error")
-                return (found, total, true)
-            }
-            let rc = pair.0
-            resp = pair.1
-            if rc == 0 {
-                ok = true
-                break
-            }
-            let rem_zero = (resp.headers.lookup("x-ratelimit-remaining") ?? "") == "0"
-            let low_body = std.text.ascii_lower_str(resp.body)
-            if rem_zero || low_body.contains("rate limit") || low_body.contains("secondary") {
-                let retry = resp.headers.lookup("retry-after") ?? ""
-                let retry_opt: Option<u64> = if !retry.is_empty() && std.text.is_ascii_digit(retry.byte(0)) { try std.num.parse_u64(retry) } else { .None }
-                if retry_opt is .Some(rv) {
-                    sleep_secs(retry_after_delay_secs(rv))
-                } else {
-                    wait_for_rate(resp.headers, bucket, 999)
-                    if !resp.headers.contains("x-ratelimit-reset") {
-                        sleep_secs(15 * (attempt + 1))
-                    }
+) -> Option<SearchPage> needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let endpoint = if is_code { "search/code" } else { "search/repositories" }
+    let bucket = if is_code { "code_search" } else { "search" }
+    let ok = false
+    let resp = HttpResponse { headers: Map.new(), body: "" }
+    for attempt in 0..3u64 {
+        let args: Vec<str> = [
+            "-X", "GET", endpoint.clone(),
+            "-f", "q=$query",
+            "-F", "per_page=$SEARCH_PER_PAGE",
+            "-F", "page=$page",
+        ]
+        let res = try gh_api_with_headers(args.view_of(), 45)
+        let .Ok(pair) = res else {
+            log_msg("search failed ($endpoint p$page '$query'): process error")
+            return .None
+        }
+        let rc = pair.0
+        resp = pair.1
+        if rc == 0 {
+            ok = true
+            break
+        }
+        let rem_zero = (resp.headers.lookup("x-ratelimit-remaining") ?? "") == "0"
+        let low_body = std.text.ascii_lower_str(resp.body)
+        if rem_zero || low_body.contains("rate limit") || low_body.contains("secondary") {
+            let retry = resp.headers.lookup("retry-after") ?? ""
+            let retry_opt: Option<u64> = if !retry.is_empty() && std.text.is_ascii_digit(retry.byte(0)) { try std.num.parse_u64(retry) } else { .None }
+            if retry_opt is .Some(rv) {
+                sleep_secs(retry_after_delay_secs(rv))
+            } else {
+                wait_for_rate(resp.headers, bucket, 999)
+                if !resp.headers.contains("x-ratelimit-reset") {
+                    sleep_secs(15 * (attempt + 1))
                 }
-                continue
             }
-            let snippet = truncate_chars(resp.body, 160)
-            log_msg("search failed ($endpoint p$page '$query'): $snippet")
-            return (found, total, true)
+            continue
         }
-        if !ok {
-            log_msg("search exhausted retries ($endpoint p$page '$query')")
-            return (found, total, true)
+        let snippet = truncate_chars(resp.body, 160)
+        log_msg("search failed ($endpoint p$page '$query'): $snippet")
+        return .None
+    }
+    if !ok {
+        log_msg("search exhausted retries ($endpoint p$page '$query')")
+        return .None
+    }
+    let parsed = parse_search_page(resp.body, is_code) catch {
+        std.json.Bad { .. } => return .None
+    }
+    wait_for_rate(resp.headers, bucket, 1)
+    .Some(parsed)
+}
+
+priv fn record_search_repos(mut run: SliceRun, repos: [str]) {
+    for r in repos {
+        let _ = run.found.insert(r.clone())
+    }
+}
+
+priv fn paginate_remaining(
+    query: str,
+    is_code: bool,
+    page_cap: u64,
+    p1_total: u64,
+    p1_items: u64,
+    mut run: SliceRun,
+) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let cap_total = std.num.min(p1_total, SEARCH_RESULT_CAP)
+    if p1_items == 0 || (!is_code && p1_items < SEARCH_PER_PAGE) || SEARCH_PER_PAGE >= cap_total {
+        return false
+    }
+    let needed = (cap_total + SEARCH_PER_PAGE - 1) / SEARCH_PER_PAGE
+    let last_page = std.num.min(page_cap, std.num.min(SEARCH_MAX_PAGES, needed))
+    let incomplete = false
+    for page in 2..=last_page {
+        if run.reqs_left == 0 {
+            run.stats.stopped_by_budget = true
+            break
         }
-        let parsed = parse_search_page(resp.body, is_code) catch {
-            std.json.Bad { .. } => return (found, total, true)
+        run.reqs_left -= 1
+        run.stats.reqs += 1
+        let .Some(p) = fetch_search_page(query, page, is_code) else {
+            return true
         }
-        total = parsed.total_count
-        if parsed.incomplete {
+        if p.incomplete {
             incomplete = true
         }
-        for r in parsed.repos {
-            let _ = found.insert(r.clone())
-        }
-        wait_for_rate(resp.headers, bucket, 1)
-        let cap_total: u64 = if total < 1000 { total } else { 1000 }
-        if parsed.item_count == 0 || (!is_code && parsed.item_count < 100) || page * 100 >= cap_total {
+        record_search_repos(mut run, p.repos.view_of())
+        let page_cap_total = std.num.min(p.total_count, SEARCH_RESULT_CAP)
+        if p.item_count == 0 || (!is_code && p.item_count < SEARCH_PER_PAGE) || page * SEARCH_PER_PAGE >= page_cap_total {
             break
         }
     }
-    (found, total, incomplete)
+    incomplete
+}
+
+priv fn search_repo_slice(
+    base: str,
+    field: DateField,
+    slice: DateSlice,
+    today_day: i64,
+    is_root: bool,
+    mut run: SliceRun,
+) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if run.reqs_left == 0 {
+        run.stats.stopped_by_budget = true
+        return
+    }
+    let q = format_repo_query(base, field, slice)
+    run.reqs_left -= 1
+    run.stats.reqs += 1
+    let .Some(p1) = fetch_search_page(q, 1, false) else {
+        run.stats.slices += 1
+        run.stats.incomplete += 1
+        return
+    }
+    if is_root {
+        run.stats.total = p1.total_count
+    }
+    record_search_repos(mut run, p1.repos.view_of())
+    if p1.total_count > SEARCH_RESULT_CAP {
+        if split_date_slice(slice, today_day) is .Some(pair) {
+            run.stats.splits += 1
+            search_repo_slice(base, field, pair.0, today_day, false, mut run)
+            search_repo_slice(base, field, pair.1, today_day, false, mut run)
+            return
+        }
+        run.stats.capped += 1
+    }
+    run.stats.slices += 1
+    let tail_inc = paginate_remaining(q, false, SEARCH_MAX_PAGES, p1.total_count, p1.item_count, mut run)
+    if p1.incomplete || tail_inc {
+        run.stats.incomplete += 1
+    }
+}
+
+priv fn search_code_slice(
+    base: str,
+    range: Option<SizeRange>,
+    page_cap: u64,
+    splittable: bool,
+    is_root: bool,
+    mut run: SliceRun,
+) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if run.reqs_left == 0 {
+        run.stats.stopped_by_budget = true
+        return
+    }
+    let q = format_code_query(base, range)
+    run.reqs_left -= 1
+    run.stats.reqs += 1
+    let .Some(p1) = fetch_search_page(q, 1, true) else {
+        run.stats.slices += 1
+        run.stats.incomplete += 1
+        return
+    }
+    if is_root {
+        run.stats.total = p1.total_count
+    }
+    record_search_repos(mut run, p1.repos.view_of())
+    if p1.total_count > SEARCH_RESULT_CAP {
+        if splittable {
+            if range is .Some(r) {
+                if split_size_range(r) is .Some(pair) {
+                    run.stats.splits += 1
+                    search_code_slice(base, .Some(pair.0), page_cap, true, false, mut run)
+                    search_code_slice(base, .Some(pair.1), page_cap, true, false, mut run)
+                    return
+                }
+            }
+        }
+        run.stats.capped += 1
+    }
+    run.stats.slices += 1
+    let tail_inc = paginate_remaining(q, true, page_cap, p1.total_count, p1.item_count, mut run)
+    if p1.incomplete || tail_inc {
+        run.stats.incomplete += 1
+    }
+}
+
+priv fn search_priority_code(
+    pq: PriorityCodeQuery,
+    page_cap: u64,
+    mut run: SliceRun,
+) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if run.reqs_left == 0 {
+        run.stats.stopped_by_budget = true
+        return
+    }
+    run.reqs_left -= 1
+    run.stats.reqs += 1
+    let .Some(p1) = fetch_search_page(pq.base, 1, true) else {
+        run.stats.slices += 1
+        run.stats.incomplete += 1
+        return
+    }
+    run.stats.total = p1.total_count
+    record_search_repos(mut run, p1.repos.view_of())
+    if p1.total_count > SEARCH_RESULT_CAP {
+        run.stats.splits += 1
+        for bucket in pq.initial_buckets {
+            search_code_slice(pq.base, .Some(bucket), page_cap, true, false, mut run)
+        }
+        return
+    }
+    run.stats.slices += 1
+    let tail_inc = paginate_remaining(pq.base, true, page_cap, p1.total_count, p1.item_count, mut run)
+    if p1.incomplete || tail_inc {
+        run.stats.incomplete += 1
+    }
 }
 
 priv fn effective_code_pages(query_max: u64, max_code_pages: Option<u64>) -> u64 {
@@ -298,48 +487,277 @@ priv fn effective_code_pages(query_max: u64, max_code_pages: Option<u64>) -> u64
     }
 }
 
+priv fn eval_owner_scan_output(bo: std.sys.BytesOutput) -> OwnerScanOutcome {
+    if bo.spawn is .Some(se) {
+        return .Err { reason: se.kind.message() }
+    }
+    if bo.timed_out {
+        return .Err { reason: "timeout" }
+    }
+    let stdout = std.text.from_utf8_lossy(bo.stdout)
+    if stdout.trim().is_empty() {
+        let snippet = truncate_chars(std.text.from_utf8_lossy(bo.stderr).trim(), 200)
+        let reason = if snippet.is_empty() { "empty response (exit ${exit_code(bo.status)})" } else { snippet }
+        return .Err { reason }
+    }
+    parse_owner_scan_batch(stdout)
+}
+
+priv fn scan_known_owners(
+    known: Set<str>,
+    owner_cursor: u64,
+    workers: u64,
+) -> (Vec<str>, u64) needs { std.sys.Process, std.sys.Stdio } {
+    let sel = select_owners_for_scan(known, owner_cursor, OWNER_SCAN_CAP)
+    let total_owners = sel.total
+    let next_cursor = sel.next_cursor
+    let owners = sel.owners
+    if owners.is_empty() {
+        return ([], next_cursor)
+    }
+    let cmds: Vec<std.sys.Command> = []
+    let starts: Vec<u64> = []
+    let i: u64 = 0
+    while i < owners.len() {
+        let end = std.num.min(i + OWNER_SCAN_BATCH_SIZE, owners.len())
+        let chunk = owners.slice(i, end)
+        if build_owner_scan_query(chunk.view_of()) is .Some(q) {
+            let args: Vec<str> = ["api", "graphql", "-f", "query=$q"]
+            cmds.push(make_gh_cmd(args.view_of(), 60))
+            starts.push(i)
+        }
+        i = end
+    }
+    if cmds.is_empty() {
+        return ([], next_cursor)
+    }
+    let found: Set<str> = Set.new()
+    let failed_batches: u64 = 0
+    let first_failed: Option<u64> = .None
+    match try std.sys.run_capture_batch(cmds, workers) {
+        .Err(e) => {
+            log_msg("warn: owner scan batch run failed: ${e.kind.message()}")
+            failed_batches = starts.len()
+            first_failed = .Some(0u64)
+        }
+        .Ok(outs) => {
+            for bi in 0..outs.len() {
+                match eval_owner_scan_output(outs[bi]) {
+                    .Ok { repos } => {
+                        for r in repos {
+                            let _ = found.insert(r.clone())
+                        }
+                    }
+                    .Err { reason } => {
+                        log_msg("warn: owner scan batch ${starts[bi]} failed: $reason")
+                        failed_batches += 1
+                        if first_failed is .None {
+                            first_failed = .Some(starts[bi])
+                        }
+                    }
+                }
+            }
+            if outs.len() < starts.len() {
+                failed_batches += starts.len() - outs.len()
+                if first_failed is .None {
+                    first_failed = .Some(starts[outs.len()])
+                }
+            }
+        }
+    }
+    let committed_cursor = commit_owner_cursor(owner_cursor, total_owners, OWNER_SCAN_CAP, first_failed)
+    let out: Vec<str> = Vec.with_capacity(found.len())
+    for r in found.items_view() {
+        out.push(r.clone())
+    }
+    let fail_note = if failed_batches > 0 {
+        ", $failed_batches failed (cursor held at $committed_cursor)"
+    } else {
+        ""
+    }
+    log_msg("owner scan: ${owners.len()} owners (${starts.len()} batches), ${out.len()} candidate repos$fail_note")
+    (out, committed_cursor)
+}
+
+priv fn merge_found(mut candidates: Set<str>, found: Set<str>) {
+    for h in found.items_view() {
+        let _ = candidates.insert(h.clone())
+    }
+}
+
 priv fn discover_repos(
     known: Set<str>,
-    skip_discovery: bool,
-    skip_code_search: bool,
-    max_code_pages: Option<u64>,
-) -> (Vec<str>, u64) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    opts: CollectOpts,
+    cursor: DiscoveryCursor,
+    today_day: i64,
+) -> (Vec<str>, u64, DiscoveryCursor) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let candidates: Set<str> = Set.new()
     for r in known.items_view() {
         let _ = candidates.insert(r.clone())
     }
     let _ = candidates.insert(CORE_REPO.clone())
-    if skip_discovery {
+    if opts.skip_discovery {
         let out: Vec<str> = []
         for r in candidates.items_view() {
             out.push(r.clone())
         }
-        return (out, 0)
+        return (out, 0, cursor)
     }
     let before: Set<str> = Set.new()
     for r in candidates.items_view() {
         let _ = before.insert(std.text.ascii_lower_str(r))
     }
-    for sq in repo_queries() {
-        let res = search_paginated("search/repositories", sq.q, sq.max_pages, "search", false)
-        for h in res.0.items_view() {
-            let _ = candidates.insert(h.clone())
+
+    let total_splits: u64 = 0
+    let total_capped: u64 = 0
+    let total_incomplete: u64 = 0
+    let repo_left = opts.repo_search_budget
+    let fast_mode = opts.skip_code_search && !known.is_empty()
+    let rqs = select_repo_queries(fast_mode, today_day)
+    for rq in rqs {
+        if repo_left == 0 {
+            log_msg("repo search budget exhausted (${opts.repo_search_budget}/${opts.repo_search_budget}); stopping remaining repo queries")
+            break
         }
-        log_msg("repo search '${sq.q}': total=${res.1}, unique=${res.0.len()}")
-    }
-    if !skip_code_search {
-        for sq in code_queries() {
-            let pages = effective_code_pages(sq.max_pages, max_code_pages)
-            if pages == 0 {
-                continue
-            }
-            let res = search_paginated("search/code", sq.q, pages, "code_search", true)
-            for h in res.0.items_view() {
-                let _ = candidates.insert(h.clone())
-            }
-            log_msg("code search '${sq.q}': total=${res.1}, unique=${res.0.len()}")
+        let init_slice = initial_date_slice(rq.since_day)
+        let label = format_repo_query(rq.base, rq.field, init_slice)
+        let run = SliceRun { reqs_left: repo_left, found: Set.new(), stats: QueryStats.zero() }
+        search_repo_slice(rq.base, rq.field, init_slice, today_day, true, mut run)
+        repo_left = run.reqs_left
+        let qs = run.stats
+        total_splits += qs.splits
+        total_capped += qs.capped
+        total_incomplete += qs.incomplete
+        merge_found(mut candidates, run.found)
+        log_msg("repo search '$label': total=${qs.total}, unique=${run.found.len()}, slices=${qs.slices}, capped=${qs.capped}, incomplete=${qs.incomplete}")
+        if qs.stopped_by_budget {
+            let used = opts.repo_search_budget - repo_left
+            log_msg("repo search budget exhausted ($used/${opts.repo_search_budget}); stopping remaining repo queries")
+            break
         }
     }
+
+    let shards = rotating_code_shards()
+    let shard_count = shards.len()
+    let next_cursor = cursor
+    let code_left = opts.code_search_budget
+    let run_code_search = !opts.skip_code_search && opts.max_code_pages != .Some(0)
+    if run_code_search {
+        let code_budget_logged = false
+        let prio_cap = effective_code_pages(SEARCH_MAX_PAGES, opts.max_code_pages)
+        let prios = priority_code_queries()
+        let prio_req_cap = priority_code_req_cap(opts.code_search_budget, prios.len())
+        for pq in prios {
+            if code_left == 0 {
+                if !code_budget_logged {
+                    log_msg("code search budget exhausted (${opts.code_search_budget}/${opts.code_search_budget}); stopping remaining code queries")
+                    code_budget_logged = true
+                }
+                break
+            }
+            let pq_budget = std.num.min(code_left, prio_req_cap)
+            let run = SliceRun { reqs_left: pq_budget, found: Set.new(), stats: QueryStats.zero() }
+            search_priority_code(pq, prio_cap, mut run)
+            let used = pq_budget - run.reqs_left
+            code_left -= used
+            let qs = run.stats
+            let hit_prio_cap = qs.stopped_by_budget && used >= prio_req_cap && code_left > 0
+            if hit_prio_cap {
+                qs.capped += 1
+            }
+            total_splits += qs.splits
+            total_capped += qs.capped
+            total_incomplete += qs.incomplete
+            merge_found(mut candidates, run.found)
+            let note = if hit_prio_cap {
+                " (capped at $used reqs)"
+            } else if qs.stopped_by_budget {
+                " (budget exhausted)"
+            } else {
+                ""
+            }
+            log_msg("code search '${pq.base}': total=${qs.total}, unique=${run.found.len()}, slices=${qs.slices}, capped=${qs.capped}, incomplete=${qs.incomplete}$note")
+            if qs.stopped_by_budget && code_left == 0 && !code_budget_logged {
+                let total_used = opts.code_search_budget - code_left
+                log_msg("code search budget exhausted ($total_used/${opts.code_search_budget}); stopping remaining code queries")
+                code_budget_logged = true
+                break
+            }
+        }
+
+        let cur = normalize_cursor(cursor.code_cursor, shard_count)
+        let completed_in_run: u64 = 0
+        let visited: u64 = 0
+        while visited < shard_count {
+            if code_left == 0 {
+                if !code_budget_logged {
+                    log_msg("code search budget exhausted (${opts.code_search_budget}/${opts.code_search_budget}); stopping rotating code sweep")
+                }
+                break
+            }
+            let shard = shards[cur]
+            let page_cap = effective_code_pages(shard.max_pages, opts.max_code_pages)
+            let shard_budget = std.num.min(code_left, CODE_SHARD_REQ_CAP)
+            let run = SliceRun { reqs_left: shard_budget, found: Set.new(), stats: QueryStats.zero() }
+            search_code_slice(shard.base, shard.range, page_cap, shard.splittable, true, mut run)
+            let used = shard_budget - run.reqs_left
+            code_left -= used
+            let qs = run.stats
+            let completed = !qs.stopped_by_budget
+            let global_exhausted = code_left == 0
+            let hit_shard_cap = !completed && used >= CODE_SHARD_REQ_CAP
+            if hit_shard_cap {
+                qs.capped += 1
+            }
+            total_splits += qs.splits
+            total_capped += qs.capped
+            total_incomplete += qs.incomplete
+            merge_found(mut candidates, run.found)
+            let label = format_code_query(shard.base, shard.range)
+            let note = if hit_shard_cap {
+                " (capped at $used reqs)"
+            } else if !completed {
+                " (budget exhausted)"
+            } else {
+                ""
+            }
+            log_msg("code search '$label': total=${qs.total}, unique=${run.found.len()}, slices=${qs.slices}, capped=${qs.capped}, incomplete=${qs.incomplete}$note")
+            let stop: CodeShardStop = if completed {
+                .Completed
+            } else if hit_shard_cap {
+                .ShardCap
+            } else if global_exhausted {
+                .GlobalBudget
+            } else {
+                .Incomplete
+            }
+            if should_advance_code_shard(stop, used, completed_in_run) {
+                cur = advance_cursor(cur, shard_count)
+                if completed || hit_shard_cap {
+                    completed_in_run += 1
+                }
+                visited += 1
+            } else {
+                break
+            }
+        }
+        next_cursor.code_cursor = cur
+    }
+
+    let owner_hits: u64 = 0
+    if run_code_search && !opts.skip_owner_scan {
+        let (owner_repos, next_owner_cursor) = scan_known_owners(known, cursor.owner_cursor, opts.gql_workers)
+        owner_hits = owner_repos.len()
+        for r in owner_repos {
+            let _ = candidates.insert(r.clone())
+        }
+        next_cursor.owner_cursor = next_owner_cursor
+    }
+
+    let repo_used = opts.repo_search_budget - repo_left
+    let code_used = opts.code_search_budget - code_left
+    log_msg("discovery stats: repo_reqs=$repo_used/${opts.repo_search_budget}, code_reqs=$code_used/${opts.code_search_budget}, splits=$total_splits, capped=$total_capped, incomplete=$total_incomplete, owner_hits=$owner_hits, cursor=${next_cursor.code_cursor}/$shard_count")
+
     // Deduplicate case-insensitively while preserving the first sorted canonical spelling.
     let sorted: Vec<str> = []
     for r in candidates.items_view() {
@@ -357,7 +775,7 @@ priv fn discover_repos(
             dedup.insert(low, r.clone())
         }
     }
-    (dedup.values(), added)
+    (dedup.values(), added, next_cursor)
 }
 
 priv fn make_gql_cmd(chunk: [str]) -> std.sys.Command {
@@ -1151,16 +1569,29 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
     let blobs_path = host_join(opts.cache_dir, "blobs.json.gz")
     let stars_path = host_join(opts.cache_dir, "stars.json")
     let releases_path = host_join(opts.cache_dir, "releases.json")
+    let cursor_path = host_join(opts.cache_dir, "discovery_cursor.json")
+    let empty_trees_path = host_join(opts.cache_dir, "empty_trees.json")
 
     let t_load = std.sys.Clock.now()
     let known = load_known_repos(known_path)?
     let trees = load_trees_cache(trees_path)?
     let blobs = load_blobs_cache(blobs_path)?
-    log_msg("cache load: ${known.len()} known repos, ${trees.len()} trees, ${blobs.len()} blobs (${elapsed_since(t_load)})")
+    let cursor = load_discovery_cursor(cursor_path)?
+    let prior_empty = load_empty_trees(empty_trees_path)?
+    let empty_set: Set<str> = Set.new()
+    for k in prior_empty {
+        let _ = empty_set.insert(k.clone())
+    }
+    log_msg("cache load: ${known.len()} known repos, ${trees.len()} trees, ${empty_set.len()} empty trees, ${blobs.len()} blobs (${elapsed_since(t_load)})")
 
     let t_disc = std.sys.Clock.now()
-    let disc = discover_repos(known, opts.skip_discovery, opts.skip_code_search, opts.max_code_pages)
+    let today_day = epoch_secs_to_day(now_epoch_secs())
+    let disc = discover_repos(known, opts, cursor, today_day)
     let candidates = disc.0
+    let next_cursor = disc.2
+    if !opts.dry_run && !opts.skip_discovery && next_cursor != cursor {
+        atomic_write(cursor_path, encode_discovery_cursor_json(next_cursor))?
+    }
     log_msg("discovery: ${candidates.len()} candidates (+${disc.1} new) (${elapsed_since(t_disc)})")
 
     let t_meta = std.sys.Clock.now()
@@ -1212,11 +1643,7 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
         let name = mk[i]
         let oid = mv[i].oid
         let key = "$name@$oid"
-        let needs_fetch = match trees.get_view(key) {
-            .None => true
-            .Some(t) => t.status == "error"
-        }
-        if needs_fetch {
+        if tree_cache_state(trees, empty_set, key) is .MissingOrError {
             need_tree.push(TreeJob { name: name.clone(), oid: oid.clone(), key })
         }
     }
@@ -1238,7 +1665,9 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
         let oid = mv[i].oid
         let key = "$name@$oid"
         let .Some(t) = trees.get_view(key) else {
-            errors += 1
+            if !empty_set.contains(key) {
+                errors += 1
+            }
             continue
         }
         if t.status == "truncated" {
@@ -1303,26 +1732,50 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
         fail .Fail { msg }
     }
 
-    // Prune tree cache to active repo@oid entries to keep disk compact; skip unchanged writes.
+    // Prune tree cache to active non-empty repo@oid entries and retain truly empty `ok` trees
+    // in a bounded negative cache so fast runs do not wipe full-run non-Blood tree results.
     let t_save = std.sys.Clock.now()
     let active_keys: Set<str> = Set.new()
+    let current_empty: Vec<str> = []
     for i in 0..mk.len() {
-        let _ = active_keys.insert("${mk[i]}@${mv[i].oid}")
+        let key = "${mk[i]}@${mv[i].oid}"
+        let _ = active_keys.insert(key.clone())
+        let is_empty_now = match trees.get_view(key) {
+            .Some(t) => is_truly_empty_tree(t)
+            .None => empty_set.contains(key)
+        }
+        if is_empty_now {
+            current_empty.push(key)
+        }
     }
+    let prior_combined = collect_inactive_empty_trees(trees, active_keys)
+    for k in prior_empty {
+        prior_combined.push(k.clone())
+    }
+    let next_empty = merge_empty_trees(current_empty.view_of(), prior_combined.view_of(), EMPTY_TREES_CAP)
+    let next_empty_set: Set<str> = Set.new()
+    for k in next_empty {
+        let _ = next_empty_set.insert(k.clone())
+    }
+    let empty_dirty = next_empty != prior_empty
     trees.retain { k, v =>
-        v.status != "error" && (active_keys.contains(k) || tree_key_repo_in(k, transient_known_lower))
+        v.status != "error" && !is_truly_empty_tree(v) && (active_keys.contains(k) || tree_key_repo_in(k, transient_known_lower))
     }
     let trees_dirty = stored_trees > 0 || trees.len() != trees_before
     let blobs_dirty = updated_blobs > 0
     if trees_dirty {
         write_gzip_atomic(trees_path, encode_trees_json(trees))?
     }
+    if empty_dirty {
+        atomic_write(empty_trees_path, encode_empty_trees_json(next_empty))?
+    }
     if blobs_dirty {
         write_gzip_atomic(blobs_path, encode_blobs_json(blobs))?
     }
     let trees_state = if trees_dirty { "written" } else { "unchanged" }
+    let empty_state = if empty_dirty { "written" } else { "unchanged" }
     let blobs_state = if blobs_dirty { "written" } else { "unchanged" }
-    log_msg("cache save: trees=$trees_state, blobs=$blobs_state (${elapsed_since(t_save)})")
+    log_msg("cache save: trees=$trees_state, empty_trees=$empty_state, blobs=$blobs_state (${elapsed_since(t_save)})")
 
     let t_tail = std.sys.Clock.now()
     let tail_res = fetch_stars_and_releases(core_m.stars, stars_path, releases_path)?
@@ -1352,7 +1805,7 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
     for i in 0..mk.len() {
         let name = mk[i]
         let key = "$name@${mv[i].oid}"
-        if known_lower.contains(std.text.ascii_lower_str(name)) && (failed_repos.contains(name) || !trees.contains(key)) {
+        if known_lower.contains(std.text.ascii_lower_str(name)) && (failed_repos.contains(name) || (!trees.contains(key) && !next_empty_set.contains(key))) {
             let _ = verified_set.insert(name.clone())
         }
     }
