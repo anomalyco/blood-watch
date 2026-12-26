@@ -1,0 +1,2231 @@
+namespace cmd
+
+priv const FORGE_UNCACHED_CAP: u64 = 300
+priv const FORGE_DISCOVERED_CAP: u64 = 600
+priv const FORGE_AUTHOR_EXPAND_CAP: u64 = 50
+priv const FORGE_LS_REMOTE_WORKERS: u64 = 8
+priv const FORGE_LS_REMOTE_BATCH: u64 = 64
+priv const FORGE_COLD_LOOKBACK_DAYS: i64 = 90
+priv const FORGE_WARM_LOOKBACK_DAYS: i64 = 14
+priv const FORGE_FAST_LOOKBACK_DAYS: i64 = 3
+priv const FORGE_CURL_MAX_BYTES: u64 = 8_388_608
+priv const FORGE_CURL_TIMEOUT_SECS: u64 = 35
+priv const FORGE_LS_REMOTE_TIMEOUT_SECS: u64 = 30
+priv const FORGE_GIT_FETCH_TIMEOUT_SECS: u64 = 60
+priv const GITLAB_API_PREFIX: str = "https://gitlab.com/api/v4/"
+priv const CODEBERG_API_PREFIX: str = "https://codeberg.org/api/v1/"
+
+/// Cached per-repository metadata for non-GitHub forges (`forge_meta.json`).
+@derive(Eq, std.Show, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CachedForgeMeta {
+    pub oid: str = ""
+    pub other_bytes: u64 = 0
+    pub created_at: str = ""
+    pub pushed_at: str = ""
+}
+
+/// Intermediate metadata gathered from a forge API or HTML page before assembling `RepoMeta`.
+@derive(Eq, std.Show)
+priv struct ForgeRepoInfo {
+    pub name: str
+    pub owner_type: str
+    pub description: Option<str>
+    pub stars: u64
+    pub forks: u64
+    pub created_at: str
+    pub pushed_at: str
+    pub archived: bool
+    pub license: Option<str>
+    pub default_branch: str
+    pub ns_kind: str
+    pub ns_path: str
+    pub has_detail: bool
+}
+
+priv fn default_forge_info(name: str) -> ForgeRepoInfo {
+    let forge = core.repo_forge(name)
+    let ns_path = if forge == "gitlab" && name.len() > 11 {
+        let rel = name[11..name.len()].clone()
+        let parts = core.split_repo_name(rel)
+        parts.0
+    } else {
+        ""
+    }
+    ForgeRepoInfo {
+        name: name.clone(),
+        owner_type: "User",
+        description: .None,
+        stars: 0,
+        forks: 0,
+        created_at: "",
+        pushed_at: "",
+        archived: false,
+        license: .None,
+        default_branch: "",
+        ns_kind: "user",
+        ns_path,
+        has_detail: forge == "sourcehut",
+    }
+}
+
+/// Result of collecting non-GitHub forges during an online run.
+priv struct ForgeCollectResult {
+    pub meta: Map<str, RepoMeta>
+    pub active_keys: Vec<str>
+    pub current_empty: Vec<str>
+    pub transient_known: Vec<str>
+    pub stored_trees: u64
+    pub updated_blobs: u64
+    pub errors: u64
+    pub meta_dirty: bool
+}
+
+priv fn empty_forge_result() -> ForgeCollectResult {
+    ForgeCollectResult {
+        meta: Map.new(),
+        active_keys: [],
+        current_empty: [],
+        transient_known: [],
+        stored_trees: 0,
+        updated_blobs: 0,
+        errors: 0,
+        meta_dirty: false,
+    }
+}
+
+/// Parsed metadata extracted from a Tangled repository HTML page.
+@derive(Eq, std.Show)
+priv struct TangledMeta {
+    pub description: Option<str>
+    pub stars: u64
+    pub forks: u64
+    pub earliest_at: str
+}
+
+/// Parsed `git ls-tree -r -l -z` output and total non-`.blood` regular-file bytes.
+@derive(Eq, std.Show)
+priv struct ParsedLsTree {
+    pub tree: TreeEntry
+    pub other_bytes: u64
+}
+
+/// HTTP response returned by `curl_get`.
+@derive(Eq, std.Show)
+priv struct CurlResp {
+    pub status: u64
+    pub body: str
+}
+
+/// Supported authenticated forge APIs.
+@derive(Copy, Eq, std.Show)
+priv enum ForgeAuthKind {
+    GitLab
+    Codeberg
+}
+
+priv struct ForgeGitTarget {
+    pub name: str
+    pub clone_url: str
+    pub head_oid: str
+}
+
+priv struct ForgeGitFetch {
+    pub oid: str
+    pub parsed: ParsedLsTree
+    pub commit_iso: str
+    pub new_blobs: Vec<(str, Option<BlobEntry>)>
+}
+
+priv fn load_known_forge_repos(path: str) -> Set<str> needs { std.sys.Fs } fails { CliError } {
+    let raw = load_known_repos(path)?
+    let out: Set<str> = Set.new()
+    for n in raw.items_view() {
+        if is_forge_repo(n) {
+            let _ = out.insert(n.clone())
+        }
+    }
+    out
+}
+
+priv fn load_forge_meta(path: str) -> Map<str, CachedForgeMeta> needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let exists = std.sys.Fs.exists(path) catch { e => fail cli_io_err("stat", e) }
+    if !exists {
+        return Map.new()
+    }
+    let raw = std.sys.Fs.read(path) catch { e => fail cli_io_err("read", e) }
+    std.json.decode_bytes<Map<str, CachedForgeMeta>>(raw) catch {
+        e => {
+            log_msg("warn: ignoring invalid JSON in $path: ${e.format()}")
+            Map.new()
+        }
+    }
+}
+
+priv fn encode_forge_meta_json(meta: Map<str, CachedForgeMeta>) -> Vec<u8> {
+    encode_json_line(meta)
+}
+
+/// Loads an `--extra-repos` seed file into deduplicated `(github_repos, forge_repos)`.
+priv fn load_extra_repos(path: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } fails { CliError } {
+    let text = read_text(path)?
+    let gh: Vec<str> = []
+    let other: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        match parse_extra_repo_line(raw) {
+            .Err(reason) => fail .Usage { msg: "invalid --extra-repos line $line_no: $reason" }
+            .Ok(.None) => {}
+            .Ok(.Some(name)) => {
+                let low = std.text.ascii_lower_str(name)
+                if seen.insert(low) {
+                    if core.repo_forge(name) == "github" {
+                        gh.push(name)
+                    } else {
+                        other.push(name)
+                    }
+                }
+            }
+        }
+    }
+    (gh, other)
+}
+
+priv fn parse_ascii_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let val: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        let d = (b - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10 { return .None }
+        val = val * 10 + d
+    }
+    .Some(val)
+}
+
+priv fn parse_fixed_digits(s: str, from: u64, count: u64) -> Option<u64> {
+    if from + count > s.len() { return .None }
+    parse_ascii_u64(s[from..(from + count)])
+}
+
+priv fn parse_epoch_secs(s: str) -> Option<i64> {
+    let v = std.num.parse_i64(s) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(v)
+}
+
+/// Formats Unix epoch seconds as UTC `YYYY-MM-DDTHH:MM:SSZ`.
+priv fn format_utc_epoch(secs: i64) -> str {
+    let day = epoch_secs_to_day(secs)
+    let rem = (secs - day * 86_400).to_u64()
+    let hh = rem / 3600
+    let mm = (rem % 3600) / 60
+    let ss = rem % 60
+    "${format_epoch_day(day)}T${pad2(hh)}:${pad2(mm)}:${pad2(ss)}Z"
+}
+
+/// Normalizes an ISO-8601 / RFC 3339 timestamp (with optional fractional seconds and offset)
+/// into UTC `YYYY-MM-DDTHH:MM:SSZ`.
+priv fn normalize_utc_timestamp(raw: str) -> Option<str> {
+    let s = raw.trim()
+    let len = s.len()
+    if len < 19 { return .None }
+    let sep = s.byte(10)
+    if s.byte(4) != '-' || s.byte(7) != '-' || (sep != 'T' && sep != 't' && sep != ' ') ||
+        s.byte(13) != ':' || s.byte(16) != ':'
+    {
+        return .None
+    }
+    let .Some(year) = parse_fixed_digits(s, 0, 4) else { return .None }
+    let .Some(month) = parse_fixed_digits(s, 5, 2) else { return .None }
+    let .Some(day) = parse_fixed_digits(s, 8, 2) else { return .None }
+    let .Some(hh) = parse_fixed_digits(s, 11, 2) else { return .None }
+    let .Some(mm) = parse_fixed_digits(s, 14, 2) else { return .None }
+    let .Some(ss) = parse_fixed_digits(s, 17, 2) else { return .None }
+    if month < 1 || month > 12 || day < 1 || day > 31 || hh > 23 || mm > 59 || ss > 60 {
+        return .None
+    }
+    let pos: u64 = 19
+    if pos < len && s.byte(pos) == '.' {
+        pos += 1
+        let fstart = pos
+        while pos < len && std.text.is_ascii_digit(s.byte(pos)) {
+            pos += 1
+        }
+        if pos == fstart { return .None }
+    }
+    let base_secs = days_from_civil(year.to_i64(), month, day) * 86_400 +
+        (hh * 3600 + mm * 60 + ss).to_i64()
+    if pos == len {
+        return .Some(format_utc_epoch(base_secs))
+    }
+    let tz = s.byte(pos)
+    if (tz == 'Z' || tz == 'z') && pos + 1 == len {
+        return .Some(format_utc_epoch(base_secs))
+    }
+    if tz == '+' || tz == '-' {
+        let rem = len - pos
+        let .Some(oh) = parse_fixed_digits(s, pos + 1, 2) else { return .None }
+        let om_opt: Option<u64> = if rem == 6 && s.byte(pos + 3) == ':' {
+            parse_fixed_digits(s, pos + 4, 2)
+        } else if rem == 5 {
+            parse_fixed_digits(s, pos + 3, 2)
+        } else {
+            .None
+        }
+        let .Some(om) = om_opt else { return .None }
+        if oh > 23 || om > 59 { return .None }
+        let off = (oh * 3600 + om * 60).to_i64()
+        let utc = if tz == '+' { base_secs - off } else { base_secs + off }
+        return .Some(format_utc_epoch(utc))
+    }
+    .None
+}
+
+/// Validates a forge API token strictly against `^[A-Za-z0-9._-]{1,256}$`.
+priv fn is_valid_forge_token(tok: str) -> bool {
+    let n = tok.len()
+    if n == 0 || n > 256 {
+        return false
+    }
+    for i in 0..n {
+        let b = tok.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn read_valid_forge_token(env_name: str) -> Option<str> needs { std.sys.Env, std.sys.Stdio } {
+    let .Some(raw) = std.sys.Env.var_non_empty(env_name) else { return .None }
+    if is_valid_forge_token(raw) {
+        .Some(raw)
+    } else {
+        log_msg("warn: ignoring $env_name (invalid token format)")
+        .None
+    }
+}
+
+/// Builds a `curl -K -` stdin config line for an authenticated request, scoped strictly
+/// to the matching forge API prefix and a validated token.
+priv fn build_curl_auth_config(kind: ForgeAuthKind, url: str, token: str) -> Option<str> {
+    if !is_valid_forge_token(token) {
+        return .None
+    }
+    match kind {
+        .GitLab => {
+            if !url.starts_with(GITLAB_API_PREFIX) { return .None }
+            .Some("header = \"PRIVATE-TOKEN: $token\"\n")
+        }
+        .Codeberg => {
+            if !url.starts_with(CODEBERG_API_PREFIX) { return .None }
+            .Some("header = \"Authorization: token $token\"\n")
+        }
+    }
+}
+
+priv fn parse_curl_output(raw: str) -> Result<CurlResp, str> {
+    let len = raw.len()
+    let i = len
+    let nl_opt: Option<u64> = .None
+    while i > 0 {
+        i -= 1
+        if raw.byte(i) == '\n' {
+            nl_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(nl) = nl_opt else {
+        return .Err("missing HTTP status line")
+    }
+    let code_str = raw[(nl + 1)..len].trim()
+    if code_str.len() != 3 {
+        return .Err("invalid HTTP status")
+    }
+    let .Some(status) = parse_fixed_digits(code_str, 0, 3) else {
+        return .Err("invalid HTTP status")
+    }
+    .Ok(CurlResp { status, body: raw[0..nl].clone() })
+}
+
+priv fn run_one_cmd(move cmd: std.sys.Command) -> Result<(i64, Vec<u8>, str), str> needs { std.sys.Process } {
+    let cmds: Vec<std.sys.Command> = [move cmd]
+    match try std.sys.run_capture_batch(cmds, 1) {
+        .Err(e) => .Err(e.kind.message())
+        .Ok(outs) => {
+            if outs.is_empty() {
+                return .Err("no process output")
+            }
+            let bo = outs[0]
+            if bo.spawn is .Some(se) {
+                return .Err(se.kind.message())
+            }
+            if bo.timed_out {
+                return .Err("timeout")
+            }
+            let err_s = truncate_chars(std.text.from_utf8_lossy(bo.stderr).trim(), 140)
+            .Ok((exit_code(bo.status), bo.stdout.clone(), err_s))
+        }
+    }
+}
+
+priv fn run_curl_authed_io(mut child: std.sys.IoChild, cfg: str) -> Vec<u8> needs { std.sys.Process } fails { CliError } {
+    let cfg_bytes = std.bytes.of_str(cfg)
+    child.write_all(cfg_bytes.view_of()) catch {
+        e => fail cli_io_err("curl stdin", e)
+    }
+    child.close_stdin()
+    let buf = std.bytes.Bytes.with_capacity(16_384)
+    loop {
+        let n = child.read_stdout_within(mut buf, FORGE_CURL_TIMEOUT_SECS * SEC_NS) catch {
+            e => fail cli_io_err("curl stdout", e)
+        }
+        if n == 0 {
+            break
+        }
+        if buf.len() > FORGE_CURL_MAX_BYTES + 64 {
+            fail .Fail { msg: "curl response exceeded size limit" }
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Fetches an HTTPS URL via `curl` (`curl.exe` on Windows).
+/// Authenticated requests pass their header solely via `-K -` on stdin with `--max-redirs 0`.
+priv fn curl_get(url: str, auth_cfg: Option<str>) -> Result<CurlResp, str> needs { std.sys.Process } {
+    if !url.starts_with("https://") {
+        return .Err("non-https URL refused")
+    }
+    let bin = if std.os.target() is .Windows { "curl.exe" } else { "curl" }
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=https")
+    std.sys.arg(mut cmd, "--proto-redir")
+    std.sys.arg(mut cmd, "=https")
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "10")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "25")
+    std.sys.arg(mut cmd, "--max-filesize")
+    std.sys.arg(mut cmd, "8388608")
+    std.sys.arg(mut cmd, "-A")
+    std.sys.arg(mut cmd, "blood-watch/1.0")
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "\\n%{http_code}")
+
+    if auth_cfg is .Some(cfg) {
+        std.sys.arg(mut cmd, "--max-redirs")
+        std.sys.arg(mut cmd, "0")
+        std.sys.arg(mut cmd, "-K")
+        std.sys.arg(mut cmd, "-")
+        std.sys.arg(mut cmd, "--")
+        std.sys.arg(mut cmd, url)
+        let opts = std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Capture,
+            stderr: .Null,
+            own_group: false,
+            reset_sigpipe: true,
+        }
+        let child = std.sys.spawn_io(cmd, opts) catch {
+            e => return .Err("curl spawn: ${e.kind.message()}")
+        }
+        match try run_curl_authed_io(mut child, cfg) {
+            .Err(e) => {
+                child.abort()
+                .Err(e.message())
+            }
+            .Ok(raw) => {
+                let ex = child.close_exit() catch {
+                    e => return .Err("curl wait: ${e.kind.message()}")
+                }
+                let rc = exit_code(ex)
+                if rc != 0 {
+                    return .Err("curl exited $rc")
+                }
+                parse_curl_output(std.text.from_utf8_lossy(raw))
+            }
+        }
+    } else {
+        std.sys.arg(mut cmd, "--location")
+        std.sys.arg(mut cmd, "--max-redirs")
+        std.sys.arg(mut cmd, "3")
+        std.sys.arg(mut cmd, "--")
+        std.sys.arg(mut cmd, url)
+        std.sys.timeout(mut cmd, FORGE_CURL_TIMEOUT_SECS * SEC_NS)
+        match run_one_cmd(move cmd) {
+            .Err(msg) => .Err(msg)
+            .Ok(res) => {
+                if res.0 != 0 {
+                    return .Err("curl exited ${res.0}")
+                }
+                parse_curl_output(std.text.from_utf8_lossy(res.1))
+            }
+        }
+    }
+}
+
+priv fn gitlab_get(url: str, token: Option<str>) -> Result<CurlResp, str> needs { std.sys.Process } {
+    let cfg: Option<str> = match token {
+        .Some(tok) => build_curl_auth_config(.GitLab, url, tok)
+        .None => .None
+    }
+    curl_get(url, cfg)
+}
+
+priv fn codeberg_get(url: str, token: Option<str>) -> Result<CurlResp, str> needs { std.sys.Process } {
+    let cfg: Option<str> = match token {
+        .Some(tok) => build_curl_auth_config(.Codeberg, url, tok)
+        .None => .None
+    }
+    curl_get(url, cfg)
+}
+
+priv fn opt_clean_desc(raw: Option<str>) -> Option<str> {
+    let cd = clean_description(raw, DEFAULT_DESC_LIMIT)
+    if cd.is_empty() { .None } else { .Some(cd) }
+}
+
+// ---------------------------------------------------------------------------
+// GitLab.com
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct RawGitLabNamespace {
+    priv kind: Option<str>
+    priv full_path: Option<str>
+}
+
+@derive(std.Json)
+priv struct RawGitLabLicense {
+    priv key: Option<str>
+    priv name: Option<str>
+}
+
+@derive(std.Json)
+priv struct RawGitLabForkRef {
+    priv id: Option<u64>
+}
+
+@derive(std.Json)
+priv struct RawGitLabProject {
+    priv path_with_namespace: Option<str>
+    priv visibility: Option<str>
+    priv empty_repo: Option<bool>
+    priv forked_from_project: Option<RawGitLabForkRef>
+    priv created_at: Option<str>
+    priv last_activity_at: Option<str>
+    priv default_branch: Option<str>
+    priv star_count: Option<u64>
+    priv forks_count: Option<u64>
+    priv archived: Option<bool>
+    priv description: Option<str>
+    priv license: Option<RawGitLabLicense>
+    @std.Json(rename: "namespace")
+    priv ns: Option<RawGitLabNamespace>
+}
+
+@derive(std.Json)
+priv struct RawGitLabBlobHit {
+    priv project_id: Option<u64>
+}
+
+priv fn gitlab_project_to_info(p: RawGitLabProject, has_detail: bool) -> Option<ForgeRepoInfo> {
+    if p.forked_from_project.is_some() {
+        return .None
+    }
+    let vis = p.visibility.clone() ?? ""
+    if vis != "public" {
+        return .None
+    }
+    if p.empty_repo ?? false {
+        return .None
+    }
+    let pwn = p.path_with_namespace.clone() ?? ""
+    let name = "gitlab.com/$pwn"
+    if !is_forge_repo(name) {
+        return .None
+    }
+    let raw_created = p.created_at.clone() ?? ""
+    let raw_pushed = p.last_activity_at.clone() ?? ""
+    let created_at = normalize_utc_timestamp(raw_created) ?? ""
+    let pushed_at = normalize_utc_timestamp(raw_pushed) ?? ""
+    let license: Option<str> = match p.license {
+        .Some(lic) => {
+            let raw_k = lic.key.clone() ?? ""
+            let k = raw_k.trim().clone()
+            if !k.is_empty() {
+                .Some(k)
+            } else {
+                let raw_n = lic.name.clone() ?? ""
+                let nm = raw_n.trim().clone()
+                if !nm.is_empty() { .Some(nm) } else { .None }
+            }
+        }
+        .None => .None
+    }
+    let pwn_parts = core.split_repo_name(pwn)
+    let fallback_ns = pwn_parts.0
+    let (ns_kind, ns_path) = match p.ns {
+        .Some(ns) => {
+            let kind = ns.kind.clone() ?? "user"
+            let fp = ns.full_path.clone() ?? ""
+            let chosen = if fp.is_empty() { fallback_ns } else { fp }
+            (kind, chosen)
+        }
+        .None => ("user", fallback_ns)
+    }
+    let owner_type = if ns_kind == "group" { "Organization" } else { "User" }
+    .Some(ForgeRepoInfo {
+        name,
+        owner_type,
+        description: opt_clean_desc(p.description),
+        stars: p.star_count ?? 0,
+        forks: p.forks_count ?? 0,
+        created_at,
+        pushed_at,
+        archived: p.archived ?? false,
+        license,
+        default_branch: p.default_branch.clone() ?? "",
+        ns_kind,
+        ns_path,
+        has_detail,
+    })
+}
+
+priv fn parse_gitlab_projects(body: str) -> Result<(Vec<ForgeRepoInfo>, u64), str> {
+    let items = std.json.decode<Vec<Option<RawGitLabProject>>>(body) catch {
+        e => return .Err(e.format())
+    }
+    let raw_count = items.len()
+    let out: Vec<ForgeRepoInfo> = []
+    for item in items {
+        if item is .Some(p) {
+            if gitlab_project_to_info(p, false) is .Some(info) {
+                out.push(info)
+            }
+        }
+    }
+    .Ok((out, raw_count))
+}
+
+priv fn parse_gitlab_project(body: str) -> Result<Option<ForgeRepoInfo>, str> {
+    let p = std.json.decode<RawGitLabProject>(body) catch {
+        e => return .Err(e.format())
+    }
+    .Ok(gitlab_project_to_info(p, true))
+}
+
+priv fn parse_gitlab_blob_search(body: str) -> Result<(Vec<u64>, u64), str> {
+    let items = std.json.decode<Vec<Option<RawGitLabBlobHit>>>(body) catch {
+        e => return .Err(e.format())
+    }
+    let raw_count = items.len()
+    let ids: Vec<u64> = []
+    for item in items {
+        if item is .Some(hit) {
+            if hit.project_id is .Some(id) {
+                ids.push(id)
+            }
+        }
+    }
+    .Ok((ids, raw_count))
+}
+
+// ---------------------------------------------------------------------------
+// Tangled (tangled.org)
+// ---------------------------------------------------------------------------
+
+priv fn is_tangled_reserved(handle: str) -> bool {
+    let low = std.text.ascii_lower_str(handle)
+    low == "logos" || low == "pwa-icons" || low == "fonts" || low == "static" ||
+        low == "assets" || low == "docs" || low == "settings" || low == "login" ||
+        low == "signup" || low == "explore" || low == "search" || low.starts_with("_")
+}
+
+/// Extracts unique canonical `tangled.org/<handle>/<repo>` links from Tangled HTML.
+priv fn parse_tangled_repo_links(html: str, only_handle: Option<str>, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let want_low = match only_handle {
+        .Some(h) => std.text.ascii_lower_str(h)
+        .None => ""
+    }
+    let len = html.len()
+    let pos: u64 = 0
+    while pos < len {
+        let hit = html.find_from("href=", pos) ?? len
+        if hit == len { break }
+        let qpos = hit + 5
+        if qpos + 1 >= len { break }
+        let quote = html.byte(qpos)
+        if (quote != '"' && quote != '\'') || html.byte(qpos + 1) != '/' {
+            pos = qpos
+            continue
+        }
+        let vstart = qpos + 2
+        let vend = vstart
+        while vend < len && html.byte(vend) != quote {
+            vend += 1
+        }
+        pos = if vend < len { vend + 1 } else { len }
+        if vend <= vstart { continue }
+        let rel = html[vstart..vend]
+        if rel.contains("?") || rel.contains("#") { continue }
+        let .Ok(pair) = (try std.text.split_once(rel, "/")) else { continue }
+        let handle = pair.before
+        let repo = pair.after
+        if repo.contains("/") || is_tangled_reserved(handle) { continue }
+        if !want_low.is_empty() && std.text.ascii_lower_str(handle) != want_low {
+            continue
+        }
+        let canon = "tangled.org/$handle/$repo"
+        if !is_forge_repo(canon) { continue }
+        let low = std.text.ascii_lower_str(canon)
+        if seen.insert(low) {
+            out.push(canon)
+            if limit > 0 && out.len() >= limit {
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn unescape_html_entities(s: str) -> str {
+    if !s.contains("&") {
+        return s.clone()
+    }
+    let len = s.len()
+    let out = std.text.with_capacity(len)
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        if s.byte(i) == '&' {
+            let ent: (str, u64) = if std.text.matches_at(s, i, "&amp;") {
+                ("&", 5)
+            } else if std.text.matches_at(s, i, "&quot;") {
+                ("\"", 6)
+            } else if std.text.matches_at(s, i, "&#39;") {
+                ("'", 5)
+            } else if std.text.matches_at(s, i, "&#x27;") || std.text.matches_at(s, i, "&#X27;") {
+                ("'", 6)
+            } else if std.text.matches_at(s, i, "&lt;") {
+                ("<", 4)
+            } else if std.text.matches_at(s, i, "&gt;") {
+                (">", 4)
+            } else {
+                ("", 0)
+            }
+            if ent.1 > 0 {
+                if i > seg_start {
+                    out.push(s[seg_start..i])
+                }
+                out.push(ent.0)
+                i += ent.1
+                seg_start = i
+                continue
+            }
+        }
+        i += 1
+    }
+    if seg_start < len {
+        out.push(s[seg_start..len])
+    }
+    out
+}
+
+priv fn parse_label_count(html: str, label: str) -> u64 {
+    let len = html.len()
+    let llen = label.len()
+    let pos: u64 = 0
+    while pos < len {
+        let hit = html.find_from(label, pos) ?? len
+        if hit == len { break }
+        let prev_ok = if hit == 0 {
+            true
+        } else {
+            let pb = html.byte(hit - 1)
+            !std.text.is_ascii_alnum(pb) && pb != '_'
+        }
+        let dstart = hit + llen
+        if prev_ok {
+            let p = dstart
+            while p < len && html.byte(p) == ' ' { p += 1 }
+            let dend = p
+            while dend < len && std.text.is_ascii_digit(html.byte(dend)) {
+                dend += 1
+            }
+            if dend > p {
+                if parse_ascii_u64(html[p..dend]) is .Some(v) {
+                    return v
+                }
+            }
+        }
+        pos = dstart
+    }
+    0
+}
+
+/// Parses description, `stars:N`, `forks:M`, and earliest `datetime="..."` from a Tangled repo page.
+priv fn parse_tangled_meta(html: str, handle: str, repo: str) -> TangledMeta {
+    let html_lower = std.text.ascii_lower_str(html)
+    let len = html.len()
+    let description: Option<str> = .None
+    let boilerplate = "Repository $repo by $handle on Tangled."
+
+    let pos: u64 = 0
+    while pos < len {
+        let hit = html_lower.find_from("<meta", pos) ?? len
+        if hit == len { break }
+        let after = hit + 5
+        if after >= len { break }
+        let nb = html.byte(after)
+        if !std.text.is_ascii_space(nb) && nb != '/' && nb != '>' {
+            pos = after
+            continue
+        }
+        let p = after
+        let (attrs, after_tag) = parse_html_attrs(html, mut p)
+        let name_val = std.text.ascii_lower_str(find_attr(attrs, "name") ?? "")
+        if name_val == "description" {
+            let raw_content = find_attr(attrs, "content") ?? ""
+            let unescaped = unescape_html_entities(raw_content)
+            let trimmed = unescaped.trim()
+            if trimmed != boilerplate {
+                description = opt_clean_desc(.Some(trimmed.clone()))
+            }
+            break
+        }
+        pos = after_tag
+    }
+
+    let stars = parse_label_count(html_lower, "stars:")
+    let forks = parse_label_count(html_lower, "forks:")
+
+    let earliest = ""
+    let dpos: u64 = 0
+    while dpos < len {
+        let hit = html_lower.find_from("datetime=", dpos) ?? len
+        if hit == len { break }
+        let qpos = hit + 9
+        if qpos >= len { break }
+        let quote = html.byte(qpos)
+        if quote != '"' && quote != '\'' {
+            dpos = qpos
+            continue
+        }
+        let vstart = qpos + 1
+        let vend = vstart
+        while vend < len && html.byte(vend) != quote {
+            vend += 1
+        }
+        dpos = if vend < len { vend + 1 } else { len }
+        if normalize_utc_timestamp(html[vstart..vend]) is .Some(ts) {
+            if earliest.is_empty() || std.text.cmp(ts, earliest) is .Less {
+                earliest = ts
+            }
+        }
+    }
+
+    TangledMeta { description, stars, forks, earliest_at: earliest }
+}
+
+// ---------------------------------------------------------------------------
+// Codeberg (codeberg.org)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct RawCodebergRepo {
+    priv full_name: Option<str>
+    @std.Json(rename: "private")
+    priv is_private: Option<bool>
+    priv fork: Option<bool>
+    priv empty: Option<bool>
+    priv archived: Option<bool>
+    priv description: Option<str>
+    priv stars_count: Option<u64>
+    priv forks_count: Option<u64>
+    priv default_branch: Option<str>
+    priv created_at: Option<str>
+    priv updated_at: Option<str>
+}
+
+@derive(std.Json)
+priv struct RawCodebergSearchResp {
+    priv data: Option<Vec<Option<RawCodebergRepo>>>
+}
+
+priv fn codeberg_repo_to_info(r: RawCodebergRepo, since_ymd: str) -> Option<ForgeRepoInfo> {
+    if r.is_private != .Some(false) {
+        return .None
+    }
+    if (r.fork ?? false) || (r.empty ?? false) {
+        return .None
+    }
+    let full = r.full_name.clone() ?? ""
+    let name = "codeberg.org/$full"
+    if !is_forge_repo(name) {
+        return .None
+    }
+    let raw_updated = r.updated_at.clone() ?? ""
+    let updated = normalize_utc_timestamp(raw_updated) ?? ""
+    if !since_ymd.is_empty() {
+        if updated.len() < 10 || std.text.cmp(updated[0..10], since_ymd) is .Less {
+            return .None
+        }
+    }
+    let raw_created = r.created_at.clone() ?? ""
+    let created = normalize_utc_timestamp(raw_created) ?? ""
+    .Some(ForgeRepoInfo {
+        name,
+        owner_type: "User",
+        description: opt_clean_desc(r.description),
+        stars: r.stars_count ?? 0,
+        forks: r.forks_count ?? 0,
+        created_at: created,
+        pushed_at: updated,
+        archived: r.archived ?? false,
+        license: .None,
+        default_branch: r.default_branch.clone() ?? "",
+        ns_kind: "user",
+        ns_path: "",
+        has_detail: true,
+    })
+}
+
+priv fn parse_codeberg_search(body: str, since_ymd: str) -> Result<Vec<ForgeRepoInfo>, str> {
+    let resp = std.json.decode<RawCodebergSearchResp>(body) catch {
+        e => return .Err(e.format())
+    }
+    let out: Vec<ForgeRepoInfo> = []
+    for item in resp.data ?? [] {
+        if item is .Some(r) {
+            if codeberg_repo_to_info(r, since_ymd) is .Some(info) {
+                out.push(info)
+            }
+        }
+    }
+    .Ok(out)
+}
+
+priv fn parse_codeberg_repo(body: str) -> Result<Option<ForgeRepoInfo>, str> {
+    let r = std.json.decode<RawCodebergRepo>(body) catch {
+        e => return .Err(e.format())
+    }
+    .Ok(codeberg_repo_to_info(r, ""))
+}
+
+// ---------------------------------------------------------------------------
+// Anonymous bare git parsers & helpers
+// ---------------------------------------------------------------------------
+
+/// Parses `git ls-remote --symref <url> HEAD` into `(default_branch, head_oid)`.
+priv fn parse_ls_remote_head(stdout: str) -> Option<(str, str)> {
+    let branch = "main"
+    let oid = ""
+    for raw in stdout.lines() {
+        let end = if raw.ends_with("\r") { raw.len() - 1 } else { raw.len() }
+        let line = raw[0..end]
+        if !line.ends_with("\tHEAD") {
+            continue
+        }
+        let left = line[0..(line.len() - 5)]
+        if left.starts_with("ref: refs/heads/") {
+            let b = left[16..left.len()]
+            if !b.is_empty() {
+                branch = b.clone()
+            }
+        } else {
+            let cand = left.trim()
+            if is_valid_oid(cand) {
+                oid = cand.clone()
+            }
+        }
+    }
+    if oid.is_empty() { .None } else { .Some((branch, oid)) }
+}
+
+priv fn split_ascii_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let len = s.len()
+    let i: u64 = 0
+    while i < len {
+        while i < len && std.text.is_ascii_space(s.byte(i)) { i += 1 }
+        if i >= len { break }
+        let start = i
+        while i < len && !std.text.is_ascii_space(s.byte(i)) { i += 1 }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+/// Summary of a blobless `git ls-tree -r -z` probe (no `-l`, so zero blob lookups).
+@derive(Copy, Eq, std.Show)
+priv struct LsTreeProbe {
+    pub has_blood: bool
+    pub ignored: u64
+}
+
+/// Parses NUL-delimited `git ls-tree -r -z <oid>` output (without `-l`) to check whether any
+/// non-ignored `.blood` regular blob exists without touching or fetching blob objects.
+priv fn parse_ls_tree_probe_z(data: [u8]) -> LsTreeProbe {
+    let has_blood = false
+    let ignored: u64 = 0
+    let len = data.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= len {
+        if i == len || data[i] == 0 {
+            if i > start {
+                let rec = data[start..i]
+                let tab_opt: Option<u64> = .None
+                for j in 0..rec.len() {
+                    if rec[j] == '\t' {
+                        tab_opt = .Some(j)
+                        break
+                    }
+                }
+                if tab_opt is .Some(tab) {
+                    let meta_str = std.text.from_utf8_lossy(rec[0..tab])
+                    let fields = split_ascii_ws(meta_str)
+                    if fields.len() == 3 {
+                        let mode = fields[0]
+                        let ty = fields[1]
+                        let oid = fields[2]
+                        if (mode == "100644" || mode == "100755") && ty == "blob" && is_valid_oid(oid) {
+                            let path_res = try std.text.from_utf8_slice(rec[(tab + 1)..rec.len()])
+                            if path_res is .Ok(path_str) {
+                                if path_str.ends_with(".blood") {
+                                    if classify_path(path_str) is .None {
+                                        ignored += 1
+                                    } else {
+                                        has_blood = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    LsTreeProbe { has_blood, ignored }
+}
+
+/// Parses NUL-delimited `git ls-tree -r -l -z <oid>` output into a `TreeEntry` plus `other_bytes`.
+/// Under `GIT_NO_LAZY_FETCH=1` after `--filter=blob:limit=<MAX_BLOB_BYTES + 1>`, omitted oversized
+/// blobs report `BAD` as their size; non-ignored `.blood` entries with `BAD` count as `oversized`.
+priv fn parse_ls_tree_z(data: [u8]) -> ParsedLsTree {
+    let kept: Vec<TreeFile> = []
+    let ignored: u64 = 0
+    let oversized: u64 = 0
+    let other_bytes: u64 = 0
+    let len = data.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= len {
+        if i == len || data[i] == 0 {
+            if i > start {
+                let rec = data[start..i]
+                let tab_opt: Option<u64> = .None
+                for j in 0..rec.len() {
+                    if rec[j] == '\t' {
+                        tab_opt = .Some(j)
+                        break
+                    }
+                }
+                if tab_opt is .Some(tab) {
+                    let meta_str = std.text.from_utf8_lossy(rec[0..tab])
+                    let fields = split_ascii_ws(meta_str)
+                    if fields.len() == 4 {
+                        let mode = fields[0]
+                        let ty = fields[1]
+                        let oid = fields[2]
+                        let size_raw = fields[3]
+                        if (mode == "100644" || mode == "100755") && ty == "blob" && is_valid_oid(oid) {
+                            let path_res = try std.text.from_utf8_slice(rec[(tab + 1)..rec.len()])
+                            if path_res is .Ok(path_str) {
+                                let size_opt = parse_ascii_u64(size_raw)
+                                if path_str.ends_with(".blood") {
+                                    if classify_path(path_str) is .None {
+                                        ignored += 1
+                                    } else if size_raw == "BAD" {
+                                        oversized += 1
+                                    } else if size_opt is .Some(size) {
+                                        if size > MAX_BLOB_BYTES {
+                                            oversized += 1
+                                        } else {
+                                            kept.push(TreeFile { path: path_str, size, oid: oid.clone() })
+                                        }
+                                    }
+                                } else if size_opt is .Some(size) {
+                                    if size <= MAX_BLOB_BYTES && is_other_source_path(path_str) {
+                                        other_bytes = other_bytes.saturating_add(size)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    ParsedLsTree {
+        tree: TreeEntry { status: "ok", files: kept, ignored, oversized: .Some(oversized), error: .None },
+        other_bytes,
+    }
+}
+
+priv fn push_anon_git_flags(mut cmd: std.sys.Command) {
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.allow=never")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.https.allow=always")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "credential.helper=")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "http.followRedirects=true")
+}
+
+priv fn make_anon_git_cmd(git_env: Vec<str>, timeout_secs: u64) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    push_anon_git_flags(mut cmd)
+    cmd.env = .Some(git_env.clone())
+    std.sys.timeout(mut cmd, timeout_secs * SEC_NS)
+    cmd
+}
+
+priv fn with_no_lazy_fetch(git_env: Vec<str>) -> Vec<str> {
+    let out = git_env.clone()
+    out.push("GIT_NO_LAZY_FETCH=1")
+    out
+}
+
+/// Resolves `HEAD` symref and OID for a batch of clone URLs in parallel inside `neutral_dir`
+/// so the caller repository's local `.git/config` is never consulted.
+priv fn git_ls_remote_batch(
+    ls_env: Vec<str>,
+    neutral_dir: str,
+    clone_urls: [str],
+    workers: u64,
+) -> Vec<Result<(str, str), str>> needs { std.sys.Process } {
+    let n = clone_urls.len()
+    let out: Vec<Result<(str, str), str>> = Vec.with_capacity(n)
+    if n == 0 {
+        return out
+    }
+    let cmds: Vec<std.sys.Command> = Vec.with_capacity(n)
+    for url in clone_urls {
+        let cmd = make_anon_git_cmd(ls_env, FORGE_LS_REMOTE_TIMEOUT_SECS)
+        std.sys.arg(mut cmd, "ls-remote")
+        std.sys.arg(mut cmd, "--symref")
+        std.sys.arg(mut cmd, "--")
+        std.sys.arg(mut cmd, url)
+        std.sys.arg(mut cmd, "HEAD")
+        std.sys.in_dir(mut cmd, neutral_dir)
+        cmds.push(cmd)
+    }
+    match try std.sys.run_capture_batch(cmds, workers) {
+        .Err(e) => {
+            let msg = "ls-remote: ${e.kind.message()}"
+            for _ in 0..n {
+                out.push(.Err(msg.clone()))
+            }
+        }
+        .Ok(outs) => {
+            for bo in outs {
+                if bo.spawn is .Some(se) {
+                    out.push(.Err("ls-remote: ${se.kind.message()}"))
+                } else if bo.timed_out {
+                    out.push(.Err("ls-remote: timeout"))
+                } else {
+                    let rc = exit_code(bo.status)
+                    if rc != 0 {
+                        let err_s = truncate_chars(std.text.from_utf8_lossy(bo.stderr).trim(), 140)
+                        out.push(.Err("ls-remote exited $rc: $err_s"))
+                    } else {
+                        let text = std.text.from_utf8_lossy(bo.stdout)
+                        match parse_ls_remote_head(text) {
+                            .Some(pair) => out.push(.Ok(pair))
+                            .None => out.push(.Err("ls-remote returned no valid HEAD"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn find_missing_blobs(files: [TreeFile], blobs: Map<str, Option<BlobEntry>>) -> Vec<(str, u64)> {
+    let missing: Vec<(str, u64)> = []
+    for tf in files {
+        if !blobs.contains(tf.oid) {
+            missing.push((tf.oid.clone(), tf.size))
+        }
+    }
+    if missing.is_empty() && !files.is_empty() && !is_verified_blood_repo(files, blobs) {
+        let seeded: Vec<(u64, str)> = []
+        for tf in files {
+            if blobs.get_view(tf.oid) is .Some(slot) {
+                if slot is .Some(b) {
+                    if b.sig == -1 {
+                        seeded.push((tf.size, tf.oid.clone()))
+                    }
+                }
+            }
+        }
+        seeded.sort_by { a, b =>
+            if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { std.text.cmp(a.1, b.1) }
+        }
+        let take_n: u64 = if seeded.len() < 3 { seeded.len() } else { 3 }
+        for si in 0..take_n {
+            missing.push((seeded[si].1.clone(), seeded[si].0))
+        }
+    }
+    missing
+}
+
+priv fn make_forge_blob_job(repo: str, wanted: [(str, u64)]) -> Option<BlobJob> {
+    if !is_forge_repo(repo) || wanted.is_empty() {
+        return .None
+    }
+    let seen: Map<str, u64> = Map.with_capacity(wanted.len())
+    let oids: Vec<str> = []
+    let sizes: Vec<u64> = []
+    for item in wanted {
+        if !is_valid_oid(item.0) {
+            return .None
+        }
+        if seen.lookup(item.0) is .Some(idx) {
+            sizes[idx] = item.1
+        } else {
+            seen.insert(item.0.clone(), oids.len())
+            oids.push(item.0.clone())
+            sizes.push(item.1)
+        }
+    }
+    if oids.is_empty() {
+        return .None
+    }
+    let is_sha256 = oids[0].len() == 64
+    .Some(BlobJob { repo: repo.clone(), oids, sizes, is_sha256 })
+}
+
+priv fn read_forge_cat_file_blobs(
+    tmp_dir: str,
+    git_env: Vec<str>,
+    job: BlobJob,
+) -> Vec<(str, Option<BlobEntry>)> needs { std.sys.Process } fails { CliError } {
+    let cmd = std.sys.command("git")
+    push_anon_git_flags(mut cmd)
+    std.sys.arg(mut cmd, "cat-file")
+    std.sys.arg(mut cmd, "--batch")
+    std.sys.in_dir(mut cmd, tmp_dir)
+    cmd.env = .Some(git_env.clone())
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        e => fail cli_io_err("git cat-file spawn", e)
+    }
+    match try read_cat_file_loop(mut child, job) {
+        .Err(e) => {
+            child.abort()
+            fail e
+        }
+        .Ok(entries) => {
+            child.close_stdin()
+            let ex = child.close_exit() catch {
+                e => fail cli_io_err("git cat-file wait", e)
+            }
+            if exit_code(ex) != 0 {
+                fail .Fail { msg: "git cat-file exited non-zero" }
+            }
+            entries
+        }
+    }
+}
+
+@derive(Copy, Eq, std.Show)
+priv enum ForgeFetchMode {
+    BlobNone
+    BlobLimit
+    Full
+}
+
+priv enum ForgeProbeOutcome {
+    Empty { oid: str, ignored: u64 }
+    HasBlood
+    FetchFailed
+    Err { msg: str }
+}
+
+priv enum ForgeFullOutcome {
+    Ok { fetched: ForgeGitFetch }
+    FetchFailed { msg: str }
+    Err { msg: str }
+}
+
+priv fn make_forge_fetch_cmd(tmp_dir: str, git_env: Vec<str>, mode: ForgeFetchMode) -> std.sys.Command {
+    let cmd = make_anon_git_cmd(git_env, FORGE_GIT_FETCH_TIMEOUT_SECS)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "protocol.version=2")
+    std.sys.arg(mut cmd, "fetch")
+    std.sys.arg(mut cmd, "-q")
+    std.sys.arg(mut cmd, "--depth=1")
+    match mode {
+        .BlobNone => std.sys.arg(mut cmd, "--filter=blob:none")
+        .BlobLimit => {
+            let limit = MAX_BLOB_BYTES + 1
+            std.sys.arg(mut cmd, "--filter=blob:limit=$limit")
+        }
+        .Full => {}
+    }
+    std.sys.arg(mut cmd, "--no-tags")
+    std.sys.arg(mut cmd, "--no-recurse-submodules")
+    std.sys.arg(mut cmd, "--no-auto-maintenance")
+    std.sys.arg(mut cmd, "origin")
+    std.sys.arg(mut cmd, "HEAD")
+    std.sys.in_dir(mut cmd, tmp_dir)
+    cmd
+}
+
+priv fn init_bare_with_origin(tmp_dir: str, git_env: Vec<str>, target: ForgeGitTarget) -> Result<(), str> needs { std.sys.Process } {
+    let init_cmd = make_anon_git_cmd(git_env, 20)
+    std.sys.arg(mut init_cmd, "init")
+    std.sys.arg(mut init_cmd, "-q")
+    std.sys.arg(mut init_cmd, "--bare")
+    if target.head_oid.len() == 64 {
+        std.sys.arg(mut init_cmd, "--object-format=sha256")
+    }
+    std.sys.arg(mut init_cmd, tmp_dir)
+    std.sys.in_dir(mut init_cmd, tmp_dir)
+    match run_one_cmd(move init_cmd) {
+        .Err(msg) => return .Err("git init: $msg")
+        .Ok(r) => { if r.0 != 0 { return .Err("git init exited ${r.0}: ${r.2}") } }
+    }
+
+    let rem_cmd = make_anon_git_cmd(git_env, 20)
+    std.sys.arg(mut rem_cmd, "remote")
+    std.sys.arg(mut rem_cmd, "add")
+    std.sys.arg(mut rem_cmd, "origin")
+    std.sys.arg(mut rem_cmd, target.clone_url)
+    std.sys.in_dir(mut rem_cmd, tmp_dir)
+    match run_one_cmd(move rem_cmd) {
+        .Err(msg) => .Err("git remote add: $msg")
+        .Ok(r) => if r.0 != 0 { .Err("git remote add exited ${r.0}: ${r.2}") } else { .Ok(()) }
+    }
+}
+
+priv fn read_fetch_head(tmp_dir: str, git_env: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let rev_cmd = make_anon_git_cmd(git_env, 20)
+    std.sys.arg(mut rev_cmd, "rev-parse")
+    std.sys.arg(mut rev_cmd, "FETCH_HEAD")
+    std.sys.in_dir(mut rev_cmd, tmp_dir)
+    match run_one_cmd(move rev_cmd) {
+        .Err(msg) => .Err("git rev-parse: $msg")
+        .Ok(r) => {
+            if r.0 != 0 { return .Err("git rev-parse exited ${r.0}: ${r.2}") }
+            let raw = std.text.from_utf8_lossy(r.1)
+            let trimmed = raw.trim().clone()
+            if !is_valid_oid(trimmed) {
+                return .Err("invalid FETCH_HEAD oid")
+            }
+            .Ok(trimmed)
+        }
+    }
+}
+
+priv fn probe_forge_in_dir(tmp_dir: str, git_env: Vec<str>, target: ForgeGitTarget) -> ForgeProbeOutcome needs { std.sys.Process } {
+    if init_bare_with_origin(tmp_dir, git_env, target) is .Err(msg) {
+        return .Err { msg }
+    }
+    let fcmd = make_forge_fetch_cmd(tmp_dir, git_env, .BlobNone)
+    match run_one_cmd(move fcmd) {
+        .Err(_) => return .FetchFailed
+        .Ok(r) => { if r.0 != 0 { return .FetchFailed } }
+    }
+    let oid = match read_fetch_head(tmp_dir, git_env) {
+        .Ok(v) => v
+        .Err(msg) => return .Err { msg }
+    }
+    // Use `ls-tree -r -z` (without `-l`) and GIT_NO_LAZY_FETCH=1 so zero blobs are fetched.
+    let local_env = with_no_lazy_fetch(git_env)
+    let tree_cmd = make_anon_git_cmd(local_env, 45)
+    std.sys.arg(mut tree_cmd, "ls-tree")
+    std.sys.arg(mut tree_cmd, "-r")
+    std.sys.arg(mut tree_cmd, "-z")
+    std.sys.arg(mut tree_cmd, oid)
+    std.sys.in_dir(mut tree_cmd, tmp_dir)
+    match run_one_cmd(move tree_cmd) {
+        .Err(msg) => .Err { msg: "git ls-tree: $msg" }
+        .Ok(r) => {
+            if r.0 != 0 { return .Err { msg: "git ls-tree exited ${r.0}: ${r.2}" } }
+            let probe = parse_ls_tree_probe_z(r.1)
+            if probe.has_blood { .HasBlood } else { .Empty { oid, ignored: probe.ignored } }
+        }
+    }
+}
+
+priv fn fetch_forge_in_dir(
+    tmp_dir: str,
+    git_env: Vec<str>,
+    target: ForgeGitTarget,
+    blobs: Map<str, Option<BlobEntry>>,
+    mode: ForgeFetchMode,
+) -> ForgeFullOutcome needs { std.sys.Process } {
+    if init_bare_with_origin(tmp_dir, git_env, target) is .Err(msg) {
+        return .Err { msg }
+    }
+    let fcmd = make_forge_fetch_cmd(tmp_dir, git_env, mode)
+    match run_one_cmd(move fcmd) {
+        .Err(msg) => return .FetchFailed { msg: "git fetch: $msg" }
+        .Ok(r) => { if r.0 != 0 { return .FetchFailed { msg: "git fetch exited ${r.0}: ${r.2}" } } }
+    }
+    let oid = match read_fetch_head(tmp_dir, git_env) {
+        .Ok(v) => v
+        .Err(msg) => return .Err { msg }
+    }
+
+    // All blobs <= MAX_BLOB_BYTES are already local; forbid per-blob lazy promisor fetches.
+    let local_env = with_no_lazy_fetch(git_env)
+    let tree_cmd = make_anon_git_cmd(local_env, 45)
+    std.sys.arg(mut tree_cmd, "ls-tree")
+    std.sys.arg(mut tree_cmd, "-r")
+    std.sys.arg(mut tree_cmd, "-l")
+    std.sys.arg(mut tree_cmd, "-z")
+    std.sys.arg(mut tree_cmd, oid)
+    std.sys.in_dir(mut tree_cmd, tmp_dir)
+    let parsed = match run_one_cmd(move tree_cmd) {
+        .Err(msg) => return .Err { msg: "git ls-tree: $msg" }
+        .Ok(r) => {
+            if r.0 != 0 { return .Err { msg: "git ls-tree exited ${r.0}: ${r.2}" } }
+            parse_ls_tree_z(r.1)
+        }
+    }
+
+    let log_cmd = make_anon_git_cmd(local_env, 20)
+    std.sys.arg(mut log_cmd, "log")
+    std.sys.arg(mut log_cmd, "-1")
+    std.sys.arg(mut log_cmd, "--format=%ct")
+    std.sys.arg(mut log_cmd, oid)
+    std.sys.in_dir(mut log_cmd, tmp_dir)
+    let commit_iso = match run_one_cmd(move log_cmd) {
+        .Ok(r) => {
+            if r.0 == 0 {
+                let raw = std.text.from_utf8_lossy(r.1)
+                match parse_epoch_secs(raw.trim()) {
+                    .Some(secs) => format_utc_epoch(secs)
+                    .None => ""
+                }
+            } else {
+                ""
+            }
+        }
+        .Err(_) => ""
+    }
+
+    let new_blobs: Vec<(str, Option<BlobEntry>)> = []
+    if !parsed.tree.files.is_empty() {
+        let missing = find_missing_blobs(parsed.tree.files.view_of(), blobs)
+        if !missing.is_empty() {
+            let .Some(job) = make_forge_blob_job(target.name, missing.view_of()) else {
+                return .Err { msg: "invalid blob job" }
+            }
+            match try read_forge_cat_file_blobs(tmp_dir, local_env, job) {
+                .Err(e) => return .Err { msg: "cat-file: ${e.message()}" }
+                .Ok(got) => { new_blobs = got }
+            }
+        }
+    }
+
+    .Ok { fetched: ForgeGitFetch { oid, parsed, commit_iso, new_blobs } }
+}
+
+priv fn remove_temp_git_dir(dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.remove_tree(dir) catch {
+        e => log_msg("  warn: failed to remove temp dir $dir: ${e.kind.message()}")
+    }
+}
+
+priv fn fetch_forge_fresh(
+    mut seq: u64,
+    git_env: Vec<str>,
+    target: ForgeGitTarget,
+    blobs: Map<str, Option<BlobEntry>>,
+    mode: ForgeFetchMode,
+) -> ForgeFullOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    seq += 1
+    let tmp_dir = make_temp_git_dir(seq) catch {
+        e => return .Err { msg: "temp dir: ${e.kind.message()}" }
+    }
+    let out = fetch_forge_in_dir(tmp_dir, git_env, target, blobs, mode)
+    remove_temp_git_dir(tmp_dir)
+    out
+}
+
+/// Inspects a forge repository using a fresh bare directory per fetch attempt so saved
+/// `remote.origin.partialclonefilter` settings never leak into a fallback fetch.
+/// 1. Probes with `--filter=blob:none` and `ls-tree -r -z` (no `-l`) to skip non-Blood repos cheaply.
+/// 2. If `.blood` files exist, fetches in a fresh dir with `--filter=blob:limit=<MAX_BLOB_BYTES + 1>`
+///    so `ls-tree -r -l -z` and `cat-file --batch` run purely locally under `GIT_NO_LAZY_FETCH=1`.
+/// 3. Falls back to an unfiltered `--depth=1` fetch in a fresh dir if the server rejects filters.
+priv fn inspect_forge_repo(
+    mut seq: u64,
+    git_env: Vec<str>,
+    target: ForgeGitTarget,
+    blobs: Map<str, Option<BlobEntry>>,
+) -> Result<ForgeGitFetch, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    seq += 1
+    let probe_dir = make_temp_git_dir(seq) catch {
+        e => return .Err("temp dir: ${e.kind.message()}")
+    }
+    let probe = probe_forge_in_dir(probe_dir, git_env, target)
+    remove_temp_git_dir(probe_dir)
+
+    match probe {
+        .Err { msg } => .Err(msg)
+        .Empty { oid, ignored } => {
+            let tree = TreeEntry { status: "ok", files: [], ignored, oversized: .Some(0), error: .None }
+            .Ok(ForgeGitFetch { oid, parsed: ParsedLsTree { tree, other_bytes: 0 }, commit_iso: "", new_blobs: [] })
+        }
+        .HasBlood => {
+            match fetch_forge_fresh(mut seq, git_env, target, blobs, .BlobLimit) {
+                .Ok { fetched } => .Ok(fetched)
+                .Err { msg } => .Err(msg)
+                .FetchFailed { .. } => {
+                    match fetch_forge_fresh(mut seq, git_env, target, blobs, .Full) {
+                        .Ok { fetched } => .Ok(fetched)
+                        .FetchFailed { msg } => .Err(msg)
+                        .Err { msg } => .Err(msg)
+                    }
+                }
+            }
+        }
+        .FetchFailed => {
+            match fetch_forge_fresh(mut seq, git_env, target, blobs, .Full) {
+                .Ok { fetched } => .Ok(fetched)
+                .FetchFailed { msg } => .Err(msg)
+                .Err { msg } => .Err(msg)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Discovery & metadata refresh
+// ---------------------------------------------------------------------------
+
+/// Computes a rolling `YYYY-MM-DD` activity cutoff floored at `floor_day` so discovery
+/// windows stay bounded as the ecosystem ages.
+priv fn forge_since_ymd(today_day: i64, floor_day: i64, has_known: bool, fast_mode: bool) -> str {
+    let lookback = if !has_known {
+        FORGE_COLD_LOOKBACK_DAYS
+    } else if fast_mode {
+        FORGE_FAST_LOOKBACK_DAYS
+    } else {
+        FORGE_WARM_LOOKBACK_DAYS
+    }
+    let raw = today_day - lookback
+    let day = if raw > floor_day { raw } else { floor_day }
+    format_epoch_day(day)
+}
+
+priv fn enqueue_forge_info(
+    mut infos: Map<str, ForgeRepoInfo>,
+    mut queue: Vec<(str, bool)>,
+    info: ForgeRepoInfo,
+    allow_expand: bool,
+    max_queue: u64,
+) {
+    let low = std.text.ascii_lower_str(info.name)
+    if infos.lookup(low) is .Some(prev) {
+        if info.has_detail || (!prev.has_detail && prev.created_at.is_empty() && !info.created_at.is_empty()) {
+            infos.insert(low, info.clone())
+        }
+    } else if max_queue == 0 || queue.len() < max_queue {
+        queue.push((info.name.clone(), allow_expand))
+        infos.insert(low, info.clone())
+    }
+}
+
+priv fn discover_gitlab_blobs(
+    token: Option<str>,
+    max_queue: u64,
+    mut infos: Map<str, ForgeRepoInfo>,
+    mut queue: Vec<(str, bool)>,
+) needs { std.sys.Process, std.sys.Stdio } {
+    if token.is_none() || queue.len() >= max_queue {
+        return
+    }
+    let blob_terms: [str; 2] = ["filename%3Apackage.blood", "filename%3Aworkspace.blood"]
+    let seen_ids: Set<str> = Set.new()
+    let project_ids: Vec<u64> = []
+    let blob_warned = false
+    let stop_blob = false
+    for term in blob_terms {
+        if stop_blob { break }
+        for page in 1..4u64 {
+            let url = "${GITLAB_API_PREFIX}search?scope=blobs&search=$term&per_page=100&page=$page"
+            match gitlab_get(url, token) {
+                .Err(msg) => {
+                    if !blob_warned {
+                        log_msg("warn: gitlab blob search failed: $msg")
+                        blob_warned = true
+                    }
+                    stop_blob = true
+                    break
+                }
+                .Ok(resp) => {
+                    if resp.status == 401 || resp.status == 403 || resp.status == 404 ||
+                        resp.status == 422 || resp.status == 429
+                    {
+                        if !blob_warned {
+                            log_msg("warn: gitlab blob search skipped (HTTP ${resp.status})")
+                            blob_warned = true
+                        }
+                        stop_blob = true
+                        break
+                    }
+                    if resp.status != 200 {
+                        if !blob_warned {
+                            log_msg("warn: gitlab blob search returned HTTP ${resp.status}")
+                            blob_warned = true
+                        }
+                        break
+                    }
+                    match parse_gitlab_blob_search(resp.body) {
+                        .Err(msg) => {
+                            if !blob_warned {
+                                log_msg("warn: gitlab blob search invalid JSON: $msg")
+                                blob_warned = true
+                            }
+                            break
+                        }
+                        .Ok(parsed) => {
+                            for pid in parsed.0 {
+                                let key = "$pid"
+                                if seen_ids.insert(key) {
+                                    project_ids.push(pid)
+                                }
+                            }
+                            if parsed.1 < 100 {
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for pid in project_ids {
+        if queue.len() >= max_queue { break }
+        let url = "${GITLAB_API_PREFIX}projects/$pid?license=true"
+        if gitlab_get(url, token) is .Ok(resp) && resp.status == 200 {
+            if parse_gitlab_project(resp.body) is .Ok(opt) {
+                if opt is .Some(info) {
+                    enqueue_forge_info(mut infos, mut queue, info, true, max_queue)
+                }
+            }
+        }
+    }
+}
+
+priv fn discover_gitlab(
+    token: Option<str>,
+    since_ymd: str,
+    max_queue: u64,
+    mut infos: Map<str, ForgeRepoInfo>,
+    mut queue: Vec<(str, bool)>,
+) needs { std.sys.Process, std.sys.Stdio } {
+    // Run exact manifest blob search (when authenticated) and high-signal queries first
+    // so broad `blood` matches cannot crowd them out under `FORGE_DISCOVERED_CAP`.
+    discover_gitlab_blobs(token, max_queue, mut infos, mut queue)
+    let queries: [(str, str); 6] = [
+        ("topic", "blood-lang"),
+        ("topic", "bloodlang"),
+        ("search", "blood-lang"),
+        ("search", "bloodlang"),
+        ("topic", "blood"),
+        ("search", "blood"),
+    ]
+    let warned = false
+    for q in queries {
+        if queue.len() >= max_queue { break }
+        let param = q.0
+        let term = q.1
+        for page in 1..6u64 {
+            if queue.len() >= max_queue { break }
+            let url = "${GITLAB_API_PREFIX}projects?visibility=public&last_activity_after=${since_ymd}T00:00:00Z&per_page=100&order_by=last_activity_at&page=$page&$param=$term"
+            match gitlab_get(url, token) {
+                .Err(msg) => {
+                    if !warned {
+                        log_msg("warn: gitlab discovery request failed ($param=$term): $msg")
+                        warned = true
+                    }
+                    break
+                }
+                .Ok(resp) => {
+                    if resp.status != 200 {
+                        if !warned {
+                            log_msg("warn: gitlab discovery returned HTTP ${resp.status} ($param=$term)")
+                            warned = true
+                        }
+                        if resp.status == 429 || resp.status == 403 || resp.status >= 500 {
+                            return
+                        }
+                        break
+                    }
+                    match parse_gitlab_projects(resp.body) {
+                        .Err(msg) => {
+                            if !warned {
+                                log_msg("warn: gitlab discovery invalid JSON: $msg")
+                                warned = true
+                            }
+                            break
+                        }
+                        .Ok(parsed) => {
+                            for info in parsed.0 {
+                                enqueue_forge_info(mut infos, mut queue, info, true, max_queue)
+                            }
+                            if parsed.1 < 100 {
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn discover_tangled(
+    max_queue: u64,
+    mut infos: Map<str, ForgeRepoInfo>,
+    mut queue: Vec<(str, bool)>,
+) needs { std.sys.Process, std.sys.Stdio } {
+    let terms: [str; 3] = ["blood-lang", "bloodlang", "blood"]
+    let warned = false
+    for term in terms {
+        if queue.len() >= max_queue { break }
+        let url = "https://tangled.org/search?type=repo&q=$term"
+        match curl_get(url, .None) {
+            .Err(msg) => {
+                if !warned {
+                    log_msg("warn: tangled discovery failed: $msg")
+                    warned = true
+                }
+                return
+            }
+            .Ok(resp) => {
+                if resp.status != 200 {
+                    if !warned {
+                        log_msg("warn: tangled discovery returned HTTP ${resp.status}")
+                        warned = true
+                    }
+                    if resp.status == 429 || resp.status == 403 || resp.status >= 500 {
+                        return
+                    }
+                    continue
+                }
+                let found = parse_tangled_repo_links(resp.body, .None, 0)
+                for name in found {
+                    enqueue_forge_info(mut infos, mut queue, default_forge_info(name), true, max_queue)
+                }
+            }
+        }
+    }
+}
+
+priv fn discover_codeberg(
+    token: Option<str>,
+    since_ymd: str,
+    max_queue: u64,
+    mut infos: Map<str, ForgeRepoInfo>,
+    mut queue: Vec<(str, bool)>,
+) needs { std.sys.Process, std.sys.Stdio } {
+    let terms: [str; 3] = ["blood-lang", "bloodlang", "blood"]
+    for term in terms {
+        if queue.len() >= max_queue { break }
+        let url = "${CODEBERG_API_PREFIX}repos/search?q=$term&topic=true&includeDesc=true&sort=updated&order=desc&limit=50"
+        match codeberg_get(url, token) {
+            .Err(msg) => {
+                log_msg("warn: codeberg discovery failed: $msg")
+                return
+            }
+            .Ok(resp) => {
+                if resp.status == 429 || resp.status == 403 || resp.status >= 500 {
+                    log_msg("warn: codeberg discovery skipped (HTTP ${resp.status})")
+                    return
+                }
+                if resp.status != 200 {
+                    log_msg("warn: codeberg discovery returned HTTP ${resp.status} (q=$term)")
+                    continue
+                }
+                match parse_codeberg_search(resp.body, since_ymd) {
+                    .Err(msg) => log_msg("warn: codeberg discovery invalid JSON: $msg")
+                    .Ok(found) => {
+                        for info in found {
+                            enqueue_forge_info(mut infos, mut queue, info, true, max_queue)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn expand_gitlab_namespace(
+    info: ForgeRepoInfo,
+    token: Option<str>,
+    since_ymd: str,
+    max_queue: u64,
+    mut infos: Map<str, ForgeRepoInfo>,
+    mut queue: Vec<(str, bool)>,
+) needs { std.sys.Process } {
+    if info.ns_path.is_empty() || queue.len() >= max_queue { return }
+    let enc = core.url_encode_form(info.ns_path)
+    let kind_seg = if info.ns_kind == "group" { "groups" } else { "users" }
+    let url = "${GITLAB_API_PREFIX}$kind_seg/$enc/projects?visibility=public&last_activity_after=${since_ymd}T00:00:00Z&per_page=20&order_by=last_activity_at"
+    if gitlab_get(url, token) is .Ok(resp) && resp.status == 200 {
+        if parse_gitlab_projects(resp.body) is .Ok(parsed) {
+            for item in parsed.0 {
+                enqueue_forge_info(mut infos, mut queue, item, false, max_queue)
+            }
+        }
+    }
+}
+
+priv fn expand_tangled_handle(
+    handle: str,
+    max_queue: u64,
+    mut infos: Map<str, ForgeRepoInfo>,
+    mut queue: Vec<(str, bool)>,
+) needs { std.sys.Process } {
+    if handle.is_empty() || queue.len() >= max_queue { return }
+    let url = "https://tangled.org/$handle?tab=repos"
+    if curl_get(url, .None) is .Ok(resp) && resp.status == 200 {
+        let found = parse_tangled_repo_links(resp.body, .Some(handle.clone()), 20)
+        for name in found {
+            enqueue_forge_info(mut infos, mut queue, default_forge_info(name), false, max_queue)
+        }
+    }
+}
+
+/// Refreshes detailed metadata for a verified forge repo.
+/// Returns `.None` only when the forge API explicitly confirms the repo is private, a fork, or empty.
+priv fn fetch_forge_detail(
+    info: ForgeRepoInfo,
+    gitlab_token: Option<str>,
+    codeberg_token: Option<str>,
+) -> Option<ForgeRepoInfo> needs { std.sys.Process } {
+    if info.has_detail {
+        return .Some(info.clone())
+    }
+    let name = info.name
+    let forge = core.repo_forge(name)
+    if forge == "gitlab" && name.len() > 11 {
+        let enc = core.url_encode_form(name[11..name.len()].clone())
+        let url = "${GITLAB_API_PREFIX}projects/$enc?license=true"
+        if gitlab_get(url, gitlab_token) is .Ok(resp) && resp.status == 200 {
+            if parse_gitlab_project(resp.body) is .Ok(parsed_opt) {
+                return parsed_opt
+            }
+        }
+        return .Some(info.clone())
+    }
+    if forge == "codeberg" && name.len() > 13 {
+        let rel = name[13..name.len()]
+        let url = "${CODEBERG_API_PREFIX}repos/$rel"
+        if codeberg_get(url, codeberg_token) is .Ok(resp) && resp.status == 200 {
+            if parse_codeberg_repo(resp.body) is .Ok(parsed_opt) {
+                return parsed_opt
+            }
+        }
+        return .Some(info.clone())
+    }
+    if forge == "tangled" && name.len() > 12 {
+        let rel = name[12..name.len()].clone()
+        let (handle, repo) = core.split_repo_name(rel)
+        let url = "https://tangled.org/$handle/$repo"
+        if curl_get(url, .None) is .Ok(resp) && resp.status == 200 {
+            let tm = parse_tangled_meta(resp.body, handle, repo)
+            let updated = info.clone()
+            updated.description = tm.description
+            updated.stars = tm.stars
+            updated.forks = tm.forks
+            if !tm.earliest_at.is_empty() {
+                updated.created_at = tm.earliest_at
+            }
+            updated.has_detail = true
+            return .Some(updated)
+        }
+    }
+    .Some(info.clone())
+}
+
+priv fn earlier_non_empty(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    if std.text.cmp(a, b) is .Less { a.clone() } else { b.clone() }
+}
+
+priv fn resolve_forge_timestamps(
+    info: ForgeRepoInfo,
+    cached: Option<CachedForgeMeta>,
+    commit_iso: str,
+) -> (str, str) {
+    let cached_created = match cached {
+        .Some(c) => c.created_at.clone()
+        .None => ""
+    }
+    let cached_pushed = match cached {
+        .Some(c) => c.pushed_at.clone()
+        .None => ""
+    }
+    let pushed = if !commit_iso.is_empty() {
+        commit_iso.clone()
+    } else if !info.pushed_at.is_empty() {
+        info.pushed_at.clone()
+    } else if !cached_pushed.is_empty() {
+        cached_pushed
+    } else {
+        info.created_at.clone()
+    }
+    let created = earlier_non_empty(cached_created, info.created_at)
+    if created.is_empty() {
+        created = if !commit_iso.is_empty() { commit_iso.clone() } else { pushed.clone() }
+    }
+    if pushed.is_empty() {
+        pushed = created.clone()
+    }
+    (created, pushed)
+}
+
+/// Checks whether a cached non-empty `TreeEntry` can be reused without re-fetching.
+/// Verified repos also require `cached_meta` to match `head_oid` so stale or missing
+/// `other_bytes` (e.g. after `--dry-run` or a crash between cache writes) is never published.
+priv fn is_forge_tree_cache_hit(
+    t: TreeEntry,
+    blobs: Map<str, Option<BlobEntry>>,
+    cached_meta: Option<CachedForgeMeta>,
+    head_oid: str,
+) -> (bool, bool) {
+    if t.status != "ok" || !find_missing_blobs(t.files.view_of(), blobs).is_empty() {
+        return (false, false)
+    }
+    let is_ver = !t.files.is_empty() && is_verified_blood_repo(t.files.view_of(), blobs)
+    if !is_ver {
+        return (true, false)
+    }
+    let meta_matches = match cached_meta {
+        .Some(c) => c.oid == head_oid
+        .None => false
+    }
+    if meta_matches { (true, true) } else { (false, false) }
+}
+
+priv struct ForgeWaveItem {
+    pub name: str
+    pub clone_url: str
+    pub allow_expand: bool
+    pub is_known: bool
+}
+
+/// Discovers, refreshes, and verifies public Blood repositories on GitLab, Tangled, Codeberg,
+/// and (via `--extra-repos`) Sourcehut, reusing `trees`, `empty_set`, and `blobs`.
+priv fn collect_other_forges(
+    opts: CollectOpts,
+    today_day: i64,
+    known_forge: Set<str>,
+    extra_forge: [str],
+    empty_set: Set<str>,
+    mut trees: Map<str, TreeEntry>,
+    mut blobs: Map<str, Option<BlobEntry>>,
+    mut forge_meta: Map<str, CachedForgeMeta>,
+) -> ForgeCollectResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let res = empty_forge_result()
+    let known_lower: Set<str> = Set.new()
+    let known_sorted: Vec<str> = []
+    for n in known_forge.items_view() {
+        let _ = known_lower.insert(std.text.ascii_lower_str(n))
+        known_sorted.push(n.clone())
+    }
+    known_sorted.sort_by { a, b => std.text.cmp(std.text.ascii_lower_str(a), std.text.ascii_lower_str(b)) }
+
+    // Create a neutral empty directory for `git ls-remote` so the caller's `.git/config` is never read.
+    let neutral_dir = make_temp_git_dir(99_999) catch {
+        e => {
+            log_msg("warn: skipping other forges (temp dir failed: ${e.kind.message()})")
+            for n in known_sorted {
+                res.transient_known.push(n.clone())
+            }
+            return res
+        }
+    }
+
+    let gitlab_token = read_valid_forge_token("GITLAB_TOKEN")
+    let codeberg_token = read_valid_forge_token("CODEBERG_TOKEN")
+    let git_env = build_anon_git_env()
+    let ls_env = git_env.clone()
+    let neutral_parent = host_parent(neutral_dir)
+    if !neutral_parent.is_empty() {
+        ls_env.push("GIT_CEILING_DIRECTORIES=$neutral_parent")
+    }
+
+    let infos: Map<str, ForgeRepoInfo> = Map.new()
+    let queue: Vec<(str, bool)> = []
+    for n in known_sorted {
+        enqueue_forge_info(mut infos, mut queue, default_forge_info(n), true, 0)
+    }
+    for n in extra_forge {
+        if is_forge_repo(n) {
+            enqueue_forge_info(mut infos, mut queue, default_forge_info(n), true, 0)
+        }
+    }
+    let max_queue = queue.len() + FORGE_DISCOVERED_CAP
+    let has_known = !known_sorted.is_empty()
+    let fast_mode = opts.skip_code_search && has_known
+    let disc_since = forge_since_ymd(today_day, days_from_civil(2026, 12, 1), has_known, fast_mode)
+    let expand_since = forge_since_ymd(today_day, days_from_civil(2026, 12, 10), has_known, fast_mode)
+
+    if !opts.skip_discovery {
+        discover_tangled(max_queue, mut infos, mut queue)
+        discover_codeberg(codeberg_token, disc_since, max_queue, mut infos, mut queue)
+        discover_gitlab(gitlab_token, disc_since, max_queue, mut infos, mut queue)
+    }
+
+    let ls_workers = if opts.tree_workers < FORGE_LS_REMOTE_WORKERS {
+        opts.tree_workers
+    } else {
+        FORGE_LS_REMOTE_WORKERS
+    }
+    let expanded_gl: Set<str> = Set.new()
+    let expanded_tg: Set<str> = Set.new()
+    let uncached_used: u64 = 0
+    let seq: u64 = 100_000
+    let cnt_gl: u64 = 0
+    let cnt_tg: u64 = 0
+    let cnt_cb: u64 = 0
+    let cnt_sh: u64 = 0
+    let cnt_verified: u64 = 0
+
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let wave: Vec<ForgeWaveItem> = []
+        let wave_urls: Vec<str> = []
+        while qi < queue.len() && wave.len() < FORGE_LS_REMOTE_BATCH {
+            let name = queue[qi].0.clone()
+            let allow_expand = queue[qi].1
+            qi += 1
+
+            let low = std.text.ascii_lower_str(name)
+            let is_known = known_lower.contains(low)
+            let forge = core.repo_forge(name)
+            if forge == "gitlab" {
+                cnt_gl += 1
+            } else if forge == "tangled" {
+                cnt_tg += 1
+            } else if forge == "codeberg" {
+                cnt_cb += 1
+            } else if forge == "sourcehut" {
+                cnt_sh += 1
+            }
+            if uncached_used >= FORGE_UNCACHED_CAP && !is_known {
+                continue
+            }
+            let .Some(clone_url) = forge_clone_url(name) else { continue }
+            wave_urls.push(clone_url.clone())
+            wave.push(ForgeWaveItem { name, clone_url, allow_expand, is_known })
+        }
+        if wave.is_empty() {
+            continue
+        }
+
+        // Step A: resolve HEAD symrefs and OIDs in parallel inside neutral_dir.
+        let heads = git_ls_remote_batch(ls_env, neutral_dir, wave_urls.view_of(), ls_workers)
+        for wi in 0..wave.len() {
+            let name = wave[wi].name.clone()
+            let clone_url = wave[wi].clone_url.clone()
+            let allow_expand = wave[wi].allow_expand
+            let is_known = wave[wi].is_known
+            let low = std.text.ascii_lower_str(name)
+            let forge = core.repo_forge(name)
+
+            let (head_branch, head_oid) = match heads[wi] {
+                .Ok(pair) => (pair.0.clone(), pair.1.clone())
+                .Err(msg) => {
+                    res.errors += 1
+                    if is_known {
+                        log_msg("  warn: keeping known forge repo $name after error: $msg")
+                        res.transient_known.push(name)
+                    }
+                    continue
+                }
+            }
+
+            // Step B: check empty_trees and trees cache (requiring matching forge_meta OID for verified repos).
+            let key = "$name@$head_oid"
+            if empty_set.contains(key) {
+                res.active_keys.push(key.clone())
+                res.current_empty.push(key)
+                continue
+            }
+            let cached_meta = forge_meta.lookup(name)
+            let cached_ok = false
+            let cached_empty = false
+            let cached_verified = false
+            if trees.get_view(key) is .Some(t) {
+                if is_truly_empty_tree(t) {
+                    cached_empty = true
+                } else {
+                    let hit = is_forge_tree_cache_hit(t, blobs, cached_meta, head_oid)
+                    cached_ok = hit.0
+                    cached_verified = hit.1
+                }
+            }
+            if cached_empty {
+                res.active_keys.push(key.clone())
+                res.current_empty.push(key)
+                continue
+            }
+
+            let actual_oid = head_oid.clone()
+            let other_bytes: u64 = 0
+            let commit_iso = ""
+            let verified = false
+
+            if cached_ok {
+                res.active_keys.push(key)
+                verified = cached_verified
+                if cached_meta is .Some(c) && c.oid == head_oid {
+                    other_bytes = c.other_bytes
+                }
+            } else {
+                if uncached_used >= FORGE_UNCACHED_CAP {
+                    if is_known {
+                        res.transient_known.push(name)
+                    }
+                    continue
+                }
+                uncached_used += 1
+                let target = ForgeGitTarget { name: name.clone(), clone_url, head_oid }
+                match inspect_forge_repo(mut seq, git_env, target, blobs) {
+                    .Err(msg) => {
+                        res.errors += 1
+                        log_msg("  warn: forge fetch failed for $name: $msg")
+                        if is_known {
+                            res.transient_known.push(name)
+                        }
+                        continue
+                    }
+                    .Ok(fetched) => {
+                        actual_oid = fetched.oid
+                        other_bytes = fetched.parsed.other_bytes
+                        commit_iso = fetched.commit_iso
+                        res.updated_blobs += fetched.new_blobs.len()
+                        for pair in fetched.new_blobs {
+                            blobs.insert(pair.0.clone(), pair.1.clone())
+                        }
+                        let actual_key = "$name@$actual_oid"
+                        let tree_entry = fetched.parsed.tree
+                        let is_empty = is_truly_empty_tree(tree_entry)
+                        verified = !tree_entry.files.is_empty() && is_verified_blood_repo(tree_entry.files.view_of(), blobs)
+                        trees.insert(actual_key.clone(), tree_entry)
+                        res.stored_trees += 1
+                        res.active_keys.push(actual_key.clone())
+                        if is_empty {
+                            res.current_empty.push(actual_key)
+                            continue
+                        }
+                    }
+                }
+            }
+
+            if !verified {
+                continue
+            }
+
+            let base_info = infos.lookup(low) ?? default_forge_info(name)
+            let .Some(info) = fetch_forge_detail(base_info, gitlab_token, codeberg_token) else {
+                continue
+            }
+            let (created_at, pushed_at) = resolve_forge_timestamps(info, cached_meta, commit_iso)
+            let branch = if !head_branch.is_empty() {
+                head_branch
+            } else if !info.default_branch.is_empty() {
+                info.default_branch.clone()
+            } else {
+                "main"
+            }
+
+            let next_cached = CachedForgeMeta {
+                oid: actual_oid.clone(),
+                other_bytes,
+                created_at: created_at.clone(),
+                pushed_at: pushed_at.clone(),
+            }
+            if cached_meta != .Some(next_cached.clone()) {
+                forge_meta.insert(name.clone(), next_cached)
+                res.meta_dirty = true
+            }
+
+            res.meta.insert(name.clone(), RepoMeta {
+                name: name.clone(),
+                owner: core.owner_of(name),
+                owner_type: info.owner_type.clone(),
+                description: info.description.clone(),
+                stars: info.stars,
+                forks: info.forks,
+                created_at,
+                pushed_at,
+                archived: info.archived,
+                license: info.license.clone(),
+                primary_language: .None,
+                other_bytes,
+                branch,
+                oid: actual_oid,
+            })
+            cnt_verified += 1
+
+            // 1-hop author expansion for confirmed GitLab and Tangled Blood repos.
+            if !opts.skip_discovery && allow_expand {
+                if forge == "gitlab" && !info.ns_path.is_empty() && expanded_gl.len() < FORGE_AUTHOR_EXPAND_CAP {
+                    let ns_low = std.text.ascii_lower_str(info.ns_path)
+                    if expanded_gl.insert(ns_low) {
+                        expand_gitlab_namespace(info, gitlab_token, expand_since, max_queue, mut infos, mut queue)
+                    }
+                } else if forge == "tangled" && name.len() > 12 && expanded_tg.len() < FORGE_AUTHOR_EXPAND_CAP {
+                    let tg_parts = core.split_repo_name(name[12..name.len()].clone())
+                    let handle = tg_parts.0
+                    let h_low = std.text.ascii_lower_str(handle)
+                    if expanded_tg.insert(h_low) {
+                        expand_tangled_handle(handle, max_queue, mut infos, mut queue)
+                    }
+                }
+            }
+        }
+    }
+
+    remove_temp_git_dir(neutral_dir)
+    log_msg("forges: gitlab=$cnt_gl, tangled=$cnt_tg, codeberg=$cnt_cb, sourcehut=$cnt_sh, verified=$cnt_verified, errors=${res.errors}")
+    res
+}

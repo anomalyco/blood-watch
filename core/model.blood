@@ -6,9 +6,46 @@ pub const INITIAL_LIMIT: u64 = 50
 /// Number of additional repository rows appended per "show more" click.
 pub const PAGE_SIZE: u64 = 100
 
-/// GitHub tree URL pinned to the counted commit.
+/// Returns the forge identifier for a canonical repository name.
+pub fn repo_forge(name: str) -> str {
+    if name.starts_with("gitlab.com/") {
+        "gitlab"
+    } else if name.starts_with("tangled.org/") {
+        "tangled"
+    } else if name.starts_with("codeberg.org/") {
+        "codeberg"
+    } else if name.starts_with("git.sr.ht/") {
+        "sourcehut"
+    } else {
+        "github"
+    }
+}
+
+/// Splits a canonical repository name on its last `/` into `(owner, repo)`.
+pub fn split_repo_name(name: str) -> (str, str) {
+    let len = name.len()
+    let i = len
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '/' {
+            return (name[0..i].clone(), name[(i + 1)..len].clone())
+        }
+    }
+    (name.clone(), "")
+}
+
+/// Repository tree URL pinned to the counted commit.
 pub fn repo_url(name: str, commit: str) -> str {
-    "https://github.com/$name/tree/$commit"
+    let forge = repo_forge(name)
+    if forge == "gitlab" {
+        "https://$name/-/tree/$commit"
+    } else if forge == "codeberg" {
+        "https://$name/src/commit/$commit"
+    } else if forge == "tangled" || forge == "sourcehut" {
+        "https://$name/tree/$commit"
+    } else {
+        "https://github.com/$name/tree/$commit"
+    }
 }
 
 /// Display label for a line-count metric.
@@ -133,10 +170,10 @@ pub fn MaxCounts.metric(mc: MaxCounts, m: Metric) -> u64 {
     }
 }
 
-/// Returns the `owner` prefix of an `owner/repo` name.
+/// Returns the owner (or `host/namespace`) prefix of a canonical repository name.
 pub fn owner_of(full_name: str) -> str {
-    let slash = full_name.find("/") ?? full_name.len()
-    full_name[0..slash].clone()
+    let parts = split_repo_name(full_name)
+    parts.0
 }
 
 priv fn round_pct(part: u64, total: u64) -> str {

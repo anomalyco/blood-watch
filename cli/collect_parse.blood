@@ -36,6 +36,11 @@ pub struct CollectOpts {
     pub skip_code_search: bool
     /// Skip known-owner GraphQL repository expansion on full runs
     pub skip_owner_scan: bool
+    /// Skip discovering and refreshing non-GitHub forges
+    pub skip_other_forges: bool
+    /// Optional file listing extra repository HTTPS URLs (one per line)
+    @cli.Command(value_name: "FILE")
+    pub extra_repos: Option<str>
     /// Cap pages per code-search slice (0 skips code search and owner scan)
     @cli.Command(value_name: "N")
     pub max_code_pages: Option<u64>
@@ -78,6 +83,9 @@ pub fn CollectOpts.validate(opts: CollectOpts) fails { CliError } {
     if opts.cache_dir.is_empty() { fail .Usage { msg: "--cache-dir must not be empty" } }
     if opts.offline_from is .Some(p) && p.is_empty() {
         fail .Usage { msg: "--offline-from must not be empty" }
+    }
+    if opts.extra_repos is .Some(p) && p.is_empty() {
+        fail .Usage { msg: "--extra-repos must not be empty" }
     }
 }
 
@@ -260,6 +268,134 @@ pub fn is_valid_repo(s: str) -> bool {
     is_repo_part(pair.before) && is_repo_part(pair.after)
 }
 
+priv fn is_forge_seg(s: str) -> bool {
+    is_repo_part(s) && s != "." && s != ".."
+}
+
+priv fn split_slash_segments(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let len = s.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= len {
+        if i == len || s.byte(i) == '/' {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Validates a canonical non-GitHub `<host>/<path>` repository name.
+priv fn is_forge_repo(s: str) -> bool {
+    let .Ok(pair) = (try std.text.split_once(s, "/")) else { return false }
+    let host = pair.before
+    let rest = pair.after
+    if rest.is_empty() { return false }
+    let segs = split_slash_segments(rest)
+    let n = segs.len()
+    if n == 0 || segs[n - 1].ends_with(".git") {
+        return false
+    }
+    if host == "gitlab.com" {
+        if n < 2 || n > 6 { return false }
+        for seg in segs {
+            if !is_forge_seg(seg) { return false }
+        }
+        return true
+    }
+    if host == "tangled.org" {
+        return n == 2 && is_forge_seg(segs[0]) && segs[0].contains(".") && is_forge_seg(segs[1])
+    }
+    if host == "codeberg.org" {
+        return n == 2 && is_forge_seg(segs[0]) && is_forge_seg(segs[1])
+    }
+    if host == "git.sr.ht" {
+        if n != 2 { return false }
+        let user = segs[0]
+        if user.len() < 2 || user.byte(0) != '~' { return false }
+        return is_forge_seg(user[1..user.len()]) && is_forge_seg(segs[1])
+    }
+    false
+}
+
+/// Validates a canonical tracked repository name across GitHub and supported external forges.
+priv fn is_valid_tracked_repo(s: str) -> bool {
+    if core.repo_forge(s) != "github" {
+        return is_forge_repo(s)
+    }
+    if !is_valid_repo(s) {
+        return false
+    }
+    let (owner, repo) = core.split_repo_name(s)
+    is_forge_seg(owner) && is_forge_seg(repo) && !repo.ends_with(".git")
+}
+
+/// Returns the anonymous HTTPS clone URL for a validated non-GitHub repository name.
+priv fn forge_clone_url(name: str) -> Option<str> {
+    if !is_forge_repo(name) {
+        return .None
+    }
+    let forge = core.repo_forge(name)
+    if forge == "gitlab" || forge == "codeberg" {
+        .Some("https://$name.git")
+    } else if forge == "tangled" || forge == "sourcehut" {
+        .Some("https://$name")
+    } else {
+        .None
+    }
+}
+
+/// Parses one line from an `--extra-repos` seed file into a canonical repository name.
+/// Returns `.Ok(.None)` for blank lines and `#` comments, and `.Err(reason)` for invalid lines.
+priv fn parse_extra_repo_line(raw: str) -> Result<Option<str>, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.starts_with("#") {
+        return .Ok(.None)
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 0x20 || b == 0x7f || b == '@' || b == '?' || b == '#' || b == '\\' {
+            return .Err("disallowed character in repository URL")
+        }
+    }
+    if !trimmed.starts_with("https://") {
+        return .Err("repository URL must start with https://")
+    }
+    let after_scheme = trimmed[8..trimmed.len()]
+    let .Ok(pair) = (try std.text.split_once(after_scheme, "/")) else {
+        return .Err("missing repository path")
+    }
+    let host = std.text.ascii_lower_str(pair.before)
+    let raw_path = pair.after
+    let end = raw_path.len()
+    while end > 0 && raw_path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let path = raw_path[0..end].clone()
+    if path.ends_with(".git") {
+        path = path[0..(path.len() - 4)].clone()
+    }
+    if path.is_empty() {
+        return .Err("empty repository path")
+    }
+    if host == "github.com" {
+        if core.repo_forge(path) == "github" && is_valid_tracked_repo(path) {
+            return .Ok(.Some(path))
+        }
+        return .Err("invalid GitHub repository path")
+    }
+    if host == "gitlab.com" || host == "tangled.org" || host == "codeberg.org" || host == "git.sr.ht" {
+        let canon = "$host/$path"
+        if is_forge_repo(canon) {
+            return .Ok(.Some(canon))
+        }
+        return .Err("invalid $host repository path")
+    }
+    .Err("unsupported forge host: $host")
+}
+
 /// Validates a lowercase hex git object ID (40-char SHA-1 or 64-char SHA-256).
 pub fn is_valid_oid(s: str) -> bool {
     (s.len() == 40 || s.len() == 64) && std.enc.is_lower_hex(s)
@@ -281,6 +417,83 @@ pub fn truncate_chars(s: str, max_chars: u64) -> str {
 priv fn is_ignored_dir(d: str) -> bool {
     d == ".blood" || d == ".git" || d == "node_modules" ||
         d == "target" || d == ".cache" || d == ".wrangler"
+}
+
+priv fn is_non_source_dir(d: str) -> bool {
+    is_ignored_dir(d) || is_vendor_dir(d) || is_gen_dir(d) ||
+        d == "doc" || d == "docs" || d == "dist" || d == "build" || d == "out" ||
+        d == "assets" || d == "static" || d == ".github" || d == ".gitlab" ||
+        d == ".gitea" || d == ".forgejo"
+}
+
+priv fn is_source_ext(ext: str) -> bool {
+    ext == "rs" || ext == "c" || ext == "h" || ext == "cc" || ext == "cpp" ||
+        ext == "cxx" || ext == "hpp" || ext == "hh" || ext == "hxx" ||
+        ext == "m" || ext == "mm" || ext == "go" || ext == "zig" || ext == "odin" ||
+        ext == "nim" || ext == "v" || ext == "d" || ext == "cr" ||
+        ext == "py" || ext == "pyi" || ext == "rb" ||
+        ext == "js" || ext == "mjs" || ext == "cjs" || ext == "jsx" ||
+        ext == "ts" || ext == "mts" || ext == "cts" || ext == "tsx" ||
+        ext == "java" || ext == "kt" || ext == "kts" || ext == "scala" || ext == "sc" ||
+        ext == "cs" || ext == "fs" || ext == "fsx" || ext == "swift" ||
+        ext == "php" || ext == "lua" || ext == "pl" || ext == "pm" ||
+        ext == "r" || ext == "jl" || ext == "ex" || ext == "exs" ||
+        ext == "erl" || ext == "hrl" || ext == "hs" || ext == "lhs" ||
+        ext == "ml" || ext == "mli" || ext == "clj" || ext == "cljs" || ext == "cljc" ||
+        ext == "scm" || ext == "rkt" || ext == "lisp" || ext == "el" ||
+        ext == "dart" || ext == "groovy" || ext == "sh" || ext == "bash" ||
+        ext == "zsh" || ext == "fish" || ext == "ps1" || ext == "bat" || ext == "cmd" ||
+        ext == "awk" || ext == "sql" || ext == "s" || ext == "asm" || ext == "wat" ||
+        ext == "wgsl" || ext == "glsl" || ext == "vert" || ext == "frag" || ext == "comp" ||
+        ext == "hlsl" || ext == "metal" || ext == "cu" || ext == "cuh" ||
+        ext == "sol" || ext == "move" || ext == "nix" || ext == "gleam" || ext == "roc" ||
+        ext == "elm" || ext == "purs" || ext == "lean" || ext == "agda" || ext == "idr" ||
+        ext == "f90" || ext == "f95" || ext == "f03" || ext == "for" ||
+        ext == "ada" || ext == "adb" || ext == "ads" || ext == "pas" || ext == "pp" ||
+        ext == "tcl" || ext == "vim" || ext == "html" || ext == "htm" ||
+        ext == "css" || ext == "scss" || ext == "sass" || ext == "less" ||
+        ext == "svelte" || ext == "vue" || ext == "astro" || ext == "cmake" ||
+        ext == "proto" || ext == "thrift" || ext == "graphql" || ext == "gql" ||
+        ext == "tf" || ext == "hcl" || ext == "bzl" || ext == "star" ||
+        ext == "typ" || ext == "tex"
+}
+
+/// Returns true when a non-`.blood` path looks like non-vendored, non-generated source code,
+/// approximating GitHub's `languages.totalSize` for comparable `blood_share` across forges.
+priv fn is_other_source_path(path: str) -> bool {
+    let len = path.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        if path.byte(i) == '/' {
+            if i > start {
+                let d = std.text.ascii_lower_str(path[start..i].clone())
+                if is_non_source_dir(d) {
+                    return false
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start >= len {
+        return false
+    }
+    let base = std.text.ascii_lower_str(path[start..len].clone())
+    if base.ends_with(".min.js") || base.ends_with(".min.css") || base.ends_with(".d.ts") ||
+        base.ends_with(".gen.go") || base.ends_with(".pb.go") || base.ends_with(".pb.cc") ||
+        base.ends_with(".pb.h") || base.ends_with(".generated.ts") || base.ends_with(".generated.rs")
+    {
+        return false
+    }
+    if base == "makefile" || base == "gnumakefile" || base == "dockerfile" ||
+        base == "containerfile" || base == "cmakelists.txt" || base == "justfile" ||
+        base == "rakefile" || base == "gemfile"
+    {
+        return true
+    }
+    let ext = std.path.extension(base) ?? ""
+    is_source_ext(ext)
 }
 
 priv fn is_vendor_dir(d: str) -> bool {
@@ -585,8 +798,11 @@ pub fn clean_description(text: Option<str>, limit: u64) -> str {
     out
 }
 
-/// Returns the ownership group (`core`, `anomaly`, or `community`) of `owner/repo`.
+/// Returns the ownership group (`core`, `anomaly`, or `community`) of a tracked repository.
 pub fn repo_group(name: str) -> core.RepoGroup {
+    if core.repo_forge(name) != "github" {
+        return .Community
+    }
     let low = std.text.ascii_lower_str(name)
     if low == CORE_REPO {
         .Core
@@ -647,6 +863,10 @@ priv fn group_rank(g: core.RepoGroup) -> u64 {
         .Anomaly => 1
         .Community => 2
     }
+}
+
+priv fn forge_rank(name: str) -> u64 {
+    if core.repo_forge(name) == "github" { 0 } else { 1 }
 }
 
 priv fn group_peer_prio(g: core.RepoGroup) -> u64 {
@@ -809,15 +1029,21 @@ pub fn build_snapshot(
         }
     }
 
-    // Canonical group-attribution order: core -> anomaly -> community, then createdAt, then name.lower().
+    // Canonical group-attribution order: core -> anomaly -> community, GitHub before other forges,
+    // then createdAt, then name.lower().
     valid.sort_by { a, b =>
         let g = Ord.cmp(group_rank(a.group), group_rank(b.group))
         if g is .Equal {
-            let c = std.text.cmp(a.meta.created_at, b.meta.created_at)
-            if c is .Equal {
-                std.text.cmp(a.name_lower, b.name_lower)
+            let fr = Ord.cmp(forge_rank(a.name), forge_rank(b.name))
+            if fr is .Equal {
+                let c = std.text.cmp(a.meta.created_at, b.meta.created_at)
+                if c is .Equal {
+                    std.text.cmp(a.name_lower, b.name_lower)
+                } else {
+                    c
+                }
             } else {
-                c
+                fr
             }
         } else {
             g

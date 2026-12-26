@@ -1571,6 +1571,15 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
     let releases_path = host_join(opts.cache_dir, "releases.json")
     let cursor_path = host_join(opts.cache_dir, "discovery_cursor.json")
     let empty_trees_path = host_join(opts.cache_dir, "empty_trees.json")
+    let known_forge_path = host_join(opts.cache_dir, "known_forge_repos.json")
+    let forge_meta_path = host_join(opts.cache_dir, "forge_meta.json")
+
+    let extra: (Vec<str>, Vec<str>) = match opts.extra_repos {
+        .Some(path) => load_extra_repos(path)?
+        .None => ([], [])
+    }
+    let extra_gh = extra.0
+    let extra_forge = extra.1
 
     let t_load = std.sys.Clock.now()
     let known = load_known_repos(known_path)?
@@ -1589,6 +1598,18 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
     let disc = discover_repos(known, opts, cursor, today_day)
     let candidates = disc.0
     let next_cursor = disc.2
+    if !extra_gh.is_empty() {
+        let cand_lower: Set<str> = Set.new()
+        for c in candidates {
+            let _ = cand_lower.insert(std.text.ascii_lower_str(c))
+        }
+        for g in extra_gh {
+            let low = std.text.ascii_lower_str(g)
+            if cand_lower.insert(low) {
+                candidates.push(g.clone())
+            }
+        }
+    }
     if !opts.dry_run && !opts.skip_discovery && next_cursor != cursor {
         atomic_write(cursor_path, encode_discovery_cursor_json(next_cursor))?
     }
@@ -1732,6 +1753,25 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
         fail .Fail { msg }
     }
 
+    // Collect non-GitHub forges (kept outside GitHub GraphQL, tree, and blob loops).
+    let known_forge = load_known_forge_repos(known_forge_path)?
+    let forge_meta = load_forge_meta(forge_meta_path)?
+    let forge_res = if opts.skip_other_forges {
+        empty_forge_result()
+    } else {
+        collect_other_forges(opts, today_day, known_forge, extra_forge.view_of(), empty_set, mut trees, mut blobs, mut forge_meta)
+    }
+    if !opts.skip_other_forges {
+        let fmk = forge_res.meta.keys_view()
+        let fmv = forge_res.meta.values_view()
+        for i in 0..fmk.len() {
+            active_meta.insert(fmk[i].clone(), fmv[i].clone())
+        }
+        stored_trees += forge_res.stored_trees
+        updated_blobs += forge_res.updated_blobs
+        errors += forge_res.errors
+    }
+
     // Prune tree cache to active non-empty repo@oid entries and retain truly empty `ok` trees
     // in a bounded negative cache so fast runs do not wipe full-run non-Blood tree results.
     let t_save = std.sys.Clock.now()
@@ -1748,6 +1788,25 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
             current_empty.push(key)
         }
     }
+    for key in forge_res.active_keys {
+        let _ = active_keys.insert(key.clone())
+    }
+    for key in forge_res.current_empty {
+        current_empty.push(key.clone())
+    }
+    let retain_repos_lower: Set<str> = Set.new()
+    for r in transient_known_lower.items_view() {
+        let _ = retain_repos_lower.insert(r.clone())
+    }
+    if opts.skip_other_forges {
+        for r in known_forge.items_view() {
+            let _ = retain_repos_lower.insert(std.text.ascii_lower_str(r))
+        }
+    } else {
+        for r in forge_res.transient_known {
+            let _ = retain_repos_lower.insert(std.text.ascii_lower_str(r))
+        }
+    }
     let prior_combined = collect_inactive_empty_trees(trees, active_keys)
     for k in prior_empty {
         prior_combined.push(k.clone())
@@ -1759,7 +1818,7 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
     }
     let empty_dirty = next_empty != prior_empty
     trees.retain { k, v =>
-        v.status != "error" && !is_truly_empty_tree(v) && (active_keys.contains(k) || tree_key_repo_in(k, transient_known_lower))
+        v.status != "error" && !is_truly_empty_tree(v) && (active_keys.contains(k) || tree_key_repo_in(k, retain_repos_lower))
     }
     let trees_dirty = stored_trees > 0 || trees.len() != trees_before
     let blobs_dirty = updated_blobs > 0
@@ -1771,6 +1830,9 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
     }
     if blobs_dirty {
         write_gzip_atomic(blobs_path, encode_blobs_json(blobs))?
+    }
+    if !opts.dry_run && !opts.skip_other_forges && forge_res.meta_dirty {
+        atomic_write(forge_meta_path, encode_forge_meta_json(forge_meta))?
     }
     let trees_state = if trees_dirty { "written" } else { "unchanged" }
     let empty_state = if empty_dirty { "written" } else { "unchanged" }
@@ -1796,11 +1858,14 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
         errors,
     )?
 
-    // Persist verified Blood repos plus any previously known repo that hit a transient fetch error.
+    // Persist verified GitHub Blood repos plus any previously known repo that hit a transient fetch error.
+    // Non-GitHub repos live separately in known_forge_repos.json for rollback safety.
     let verified_set: Set<str> = Set.new()
     let _ = verified_set.insert(CORE_REPO.clone())
     for r in snap.repos {
-        let _ = verified_set.insert(r.name.clone())
+        if core.repo_forge(r.name) == "github" {
+            let _ = verified_set.insert(r.name.clone())
+        }
     }
     for i in 0..mk.len() {
         let name = mk[i]
@@ -1818,6 +1883,24 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
     }
     verified_names.sort_by { a, b => std.text.cmp(std.text.ascii_lower_str(a), std.text.ascii_lower_str(b)) }
     atomic_write(known_path, encode_known_repos_json(verified_names))?
+
+    if !opts.skip_other_forges && !opts.dry_run {
+        let verified_forge_set: Set<str> = Set.new()
+        for r in snap.repos {
+            if is_forge_repo(r.name) {
+                let _ = verified_forge_set.insert(r.name.clone())
+            }
+        }
+        for name in forge_res.transient_known {
+            let _ = verified_forge_set.insert(name.clone())
+        }
+        let verified_forge_names: Vec<str> = []
+        for r in verified_forge_set.items_view() {
+            verified_forge_names.push(r.clone())
+        }
+        verified_forge_names.sort_by { a, b => std.text.cmp(std.text.ascii_lower_str(a), std.text.ascii_lower_str(b)) }
+        atomic_write(known_forge_path, encode_known_repos_json(verified_forge_names))?
+    }
 
     log_snapshot_summary(snap, truncated, errors)
     if !opts.dry_run {

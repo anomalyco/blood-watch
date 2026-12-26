@@ -1,0 +1,57 @@
+namespace core
+
+test "repo_forge, split_repo_name, owner_of, and repo_url across all 5 forges" {
+    let oid = "0123456789abcdef0123456789abcdef01234567"
+
+    // GitHub
+    assert repo_forge("anomalyco/blood") == "github"
+    let gh = split_repo_name("anomalyco/blood")
+    assert gh.0 == "anomalyco"
+    assert gh.1 == "blood"
+    assert owner_of("anomalyco/blood") == "anomalyco"
+    assert repo_url("anomalyco/blood", oid) == "https://github.com/anomalyco/blood/tree/$oid"
+
+    // GitLab (flat and nested subgroup)
+    assert repo_forge("gitlab.com/alice/demo") == "gitlab"
+    let gl = split_repo_name("gitlab.com/alice/demo")
+    assert gl.0 == "gitlab.com/alice"
+    assert gl.1 == "demo"
+    assert owner_of("gitlab.com/alice/demo") == "gitlab.com/alice"
+    assert repo_url("gitlab.com/alice/demo", oid) == "https://gitlab.com/alice/demo/-/tree/$oid"
+
+    assert repo_forge("gitlab.com/a/b/c") == "gitlab"
+    let gl_sub = split_repo_name("gitlab.com/a/b/c")
+    assert gl_sub.0 == "gitlab.com/a/b"
+    assert gl_sub.1 == "c"
+    assert owner_of("gitlab.com/a/b/c") == "gitlab.com/a/b"
+    assert repo_url("gitlab.com/a/b/c", oid) == "https://gitlab.com/a/b/c/-/tree/$oid"
+
+    // Tangled
+    assert repo_forge("tangled.org/jfa.dev/jxl.blood") == "tangled"
+    let tg = split_repo_name("tangled.org/jfa.dev/jxl.blood")
+    assert tg.0 == "tangled.org/jfa.dev"
+    assert tg.1 == "jxl.blood"
+    assert owner_of("tangled.org/jfa.dev/jxl.blood") == "tangled.org/jfa.dev"
+    assert repo_url("tangled.org/jfa.dev/jxl.blood", oid) == "https://tangled.org/jfa.dev/jxl.blood/tree/$oid"
+
+    // Codeberg
+    assert repo_forge("codeberg.org/bob/tool") == "codeberg"
+    let cb = split_repo_name("codeberg.org/bob/tool")
+    assert cb.0 == "codeberg.org/bob"
+    assert cb.1 == "tool"
+    assert owner_of("codeberg.org/bob/tool") == "codeberg.org/bob"
+    assert repo_url("codeberg.org/bob/tool", oid) == "https://codeberg.org/bob/tool/src/commit/$oid"
+
+    // Sourcehut
+    assert repo_forge("git.sr.ht/~carol/lib") == "sourcehut"
+    let sh = split_repo_name("git.sr.ht/~carol/lib")
+    assert sh.0 == "git.sr.ht/~carol"
+    assert sh.1 == "lib"
+    assert owner_of("git.sr.ht/~carol/lib") == "git.sr.ht/~carol"
+    assert repo_url("git.sr.ht/~carol/lib", oid) == "https://git.sr.ht/~carol/lib/tree/$oid"
+
+    // Fallback with no slash
+    let bare = split_repo_name("noslash")
+    assert bare.0 == "noslash"
+    assert bare.1 == ""
+}

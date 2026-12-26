@@ -321,9 +321,7 @@ pub fn row(r: Row, d: Data, metric: Metric, sort: Sort) -> Node {
         let sp = day_str.find(" ") ?? day_str.len()
         "${day_str[0..sp]} $r_yr"
     }
-    let slash = r.name.find("/") ?? r.name.len()
-    let owner = r.name[0..slash].clone()
-    let repo_name = if slash < r.name.len() { r.name[(slash + 1)..r.name.len()].clone() } else { "" }
+    let (owner, repo_name) = split_repo_name(r.name)
 
     let link_attrs: Vec<Attr> = [attr("href", repo_url(r.name, r.commit))]
     push_external(mut link_attrs)
