@@ -34,9 +34,17 @@ pub struct CollectOpts {
     pub skip_discovery: bool
     /// Skip code-search queries (still runs repo search and known repos)
     pub skip_code_search: bool
-    /// Cap pages per code-search query
+    /// Skip known-owner GraphQL repository expansion on full runs
+    pub skip_owner_scan: bool
+    /// Cap pages per code-search slice (0 skips code search and owner scan)
     @cli.Command(value_name: "N")
     pub max_code_pages: Option<u64>
+    /// Maximum search/repositories API requests per run
+    @cli.Command(default: "240", value_name: "N")
+    pub repo_search_budget: u64
+    /// Maximum search/code API requests per run
+    @cli.Command(default: "60", value_name: "N")
+    pub code_search_budget: u64
     /// Concurrent GraphQL metadata batches
     @cli.Command(default: "6", value_name: "N")
     pub gql_workers: u64
@@ -61,6 +69,8 @@ pub struct CollectOpts {
 
 /// Validates domain bounds on parsed `CollectOpts`.
 pub fn CollectOpts.validate(opts: CollectOpts) fails { CliError } {
+    if opts.repo_search_budget == 0 { fail .Usage { msg: "--repo-search-budget must be at least 1" } }
+    if opts.code_search_budget == 0 { fail .Usage { msg: "--code-search-budget must be at least 1" } }
     if opts.gql_workers == 0 { fail .Usage { msg: "--gql-workers must be at least 1" } }
     if opts.tree_workers == 0 { fail .Usage { msg: "--tree-workers must be at least 1" } }
     if opts.blob_workers == 0 { fail .Usage { msg: "--blob-workers must be at least 1" } }
@@ -69,40 +79,6 @@ pub fn CollectOpts.validate(opts: CollectOpts) fails { CliError } {
     if opts.offline_from is .Some(p) && p.is_empty() {
         fail .Usage { msg: "--offline-from must not be empty" }
     }
-}
-
-/// One GitHub search query and its maximum page count.
-@derive(Eq, std.Show)
-pub struct SearchQuery {
-    pub q: str
-    pub max_pages: u64
-}
-
-/// Returns the repository-search discovery queries in execution order.
-pub fn repo_queries() -> Vec<SearchQuery> {
-    [
-        SearchQuery { q: "topic:blood-lang is:public fork:false", max_pages: 10 },
-        SearchQuery { q: "topic:bloodlang is:public fork:false", max_pages: 5 },
-        SearchQuery { q: "topic:blood-language is:public fork:false", max_pages: 5 },
-        SearchQuery { q: "\"written in Blood\" created:>=2026-12-01 is:public fork:false", max_pages: 10 },
-        SearchQuery { q: "\"built with Blood\" created:>=2026-12-01 is:public fork:false", max_pages: 5 },
-        SearchQuery { q: "\"built in Blood\" created:>=2026-12-01 is:public fork:false", max_pages: 5 },
-        SearchQuery { q: "\"ported to Blood\" created:>=2026-12-01 is:public fork:false", max_pages: 5 },
-        SearchQuery { q: "\"blood-lang.org\" in:description,readme created:>=2026-12-01 is:public fork:false", max_pages: 10 },
-        SearchQuery { q: "\"anomalyco/blood\" in:description,readme created:>=2026-12-01 is:public fork:false", max_pages: 10 },
-        SearchQuery { q: "\"blood-lang\" in:description,readme created:>=2026-12-10 is:public fork:false", max_pages: 5 },
-        SearchQuery { q: "org:anomalyco is:public fork:false", max_pages: 5 },
-    ]
-}
-
-/// Returns the code-search discovery queries in execution order.
-pub fn code_queries() -> Vec<SearchQuery> {
-    [
-        SearchQuery { q: "filename:workspace.blood -repo:anomalyco/blood", max_pages: 10 },
-        SearchQuery { q: "filename:package.blood path:/ -repo:anomalyco/blood", max_pages: 10 },
-        SearchQuery { q: "filename:package.blood -repo:anomalyco/blood", max_pages: 5 },
-        SearchQuery { q: "namespace extension:blood -repo:anomalyco/blood", max_pages: 3 },
-    ]
 }
 
 /// Cached line-count and language-signal record for one non-binary `.blood` blob.

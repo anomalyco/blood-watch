@@ -1,0 +1,803 @@
+namespace cmd
+
+/// Maximum results GitHub's search API returns for any single query.
+pub const SEARCH_RESULT_CAP: u64 = 1000
+
+/// Results requested per GitHub search API page.
+pub const SEARCH_PER_PAGE: u64 = 100
+
+/// Maximum pages GitHub's search API serves per query (`1000 / 100`).
+pub const SEARCH_MAX_PAGES: u64 = 10
+
+/// Upper bound (bytes) used when splitting open-ended `size:>=lo` code-search ranges.
+/// GitHub code search only indexes files up to 384 KB.
+pub const MAX_CODE_SIZE: u64 = 384_000
+
+/// Maximum `search/code` requests spent on a single priority query or rotating shard in one run.
+pub const CODE_SHARD_REQ_CAP: u64 = 25
+
+/// Request threshold at which the first rotating shard advances even if incomplete,
+/// preventing permanent cursor starvation on an oversized shard.
+pub const CODE_SHARD_STUCK_REQS: u64 = 15
+
+/// Number of repository owners queried per batched GraphQL owner-scan request.
+pub const OWNER_SCAN_BATCH_SIZE: u64 = 15
+
+/// Maximum known owners scanned per full run before rotating `owner_cursor`.
+pub const OWNER_SCAN_CAP: u64 = 3_000
+
+/// Maximum `owner/repo@oid` entries retained in `empty_trees.json`.
+pub const EMPTY_TREES_CAP: u64 = 25_000
+
+/// Lookback window (days before UTC today) for `Broad` repo queries in fast mode.
+pub const FAST_BROAD_LOOKBACK_DAYS: i64 = 2
+
+/// Converts a proleptic Gregorian UTC date `(year, month, day)` to days since `1970-01-01`
+/// using Howard Hinnant's `days_from_civil` algorithm.
+pub fn days_from_civil(year: i64, month: u64, day: u64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let m = month.to_i64()
+    let d = day.to_i64()
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+
+/// Converts days since `1970-01-01` to a proleptic Gregorian UTC date `(year, month, day)`
+/// using Howard Hinnant's `civil_from_days` algorithm.
+pub fn civil_from_days(z: i64) -> (i64, u64, u64) {
+    let zz = z + 719_468
+    let era = if zz >= 0 { zz / 146_097 } else { (zz - 146_096) / 146_097 }
+    let doe = zz - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    (year, m.to_u64(), d.to_u64())
+}
+
+priv fn pad2(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn pad4_year(y: i64) -> str {
+    let neg = y < 0
+    let ay = if neg { std.i64.unsigned_abs(y) } else { y.to_u64() }
+    let digits = if ay < 10 {
+        "000$ay"
+    } else if ay < 100 {
+        "00$ay"
+    } else if ay < 1000 {
+        "0$ay"
+    } else {
+        "$ay"
+    }
+    if neg { "-$digits" } else { digits }
+}
+
+/// Formats an epoch day (days since `1970-01-01`) as `YYYY-MM-DD`.
+pub fn format_epoch_day(day: i64) -> str {
+    let c = civil_from_days(day)
+    "${pad4_year(c.0)}-${pad2(c.1)}-${pad2(c.2)}"
+}
+
+/// Converts Unix epoch seconds to the UTC epoch day (days since `1970-01-01`).
+pub fn epoch_secs_to_day(secs: i64) -> i64 {
+    std.i64.div_floor(secs, 86_400)
+}
+
+/// GitHub repository-search date qualifier field used for adaptive splitting.
+@derive(Copy, Eq, std.Show)
+pub enum DateField {
+    /// Filter by repository creation timestamp (`created:`).
+    Created
+    /// Filter by latest push timestamp (`pushed:`).
+    Pushed
+}
+
+/// Returns the GitHub search qualifier name (`"created"` or `"pushed"`).
+pub fn DateField.as_str(f: DateField) -> str {
+    match f {
+        .Created => "created"
+        .Pushed => "pushed"
+    }
+}
+
+/// Execution tier for a repository-search discovery query.
+@derive(Copy, Eq, std.Show)
+pub enum QueryTier {
+    /// Always run across its full date window.
+    Core
+    /// Narrowed to `today_utc - 2 days` in fast mode (`--skip-code-search` with non-empty cache).
+    Broad
+    /// Full runs (or empty cache) only; skipped in fast mode.
+    Deep
+}
+
+/// One GitHub `search/repositories` discovery query without its date qualifier.
+@derive(Eq, std.Show)
+pub struct RepoQuery {
+    pub base: str
+    pub field: DateField
+    pub since_day: Option<i64>
+    pub tier: QueryTier
+}
+
+/// Returns all repository-search discovery queries in execution order.
+pub fn repo_queries() -> Vec<RepoQuery> {
+    let dec01 = days_from_civil(2026, 12, 1)
+    let dec12 = days_from_civil(2026, 12, 12)
+    [
+        // Core: topics, established phrases, references, org, and compact non-English queries.
+        RepoQuery { base: "topic:blood-lang is:public fork:false", field: .Created, since_day: .None, tier: .Core },
+        RepoQuery { base: "topic:bloodlang is:public fork:false", field: .Created, since_day: .None, tier: .Core },
+        RepoQuery { base: "topic:blood-language is:public fork:false", field: .Created, since_day: .None, tier: .Core },
+        RepoQuery { base: "\"written in Blood\" is:public fork:false", field: .Created, since_day: .Some(dec01), tier: .Core },
+        RepoQuery { base: "\"built with Blood\" is:public fork:false", field: .Created, since_day: .Some(dec01), tier: .Core },
+        RepoQuery { base: "\"built in Blood\" is:public fork:false", field: .Created, since_day: .Some(dec01), tier: .Core },
+        RepoQuery { base: "\"ported to Blood\" is:public fork:false", field: .Created, since_day: .Some(dec01), tier: .Core },
+        RepoQuery { base: "\"blood-lang.org\" in:description,readme is:public fork:false", field: .Pushed, since_day: .Some(dec01), tier: .Core },
+        RepoQuery { base: "\"anomalyco/blood\" in:description,readme is:public fork:false", field: .Pushed, since_day: .Some(dec01), tier: .Core },
+        RepoQuery { base: "\"blood-lang\" in:description,readme is:public fork:false", field: .Pushed, since_day: .Some(dec01), tier: .Core },
+        RepoQuery { base: "org:anomalyco is:public fork:false", field: .Created, since_day: .None, tier: .Core },
+        RepoQuery { base: "\"Blood言語\" in:description,readme is:public fork:false", field: .Pushed, since_day: .Some(dec12), tier: .Core },
+        RepoQuery { base: "\"Bloodで\" in:description,readme is:public fork:false", field: .Pushed, since_day: .Some(dec12), tier: .Core },
+        RepoQuery { base: "\"Blood 语言\" in:description,readme is:public fork:false", field: .Pushed, since_day: .Some(dec12), tier: .Core },
+        RepoQuery { base: "\"Blood语言\" in:description,readme is:public fork:false", field: .Pushed, since_day: .Some(dec12), tier: .Core },
+        // Broad: high-signal queries narrowed to the last 2 days in fast mode.
+        RepoQuery { base: "topic:blood is:public fork:false", field: .Created, since_day: .Some(dec12), tier: .Broad },
+        RepoQuery { base: "\"in Blood\" in:description is:public fork:false", field: .Created, since_day: .Some(dec12), tier: .Broad },
+        RepoQuery { base: "\"package.blood\" in:readme is:public fork:false", field: .Pushed, since_day: .Some(dec01), tier: .Broad },
+        RepoQuery { base: "\"workspace.blood\" in:readme is:public fork:false", field: .Pushed, since_day: .Some(dec01), tier: .Broad },
+        RepoQuery { base: "\"blood build\" in:readme is:public fork:false", field: .Pushed, since_day: .Some(dec12), tier: .Broad },
+        RepoQuery { base: "\"blood check\" in:readme is:public fork:false", field: .Pushed, since_day: .Some(dec12), tier: .Broad },
+        RepoQuery { base: "\"blood run\" in:readme is:public fork:false", field: .Pushed, since_day: .Some(dec12), tier: .Broad },
+        // Deep: full runs only (or fresh empty cache).
+        RepoQuery { base: "\"blood test\" in:readme is:public fork:false", field: .Pushed, since_day: .Some(dec12), tier: .Deep },
+    ]
+}
+
+/// Selects and adjusts `repo_queries()` for either fast mode or a full sweep.
+pub fn select_repo_queries(fast_mode: bool, today_day: i64) -> Vec<RepoQuery> {
+    let all = repo_queries()
+    if !fast_mode {
+        return all
+    }
+    let cutoff = today_day - FAST_BROAD_LOOKBACK_DAYS
+    let out: Vec<RepoQuery> = Vec.with_capacity(all.len())
+    for q in all {
+        match q.tier {
+            .Core => out.push(RepoQuery { base: q.base.clone(), field: q.field, since_day: q.since_day, tier: q.tier })
+            .Broad => {
+                let narrowed = match q.since_day {
+                    .Some(s) => if cutoff > s { cutoff } else { s }
+                    .None => cutoff
+                }
+                out.push(RepoQuery { base: q.base.clone(), field: q.field, since_day: .Some(narrowed), tier: q.tier })
+            }
+            .Deep => {}
+        }
+    }
+    out
+}
+
+/// One UTC date/hour window used when adaptively splitting `search/repositories`.
+@derive(Copy, Eq, std.Show)
+pub enum DateSlice {
+    /// No date qualifier (initial probe for unbounded queries).
+    Unbounded
+    /// Strictly before `before_day` (`<field>:<YYYY-MM-DD`).
+    Before { before_day: i64 }
+    /// On or after `since_day` (`<field>:>=YYYY-MM-DD`, initial probe for bounded queries).
+    Since { since_day: i64 }
+    /// Inclusive UTC day range `[lo_day, hi_day]`.
+    Days { lo_day: i64, hi_day: i64 }
+    /// Inclusive UTC hour range `[lo_hour, hi_hour]` (`0..=23`) within `day`.
+    Hours { day: i64, lo_hour: u64, hi_hour: u64 }
+}
+
+/// Returns the initial probe `DateSlice` for a `RepoQuery`.
+pub fn initial_date_slice(since_day: Option<i64>) -> DateSlice {
+    match since_day {
+        .Some(d) => .Since { since_day: d }
+        .None => .Unbounded
+    }
+}
+
+/// Formats a `DateSlice` as a GitHub search qualifier, or `.None` for `.Unbounded`.
+pub fn format_date_qualifier(field: DateField, slice: DateSlice) -> Option<str> {
+    let f = field.as_str()
+    match slice {
+        .Unbounded => .None
+        .Before { before_day } => .Some("$f:<${format_epoch_day(before_day)}")
+        .Since { since_day } => .Some("$f:>=${format_epoch_day(since_day)}")
+        .Days { lo_day, hi_day } => {
+            if lo_day == hi_day {
+                .Some("$f:${format_epoch_day(lo_day)}")
+            } else {
+                .Some("$f:${format_epoch_day(lo_day)}..${format_epoch_day(hi_day)}")
+            }
+        }
+        .Hours { day, lo_hour, hi_hour } => {
+            let d = format_epoch_day(day)
+            .Some("$f:${d}T${pad2(lo_hour)}:00:00Z..${d}T${pad2(hi_hour)}:59:59Z")
+        }
+    }
+}
+
+/// Formats a repository-search query string for `base`, `field`, and `slice`.
+pub fn format_repo_query(base: str, field: DateField, slice: DateSlice) -> str {
+    match format_date_qualifier(field, slice) {
+        .None => base.clone()
+        .Some(qual) => "$base $qual"
+    }
+}
+
+priv fn split_day_bounds(lo_day: i64, hi_day: i64) -> (DateSlice, DateSlice) {
+    if lo_day < hi_day {
+        let mid = lo_day + (hi_day - lo_day) / 2
+        (.Days { lo_day: mid + 1, hi_day }, .Days { lo_day, hi_day: mid })
+    } else {
+        (.Hours { day: lo_day, lo_hour: 12, hi_hour: 23 }, .Hours { day: lo_day, lo_hour: 0, hi_hour: 11 })
+    }
+}
+
+/// Splits a `DateSlice` into `(newest, oldest)` sub-slices when a query exceeds 1,000 results.
+/// Returns `.None` for terminal slices (a single UTC hour or `Before` on/before `2020-01-01`).
+pub fn split_date_slice(slice: DateSlice, today_day: i64) -> Option<(DateSlice, DateSlice)> {
+    let dec01 = days_from_civil(2026, 12, 1)
+    let y2020 = days_from_civil(2020, 1, 1)
+    let hi_today = today_day + 1
+    match slice {
+        .Unbounded => {
+            let hi = if hi_today >= dec01 { hi_today } else { dec01 }
+            .Some((.Days { lo_day: dec01, hi_day: hi }, .Before { before_day: dec01 }))
+        }
+        .Before { before_day } => {
+            if before_day > y2020 {
+                .Some((.Days { lo_day: y2020, hi_day: before_day - 1 }, .Before { before_day: y2020 }))
+            } else {
+                .None
+            }
+        }
+        .Since { since_day } => {
+            let hi = if hi_today >= since_day { hi_today } else { since_day }
+            .Some(split_day_bounds(since_day, hi))
+        }
+        .Days { lo_day, hi_day } => .Some(split_day_bounds(lo_day, hi_day))
+        .Hours { day, lo_hour, hi_hour } => {
+            if lo_hour < hi_hour {
+                let mid = lo_hour + (hi_hour - lo_hour) / 2
+                .Some((.Hours { day, lo_hour: mid + 1, hi_hour }, .Hours { day, lo_hour, hi_hour: mid }))
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// Inclusive byte-size range for GitHub `search/code` (`hi == .None` means `size:>=lo`).
+@derive(Copy, Eq, std.Show)
+pub struct SizeRange {
+    pub lo: u64
+    pub hi: Option<u64>
+}
+
+priv fn sz(lo: u64, hi: u64) -> SizeRange {
+    SizeRange { lo, hi: .Some(hi) }
+}
+
+priv fn sz_from(lo: u64) -> SizeRange {
+    SizeRange { lo, hi: .None }
+}
+
+/// Formats a `SizeRange` as `size:lo..hi`, `size:lo`, or `size:>=lo`.
+pub fn SizeRange.format(r: SizeRange) -> str {
+    match r.hi {
+        .None => "size:>=${r.lo}"
+        .Some(hi) => if r.lo == hi { "size:${r.lo}" } else { "size:${r.lo}..$hi" }
+    }
+}
+
+/// Formats a code-search query string with an optional `SizeRange` qualifier.
+pub fn format_code_query(base: str, range: Option<SizeRange>) -> str {
+    match range {
+        .None => base.clone()
+        .Some(r) => "$base ${r.format()}"
+    }
+}
+
+/// Bisects a `SizeRange` when a code-search slice exceeds 1,000 results.
+/// Returns `.None` when `lo >= hi` or for open-ended ranges with `lo >= MAX_CODE_SIZE`.
+pub fn split_size_range(r: SizeRange) -> Option<(SizeRange, SizeRange)> {
+    match r.hi {
+        .Some(hi) => {
+            if r.lo >= hi {
+                return .None
+            }
+            let mid = r.lo + (hi - r.lo) / 2
+            .Some((SizeRange { lo: r.lo, hi: .Some(mid) }, SizeRange { lo: mid + 1, hi: .Some(hi) }))
+        }
+        .None => {
+            if r.lo >= MAX_CODE_SIZE {
+                return .None
+            }
+            let upper = if r.lo == 0 {
+                1024u64
+            } else if r.lo > MAX_CODE_SIZE / 4 {
+                MAX_CODE_SIZE
+            } else {
+                r.lo * 4
+            }
+            .Some((SizeRange { lo: r.lo, hi: .Some(upper) }, SizeRange { lo: upper + 1, hi: .None }))
+        }
+    }
+}
+
+/// High-priority code-search query swept on every full run before rotating shards.
+@derive(Eq, std.Show)
+pub struct PriorityCodeQuery {
+    pub base: str
+    pub initial_buckets: Vec<SizeRange>
+}
+
+/// Returns the priority code-search queries (probed whole, then split into `initial_buckets` if `> 1000`).
+pub fn priority_code_queries() -> Vec<PriorityCodeQuery> {
+    [
+        PriorityCodeQuery {
+            base: "filename:workspace.blood -repo:anomalyco/blood",
+            initial_buckets: [sz(0, 150), sz(151, 400), sz(401, 2000), sz_from(2001)],
+        },
+        PriorityCodeQuery {
+            base: "filename:package.blood path:/ -repo:anomalyco/blood",
+            initial_buckets: [sz(0, 120), sz(121, 250), sz(251, 600), sz_from(601)],
+        },
+    ]
+}
+
+/// Computes the per-query request cap for priority code-search queries so neither
+/// a later priority query nor the rotating sweep can be starved by deep splits.
+///
+/// Gives each priority query at most `total_budget / (prio_count + 1)` requests
+/// (leaving at least one equal share for the rotating sweep when `total_budget > prio_count`,
+/// and at least 1 request when `1 <= total_budget <= prio_count`), capped at `CODE_SHARD_REQ_CAP`.
+pub fn priority_code_req_cap(total_budget: u64, prio_count: u64) -> u64 {
+    if total_budget == 0 || prio_count == 0 {
+        return 0
+    }
+    let share = total_budget / (prio_count + 1)
+    let per_query = if share == 0 { 1u64 } else { share }
+    std.num.min(per_query, CODE_SHARD_REQ_CAP)
+}
+
+/// One shard in the deterministic rotating deep code-search sweep.
+@derive(Eq, std.Show)
+pub struct CodeShard {
+    pub base: str
+    pub range: Option<SizeRange>
+    pub max_pages: u64
+    pub splittable: bool
+}
+
+/// Returns the deterministic list of rotating deep code-search shards.
+pub fn rotating_code_shards() -> Vec<CodeShard> {
+    let pkg_buckets: Vec<SizeRange> = [
+        sz(0, 40),
+        sz(41, 65),
+        sz(66, 85),
+        sz(86, 105),
+        sz(106, 125),
+        sz(126, 155),
+        sz(156, 190),
+        sz(191, 230),
+        sz(231, 280),
+        sz(281, 340),
+        sz(341, 420),
+        sz(421, 520),
+        sz(521, 650),
+        sz(651, 850),
+        sz(851, 1150),
+        sz(1151, 1600),
+        sz(1601, 2500),
+        sz(2501, 5000),
+        sz_from(5001),
+    ]
+    let main_buckets: Vec<SizeRange> = [
+        sz(0, 400),
+        sz(401, 1000),
+        sz(1001, 2000),
+        sz(2001, 3500),
+        sz(3501, 6000),
+        sz(6001, 12_000),
+        sz(12_001, 30_000),
+        sz_from(30_001),
+    ]
+    let out: Vec<CodeShard> = Vec.with_capacity(pkg_buckets.len() + main_buckets.len() + 1)
+    let pkg_base = "filename:package.blood -path:/ -repo:anomalyco/blood"
+    for r in pkg_buckets {
+        out.push(CodeShard { base: pkg_base.clone(), range: .Some(r), max_pages: SEARCH_MAX_PAGES, splittable: true })
+    }
+    let main_base = "filename:main.blood -repo:anomalyco/blood"
+    for r in main_buckets {
+        out.push(CodeShard { base: main_base.clone(), range: .Some(r), max_pages: SEARCH_MAX_PAGES, splittable: true })
+    }
+    out.push(CodeShard {
+        base: "namespace extension:blood -repo:anomalyco/blood",
+        range: .None,
+        max_pages: 3,
+        splittable: false,
+    })
+    out
+}
+
+/// Persisted rotation cursors stored in `<cache_dir>/discovery_cursor.json`.
+@derive(Copy, Eq, std.Show, std.Json)
+pub struct DiscoveryCursor {
+    pub code_cursor: u64 = 0
+    pub owner_cursor: u64 = 0
+}
+
+/// Decodes `discovery_cursor.json`.
+pub fn decode_discovery_cursor_json(bytes: [u8]) -> DiscoveryCursor fails { std.json.Bad } {
+    std.json.decode_bytes<DiscoveryCursor>(bytes)?
+}
+
+/// Encodes `discovery_cursor.json` as compact JSON with a trailing newline.
+pub fn encode_discovery_cursor_json(cursor: DiscoveryCursor) -> Vec<u8> {
+    encode_json_line(cursor)
+}
+
+/// Wraps `cursor` into `0..len` (returning `0` when `len == 0`).
+pub fn normalize_cursor(cursor: u64, len: u64) -> u64 {
+    if len == 0 { 0 } else { cursor % len }
+}
+
+/// Advances `cursor` by 1 modulo `len` (returning `0` when `len == 0`).
+pub fn advance_cursor(cursor: u64, len: u64) -> u64 {
+    if len == 0 { 0 } else { (cursor % len + 1) % len }
+}
+
+/// How a rotating code-search shard attempt finished.
+@derive(Copy, Eq, std.Show)
+pub enum CodeShardStop {
+    /// Finished every slice and page within budget.
+    Completed
+    /// Stopped after reaching `CODE_SHARD_REQ_CAP` requests.
+    ShardCap
+    /// Stopped because the run's global code-search budget reached zero.
+    GlobalBudget
+    /// Stopped early below `CODE_SHARD_REQ_CAP` with global budget remaining.
+    Incomplete
+}
+
+/// Decides whether to advance the rotating code-search cursor past the shard just attempted.
+///
+/// Completed shards and shards that hit their per-shard cap always advance. When the global
+/// budget runs out mid-shard after at least one shard completed, the cursor stays on the
+/// unfinished shard; if zero shards completed and this shard either used at least
+/// `CODE_SHARD_STUCK_REQS` requests or exhausted the global budget after being tried, it
+/// advances by 1 so the cursor can never get permanently stuck.
+pub fn should_advance_code_shard(stop: CodeShardStop, shard_reqs: u64, completed_in_run: u64) -> bool {
+    if stop is .Completed || stop is .ShardCap {
+        return true
+    }
+    if completed_in_run > 0 {
+        return false
+    }
+    if stop is .GlobalBudget {
+        shard_reqs > 0
+    } else {
+        shard_reqs >= CODE_SHARD_STUCK_REQS
+    }
+}
+
+/// Counters collected while executing one logical search query across its adaptive slices.
+@derive(Copy, Eq, std.Show)
+pub struct QueryStats {
+    pub total: u64
+    pub slices: u64
+    pub splits: u64
+    pub capped: u64
+    pub incomplete: u64
+    pub reqs: u64
+    pub stopped_by_budget: bool
+}
+
+/// Returns a zero-initialized `QueryStats`.
+pub fn QueryStats.zero() -> QueryStats {
+    QueryStats {
+        total: 0,
+        slices: 0,
+        splits: 0,
+        capped: 0,
+        incomplete: 0,
+        reqs: 0,
+        stopped_by_budget: false,
+    }
+}
+
+/// Selected owner window for one batched GraphQL known-owner scan.
+@derive(Eq, std.Show)
+pub struct OwnerScanSlice {
+    pub owners: Vec<str>
+    pub total: u64
+    pub next_cursor: u64
+}
+
+/// Computes the persisted `owner_cursor` after scanning a window of `cap` owners out of
+/// `total_owners` starting at `owner_cursor`.
+///
+/// When `first_failed` is `.Some(offset)` (the start index within the selected window of
+/// the first failed batch), the cursor stops at that batch so failed owners are retried on
+/// the next run instead of being skipped for a full rotation.
+pub fn commit_owner_cursor(owner_cursor: u64, total_owners: u64, cap: u64, first_failed: Option<u64>) -> u64 {
+    if total_owners == 0 || cap == 0 || total_owners <= cap {
+        return 0
+    }
+    let start = owner_cursor % total_owners
+    let advance = match first_failed {
+        .Some(off) => std.num.min(off, cap)
+        .None => cap
+    }
+    (start + advance) % total_owners
+}
+
+/// Collects unique valid owners from `known` (excluding `anomalyco` case-insensitively),
+/// sorted case-insensitively, and returns up to `cap` owners starting at `owner_cursor`
+/// along with the total unique owner count and the full-success `next_cursor`.
+pub fn select_owners_for_scan(known: Set<str>, owner_cursor: u64, cap: u64) -> OwnerScanSlice {
+    let raw: Vec<str> = []
+    for full in known.items_view() {
+        let .Ok(pair) = (try std.text.split_once(full, "/")) else { continue }
+        let owner = pair.before
+        if !is_repo_part(owner) { continue }
+        if std.text.ascii_lower_str(owner) == CORE_ORG { continue }
+        raw.push(owner.clone())
+    }
+    raw.sort_by { a, b =>
+        let lc = std.text.cmp(std.text.ascii_lower_str(a), std.text.ascii_lower_str(b))
+        if lc is .Equal { std.text.cmp(a, b) } else { lc }
+    }
+    let owners: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for o in raw {
+        let low = std.text.ascii_lower_str(o)
+        if !seen.contains(low) {
+            let _ = seen.insert(low)
+            owners.push(o.clone())
+        }
+    }
+    let n = owners.len()
+    if n == 0 || cap == 0 {
+        return OwnerScanSlice { owners: [], total: n, next_cursor: 0 }
+    }
+    if n <= cap {
+        return OwnerScanSlice { owners, total: n, next_cursor: 0 }
+    }
+    let start = owner_cursor % n
+    let selected: Vec<str> = Vec.with_capacity(cap)
+    for i in 0..cap {
+        selected.push(owners[(start + i) % n].clone())
+    }
+    OwnerScanSlice {
+        owners: selected,
+        total: n,
+        next_cursor: commit_owner_cursor(owner_cursor, n, cap, .None),
+    }
+}
+
+/// Builds a batched GraphQL query scanning up to `OWNER_SCAN_BATCH_SIZE` validated owner logins
+/// for recently pushed public non-fork repositories with Blood manifests or root `.blood` entries.
+/// Invalid logins are skipped; returns `.None` if no valid logins remain.
+pub fn build_owner_scan_query(owners: [str]) -> Option<str> {
+    let out = std.text.with_capacity(owners.len() * 340 + 16)
+    out.push("query { ")
+    let count: u64 = 0
+    for j in 0..owners.len() {
+        let login = owners[j]
+        if !is_repo_part(login) { continue }
+        if count > 0 { out.push(" ") }
+        count += 1
+        out.push("o$j: repositoryOwner(login: \"$login\") {")
+        out.push(" repositories(first: 15, orderBy: {field: PUSHED_AT, direction: DESC}, isFork: false, privacy: PUBLIC) {")
+        out.push(" nodes { nameWithOwner isEmpty pushedAt")
+        out.push(" pkg: object(expression: \"HEAD:package.blood\") { oid }")
+        out.push(" ws: object(expression: \"HEAD:workspace.blood\") { oid }")
+        out.push(" root: object(expression: \"HEAD:\") { ... on Tree { entries { name } } }")
+        out.push(" } } }")
+    }
+    if count == 0 {
+        return .None
+    }
+    out.push(" }")
+    .Some(out)
+}
+
+/// Outcome of parsing one batched GraphQL known-owner scan response.
+@derive(Eq, std.Show)
+pub enum OwnerScanOutcome {
+    /// Valid `data` payload with sorted, deduplicated candidate `owner/repo` names.
+    Ok { repos: Vec<str> }
+    /// Invalid JSON or missing/null `data` object.
+    Err { reason: str }
+}
+
+@derive(std.Json)
+priv struct OwnerTreeEntry {
+    priv name: Option<str>
+}
+
+@derive(std.Json)
+priv struct OwnerRootObj {
+    priv entries: Option<Vec<Option<OwnerTreeEntry>>>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct OwnerRepoNode {
+    priv name_with_owner: Option<str>
+    priv is_empty: Option<bool>
+    priv pushed_at: Option<str>
+    priv pkg: Option<GqlTarget>
+    priv ws: Option<GqlTarget>
+    priv root: Option<OwnerRootObj>
+}
+
+@derive(std.Json)
+priv struct OwnerRepoConn {
+    priv nodes: Option<Vec<Option<OwnerRepoNode>>>
+}
+
+@derive(std.Json)
+priv struct OwnerEntry {
+    priv repositories: Option<OwnerRepoConn>
+}
+
+@derive(std.Json)
+priv struct OwnerScanResp {
+    priv data: Option<Map<str, Option<OwnerEntry>>>
+    priv message: Option<str>
+}
+
+priv fn owner_repo_has_blood_marker(node: OwnerRepoNode) -> bool {
+    if node.pkg.is_some() || node.ws.is_some() {
+        return true
+    }
+    let .Some(root) = node.root else { return false }
+    let .Some(entries) = root.entries else { return false }
+    for entry_opt in entries {
+        if entry_opt is .Some(entry) && entry.name is .Some(nm) {
+            if nm.ends_with(".blood") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Parses one batched GraphQL known-owner scan response.
+///
+/// Keeps a repository iff `is_valid_repo(nameWithOwner)`, `!isEmpty`,
+/// `pushedAt >= LAUNCH_EPOCH`, and it has `package.blood`, `workspace.blood`,
+/// or any root tree entry ending with `.blood`.
+pub fn parse_owner_scan_batch(body: str) -> OwnerScanOutcome {
+    let resp = std.json.decode<OwnerScanResp>(body) catch {
+        e => return .Err { reason: "invalid JSON: ${e.format()}" }
+    }
+    let .Some(data) = resp.data else {
+        let reason = match resp.message {
+            .Some(m) => if m.is_empty() { "missing data" } else { truncate_chars(m, 200) }
+            .None => "missing data"
+        }
+        return .Err { reason }
+    }
+    let seen: Set<str> = Set.new()
+    let vals = data.values_view()
+    for i in 0..vals.len() {
+        let .Some(owner) = vals[i] else { continue }
+        let .Some(conn) = owner.repositories else { continue }
+        let .Some(nodes) = conn.nodes else { continue }
+        for node_opt in nodes {
+            let .Some(node) = node_opt else { continue }
+            if node.is_empty ?? false { continue }
+            let name = node.name_with_owner.clone() ?? ""
+            if !is_valid_repo(name) { continue }
+            let pushed = node.pushed_at.clone() ?? ""
+            if pushed.len() < 10 || (std.text.cmp(pushed, LAUNCH_EPOCH) is .Less) {
+                continue
+            }
+            if owner_repo_has_blood_marker(node) {
+                let _ = seen.insert(name)
+            }
+        }
+    }
+    let repos: Vec<str> = Vec.with_capacity(seen.len())
+    for r in seen.items_view() {
+        repos.push(r.clone())
+    }
+    repos.sort_by { a, b => std.text.cmp(a, b) }
+    .Ok { repos }
+}
+
+/// Classification of a `owner/repo@oid` key across `trees.json.gz` and `empty_trees.json`.
+@derive(Copy, Eq, std.Show)
+pub enum TreeCacheState {
+    /// Cached `ok` tree present in `trees.json.gz`.
+    Ok
+    /// Cached empty `ok` tree (0 `.blood` files, 0 ignored, 0 oversized) in `empty_trees.json`.
+    Empty
+    /// Cached `truncated` tree.
+    Truncated
+    /// Missing or `error` tree (needs fetch before the blob phase; counts as an error afterward).
+    MissingOrError
+}
+
+/// Returns true when `entry` is a clean `ok` tree with no `.blood`, ignored, or oversized files,
+/// so it can be stored in the compact `empty_trees.json` negative cache without affecting totals.
+pub fn is_truly_empty_tree(entry: TreeEntry) -> bool {
+    entry.status == "ok" && entry.files.is_empty() && entry.ignored == 0 && (entry.oversized ?? 0) == 0
+}
+
+/// Looks up `key` across `trees` and the `empty_trees` negative cache.
+pub fn tree_cache_state(trees: Map<str, TreeEntry>, empty_trees: Set<str>, key: str) -> TreeCacheState {
+    match trees.get_view(key) {
+        .Some(t) => {
+            if t.status == "ok" {
+                .Ok
+            } else if t.status == "truncated" {
+                .Truncated
+            } else {
+                .MissingOrError
+            }
+        }
+        .None => if empty_trees.contains(key) { .Empty } else { .MissingOrError }
+    }
+}
+
+/// Merges `current` (seen this run) ahead of `prior` (most-recently-seen first) empty-tree keys,
+/// deduplicating and capping the result at `cap` entries.
+pub fn merge_empty_trees(current: [str], prior: [str], cap: u64) -> Vec<str> {
+    if cap == 0 {
+        return []
+    }
+    let cur_sorted: Vec<str> = Vec.with_capacity(current.len())
+    for k in current {
+        if !k.is_empty() {
+            cur_sorted.push(k.clone())
+        }
+    }
+    cur_sorted.sort_by { a, b => std.text.cmp(a, b) }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for k in cur_sorted {
+        if out.len() >= cap { return out }
+        if !seen.contains(k) {
+            let _ = seen.insert(k.clone())
+            out.push(k.clone())
+        }
+    }
+    for k in prior {
+        if out.len() >= cap { return out }
+        if !k.is_empty() && !seen.contains(k) {
+            let _ = seen.insert(k.clone())
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+/// Decodes `empty_trees.json` (a JSON array of `owner/repo@oid` strings, newest first).
+pub fn decode_empty_trees_json(bytes: [u8]) -> Vec<str> fails { std.json.Bad } {
+    std.json.decode_bytes<Vec<str>>(bytes)?
+}
+
+/// Encodes `empty_trees.json` as compact JSON with a trailing newline.
+pub fn encode_empty_trees_json(keys: Vec<str>) -> Vec<u8> {
+    encode_json_line(keys)
+}
