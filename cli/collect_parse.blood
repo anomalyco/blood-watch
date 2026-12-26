@@ -1321,6 +1321,7 @@ pub fn summary_point(snap: core.Snapshot) -> core.HistoryPoint {
         vendor_lines: k.vendor.lines,
         core_stars: t.core_stars,
         core_forks: t.core_forks,
+        language_stars: to_language_star_counts(snap.language_stars.view_of()),
     }
 }
 

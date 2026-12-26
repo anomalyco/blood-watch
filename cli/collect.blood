@@ -901,11 +901,21 @@ priv fn fetch_blobs_parallel(
     (failed, updated_blobs)
 }
 
+priv struct TailFetch {
+    star_curve: Vec<core.StarPoint>
+    releases: Vec<core.ReleaseEntry>
+    lang_outcome: LanguageStarsOutcome
+    cache_hits: u64
+    fetched_pages: u64
+}
+
 priv fn fetch_stars_and_releases(
     total_stars: u64,
     stars_path: str,
     releases_path: str,
-) -> (Vec<core.StarPoint>, Vec<core.ReleaseEntry>, u64, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { CliError } {
+    lang_specs: [LanguageSpec],
+    cached_langs: [core.LanguageStar],
+) -> TailFetch needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { CliError } {
     let now_s = now_epoch_secs()
     let cache = load_stars_cache(stars_path)?
     let cached_releases = load_releases_cache(releases_path)?
@@ -944,12 +954,29 @@ priv fn fetch_stars_and_releases(
     let rel_idx = cmds.len()
     cmds.push(make_gh_cmd(rel_args.view_of(), 30))
 
+    let lang_idx = cmds.len()
+    let has_lang_cmd = !lang_specs.is_empty()
+    if has_lang_cmd {
+        let lang_q = build_language_stars_query(lang_specs)
+        let lang_args: Vec<str> = ["api", "graphql", "-f", "query=$lang_q"]
+        cmds.push(make_gh_cmd(lang_args.view_of(), 45))
+    }
+
     let dirty = false
     let releases: Vec<core.ReleaseEntry> = []
     let releases_ok = false
+    let lang_outcome: LanguageStarsOutcome = if has_lang_cmd {
+        .Transient { reason: "not executed" }
+    } else {
+        .Ok { entries: [], fresh_counts: [], dropped: [], transient: [] }
+    }
     match try std.sys.run_capture_batch(cmds, META_TAIL_WORKERS) {
         .Err(e) => {
-            log_msg("warn: stars/releases batch failed: ${e.kind.message()}")
+            let msg = e.kind.message()
+            log_msg("warn: stars/releases batch failed: $msg")
+            if has_lang_cmd {
+                lang_outcome = .Transient { reason: msg }
+            }
             for pg in fetch_pages {
                 let key = "$pg"
                 if cache.lookup(key) is .Some(prev) {
@@ -996,6 +1023,9 @@ priv fn fetch_stars_and_releases(
                     }
                 }
             }
+            if has_lang_cmd && lang_idx < outs.len() {
+                lang_outcome = eval_language_stars_output(outs[lang_idx], lang_specs, cached_langs)
+            }
         }
     }
 
@@ -1030,7 +1060,13 @@ priv fn fetch_stars_and_releases(
             }
         }
     }
-    (clean_star_points(mut points), releases, cache_hits, fetch_pages.len())
+    TailFetch {
+        star_curve: clean_star_points(mut points),
+        releases,
+        lang_outcome,
+        cache_hits,
+        fetched_pages: fetch_pages.len(),
+    }
 }
 
 priv fn write_snapshot_outputs(
@@ -1124,6 +1160,8 @@ priv fn run_offline(opts: CollectOpts, src_path: str) needs { std.sys.Fs, std.sy
         truncated,
         errors,
     )?
+    snap.language_stars = src.language_stars
+    snap.language_star_history = src.language_star_history
     log_snapshot_summary(snap, truncated, errors)
     if !opts.dry_run {
         write_snapshot_outputs(opts.data_dir, snap, true)?
@@ -1137,6 +1175,8 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
     let blobs_path = std.path.join(opts.cache_dir, "blobs.json.gz")
     let stars_path = std.path.join(opts.cache_dir, "stars.json")
     let releases_path = std.path.join(opts.cache_dir, "releases.json")
+    let lang_stars_path = std.path.join(opts.cache_dir, "language_stars.json")
+    let prev_latest_path = std.path.join(opts.data_dir, "latest.json")
 
     let t_load = std.sys.Clock.now()
     let known = load_known_repos(known_path)?
@@ -1311,10 +1351,18 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
     log_msg("cache save: trees=$trees_state, blobs=$blobs_state (${elapsed_since(t_save)})")
 
     let t_tail = std.sys.Clock.now()
-    let tail_res = fetch_stars_and_releases(core_m.stars, stars_path, releases_path)?
-    let star_curve = tail_res.0
-    let releases = tail_res.1
-    log_msg("stars+releases: ${star_curve.len()} points (${tail_res.2} cached, ${tail_res.3} fetched), ${releases.len()} releases (${elapsed_since(t_tail)})")
+    let lang_specs = curated_languages()
+    let cached_lang = load_language_stars_cache(lang_stars_path, prev_latest_path)?
+    let tail_res = fetch_stars_and_releases(
+        core_m.stars,
+        stars_path,
+        releases_path,
+        lang_specs.view_of(),
+        cached_lang.entries.view_of(),
+    )?
+    let star_curve = tail_res.star_curve
+    let releases = tail_res.releases
+    log_msg("stars+releases: ${star_curve.len()} points (${tail_res.cache_hits} cached, ${tail_res.fetched_pages} fetched), ${releases.len()} releases (${elapsed_since(t_tail)})")
 
     let t_snap = std.sys.Clock.now()
     let captured_at = core.epoch_secs_to_iso(now_epoch_secs())
@@ -1328,6 +1376,39 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
         truncated,
         errors,
     )?
+    match tail_res.lang_outcome {
+        .Ok { entries, fresh_counts, dropped, transient } => {
+            if !dropped.is_empty() {
+                log_msg("warn: language stars dropped ${dropped.len()} unavailable/private/fork repo(s): ${std.text.join(dropped, ", ")}")
+            }
+            if !transient.is_empty() {
+                log_msg("warn: language stars kept cached count for ${transient.len()} transient repo(s): ${std.text.join(transient, ", ")}")
+            }
+            let next_hist = if fresh_counts.is_empty() {
+                cached_lang.history
+            } else {
+                append_language_star_sample(cached_lang.history.view_of(), core.LanguageStarSample {
+                    at: snap.captured_at.clone(),
+                    core_stars: snap.core.stars,
+                    counts: fresh_counts,
+                })
+            }
+            if !opts.dry_run {
+                atomic_write(lang_stars_path, encode_language_stars_cache(LanguageStarsCache {
+                    entries: entries.clone(),
+                    history: next_hist.clone(),
+                }))?
+            }
+            log_msg("language stars: ${entries.len()} tracked, ${next_hist.len()} history sample(s)")
+            snap.language_stars = entries
+            snap.language_star_history = next_hist
+        }
+        .Transient { reason } => {
+            log_msg("warn: language stars fetch failed ($reason); using ${cached_lang.entries.len()} cached language(s)")
+            snap.language_stars = cached_lang.entries
+            snap.language_star_history = cached_lang.history
+        }
+    }
 
     // Persist verified Blood repos plus any previously known repo that hit a transient fetch error.
     let verified_set: Set<str> = Set.new()

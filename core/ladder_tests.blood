@@ -1,0 +1,396 @@
+namespace core
+
+priv fn mk_lang(name: str, repo: str, stars: u64) -> LanguageStar {
+    LanguageStar { name: name.clone(), repo: repo.clone(), stars }
+}
+
+priv fn approx(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "language star JSON omits empty fields and round-trips populated values" {
+    let s = make_snapshot(3)
+    let raw = std.json.encode(s)
+    assert !raw.contains("languageStars")
+    assert !raw.contains("languageStarHistory")
+    let decoded = std.json.decode<Snapshot>(raw)?
+    assert decoded.language_stars.is_empty()
+    assert decoded.language_star_history.is_empty()
+
+    let h = make_history(s, 1)
+    let h_raw = std.json.encode(h)
+    assert !h_raw.contains("languageStars")
+    let h_dec = std.json.decode<HistoryFile>(h_raw)?
+    assert h_dec.points[0].language_stars.is_empty()
+
+    s.language_stars = [
+        LanguageStar {
+            name: "Zig",
+            repo: "ziglang/zig",
+            stars: 43_376,
+            note: .Some("moved to Codeberg"),
+            milestone: true,
+        },
+        LanguageStar {
+            name: "GCC",
+            repo: "gcc-mirror/gcc",
+            stars: 11_441,
+            note: .Some("C/C++"),
+            mirror: true,
+        },
+    ]
+    s.language_star_history = [
+        LanguageStarSample {
+            at: "2026-12-24T06:15:22Z",
+            core_stars: 500,
+            counts: [LanguageStarCount { repo: "ziglang/zig", stars: 43_376 }],
+        },
+    ]
+    let rt = std.json.decode<Snapshot>(std.json.encode(s))?
+    assert rt.language_stars == s.language_stars
+    assert rt.language_star_history == s.language_star_history
+    // Defaulted optional fields decode cleanly when omitted on a LanguageStar entry.
+    let minimal = std.json.decode<LanguageStar>(r#"{"name":"Go","repo":"golang/go","stars":138554}"#)?
+    assert minimal.note is .None && !minimal.archived && !minimal.mirror && !minimal.milestone
+}
+
+test "language_note combines curated note and dynamic flags without duplicating" {
+    assert language_note(LanguageStar { name: "Go", repo: "golang/go", stars: 1 }) == ""
+    assert language_note(LanguageStar { name: "Zig", repo: "ziglang/zig", stars: 1, note: .Some("moved to Codeberg") }) == "moved to Codeberg"
+    assert language_note(LanguageStar { name: "GCC", repo: "gcc-mirror/gcc", stars: 1, note: .Some("C/C++"), mirror: true }) == "C/C++ · mirror"
+    assert language_note(LanguageStar { name: "Lua", repo: "lua/lua", stars: 1, note: .Some("mirror"), mirror: true }) == "mirror"
+    assert language_note(LanguageStar { name: "Old", repo: "o/r", stars: 1, note: .Some("archived mirror"), mirror: true, archived: true }) == "archived mirror"
+    assert language_note(LanguageStar { name: "Old", repo: "o/r", stars: 1, mirror: true, archived: true }) == "mirror · archived"
+}
+
+test "fmt_eta handles boundaries, zero, negative, and non-finite inputs" {
+    assert fmt_eta(0.0) == "—"
+    assert fmt_eta(-2.0) == "—"
+    assert fmt_eta(0.0 / 0.0) == "—"
+    assert fmt_eta(1.0 / 0.0) == "—"
+    assert fmt_eta(0.02) == "<1h"
+    assert fmt_eta(8.4 / 24.0) == "~8h"
+    assert fmt_eta(23.6 / 24.0) == "~1.0d"
+    assert fmt_eta(1.46) == "~1.5d"
+    assert fmt_signed_pct(-0.01, 1) == "0.0%"
+    assert fmt_signed_pct(7.24, 1) == "+7.2%"
+    assert fmt_signed_pct(-15.84, 1) == "−15.8%"
+    assert fmt_eta(9.96) == "~10d"
+    assert fmt_eta(16.1) == "~16d"
+    assert fmt_eta(64.3) == "~2.1mo"
+    assert fmt_eta(365.25) == "~1y"
+    assert fmt_eta(547.9) == "~1.5y"
+    assert fmt_eta(4_000.0) == ">10y"
+}
+
+test "compute_star_pace handles empty, short, accelerating, steady, decelerating, and negative series" {
+    let day = ONE_DAY_MS
+    let hr: i64 = 3_600_000
+    let end_ms = iso_to_epoch_ms("2026-12-26T00:00:00Z")
+
+    let empty: Vec<(i64, u64)> = []
+    let pe = compute_star_pace(empty.view_of(), end_ms)
+    assert pe.rate_6h is .None && pe.rate_24h is .None && pe.trend is .None && pe.spark_hr.is_empty()
+
+    // 12h span: only 6h rate and 2 sparkline buckets, no 24h rate or acceleration.
+    let short_pts: Vec<(i64, u64)> = [(end_ms - 12 * hr, 100), (end_ms, 220)]
+    let ps = compute_star_pace(short_pts.view_of(), end_ms)
+    assert ps.rate_6h is .Some(r6) && approx(r6, 240.0, 0.01)
+    assert ps.rate_24h is .None && ps.trend is .None
+    assert ps.spark_hr.len() == 2
+
+    // 7d span: prior 24h = 2000/d, last 24h = 1500/d (decelerating -25%, -500/day^2), last 6h = 600 (+2400/d, +60% vs 24h).
+    let dec_pts: Vec<(i64, u64)> = [
+        (end_ms - 7 * day, 1_000),
+        (end_ms - 3 * day, 2_500),
+        (end_ms - 2 * day, 6_500),
+        (end_ms - day, 8_500),
+        (end_ms - 6 * hr, 9_400),
+        (end_ms, 10_000),
+    ]
+    let pd = compute_star_pace(dec_pts.view_of(), end_ms)
+    assert pd.rate_6h is .Some(d6) && approx(d6, 2_400.0, 0.01)
+    assert pd.rate_24h is .Some(d24) && approx(d24, 1_500.0, 0.01)
+    assert pd.prev_24h is .Some(dp) && approx(dp, 2_000.0, 0.01)
+    assert pd.rate_72h is .Some(d72) && approx(d72, 2_500.0, 0.01)
+    assert pd.rate_7d is .Some(d7) && approx(d7, 9_000.0 / 7.0, 0.01)
+    assert pd.accel_day2 is .Some(da) && approx(da, -500.0, 0.01)
+    assert pd.accel_pct is .Some(dpct) && approx(dpct, -25.0, 0.01)
+    assert pd.trend == .Some(.Decelerating)
+    assert pd.vs_24h_pct is .Some(vp) && approx(vp, 60.0, 0.01)
+    assert pd.spark_hr.len() == 28
+    assert approx(pd.spark_hr[27], 100.0, 0.01)
+
+    // Steady within 3% deadband (1000 -> 1020 = +2%).
+    let st_pts: Vec<(i64, u64)> = [(end_ms - 2 * day, 0), (end_ms - day, 1_000), (end_ms, 2_020)]
+    let pst = compute_star_pace(st_pts.view_of(), end_ms)
+    assert pst.trend == .Some(.Steady)
+
+    // Accelerating from 0 prior 24h (no percentage, still Accelerating).
+    let z_pts: Vec<(i64, u64)> = [(end_ms - 2 * day, 50), (end_ms - day, 50), (end_ms, 150)]
+    let pz = compute_star_pace(z_pts.view_of(), end_ms)
+    assert pz.trend == .Some(.Accelerating) && pz.accel_pct is .None
+    assert pz.accel_day2 is .Some(za) && approx(za, 100.0, 0.01)
+
+    // Negative velocity (net unstars).
+    let neg_pts: Vec<(i64, u64)> = [(end_ms - day, 500), (end_ms, 480)]
+    let pn = compute_star_pace(neg_pts.view_of(), end_ms)
+    assert pn.rate_24h is .Some(nr) && approx(nr, -20.0, 0.01)
+}
+
+test "compute_ladder ranks, windows, breaks ties, ignores duplicate core, and orders milestones" {
+    let s = make_snapshot(3)
+    s.date = "2026-12-26"
+    s.captured_at = "2026-12-26T00:00:00Z"
+    s.core.stars = 10_000
+    s.totals.core_stars = 10_000
+    s.star_history = [
+        StarPoint { at: "2026-12-25T00:00:00Z", stars: 9_000 },
+        StarPoint { at: "2026-12-26T00:00:00Z", stars: 10_000 },
+    ]
+    let langs: Vec<LanguageStar> = []
+    // 10 strictly above Blood (20k..11k), 1 tied (10k), 9 below (9k..1k), plus a bogus core duplicate.
+    for i in 1..11u64 {
+        let st = 10_000 + i * 1_000
+        let ms = i == 10 || i == 5
+        langs.push(LanguageStar { name: "Up$i", repo: "org/up$i", stars: st, milestone: ms })
+    }
+    langs.push(mk_lang("Tied", "org/tied", 10_000))
+    for i in 1..10u64 {
+        langs.push(mk_lang("Down$i", "org/down$i", 10_000 - i * 1_000))
+    }
+    langs.push(mk_lang("FakeBlood", "ANOMALYCO/BLOOD", 999_999))
+    s.language_stars = langs
+
+    let empty_h = HistoryFile { schema_version: 1, points: [] }
+    let ld = compute_ladder(s, empty_h)
+    assert ld.total == 21
+    // 10 above + 1 tied ahead of Blood => self_idx == 11, shared competition rank == 11.
+    assert ld.self_idx == 11
+    assert ld.self_rank == 11
+    assert ld.rows[10].name == "Tied" && ld.rows[10].rank == 11 && ld.rows[10].gap == 0
+    assert ld.rows[11].is_self && ld.rows[11].stars == 10_000
+    assert ld.rows[12].rank == 13 && ld.rows[12].gap == -1_000
+    assert ld.hidden_above == 11 - LADDER_NEAR_ABOVE
+    assert ld.hidden_below == 21 - (11 + LADDER_NEAR_BELOW + 1)
+    assert ld.milestones.len() == 2
+    assert ld.rows[ld.milestones[0]].name == "Up5"
+    assert ld.rows[ld.milestones[1]].name == "Up10"
+    assert ld.rows[0].eta_days is .Some(ed) && approx(ed, 10.0, 0.01) && !ld.rows[0].eta_is_net
+
+    // Blood at #1.
+    s.core.stars = 50_000
+    s.totals.core_stars = 50_000
+    let ld_top = compute_ladder(s, empty_h)
+    assert ld_top.self_idx == 0 && ld_top.self_rank == 1 && ld_top.hidden_above == 0
+    assert ld_top.hidden_below == 21 - (LADDER_NEAR_BELOW + 1)
+
+    // Blood last with negative 24h velocity -> no ETA.
+    s.core.stars = 100
+    s.totals.core_stars = 100
+    let ld_bot = compute_ladder(s, empty_h)
+    assert ld_bot.self_idx == 20 && ld_bot.self_rank == 21 && ld_bot.hidden_below == 0
+    assert ld_bot.rows[0].eta_days is .None && !ld_bot.rows[0].outpaced
+}
+
+test "compute_ladder computes net catch-up rates, outpaced state, and rival acceleration" {
+    let s = make_snapshot(3)
+    s.date = "2026-12-26"
+    s.captured_at = "2026-12-26T00:00:00Z"
+    s.core.stars = 10_000
+    s.totals.core_stars = 10_000
+    s.star_history = []
+    s.language_stars = [
+        mk_lang("Fast", "org/fast", 12_000),
+        mk_lang("Slower", "org/slower", 11_000),
+        mk_lang("Tiny", "org/tiny", 10_500),
+        mk_lang("Short", "org/short", 10_400),
+        mk_lang("Stale", "org/stale", 10_300),
+        mk_lang("Skipped", "org/skipped", 10_800),
+    ]
+    s.language_star_history = [
+        LanguageStarSample {
+            at: "2026-12-24T00:00:00Z",
+            core_stars: 8_000,
+            counts: [
+                LanguageStarCount { repo: "org/fast", stars: 10_000 },
+                LanguageStarCount { repo: "org/slower", stars: 10_000 },
+                LanguageStarCount { repo: "org/tiny", stars: 10_497 },
+                LanguageStarCount { repo: "org/stale", stars: 10_200 },
+                LanguageStarCount { repo: "org/skipped", stars: 10_200 },
+            ],
+        },
+        LanguageStarSample {
+            at: "2026-12-24T12:00:00Z",
+            core_stars: 8_500,
+            counts: [
+                LanguageStarCount { repo: "org/stale", stars: 10_300 },
+            ],
+        },
+        LanguageStarSample {
+            at: "2026-12-25T00:00:00Z",
+            core_stars: 9_000,
+            counts: [
+                LanguageStarCount { repo: "org/fast", stars: 10_800 },
+                LanguageStarCount { repo: "org/slower", stars: 10_600 },
+                LanguageStarCount { repo: "org/tiny", stars: 10_498 },
+                LanguageStarCount { repo: "org/skipped", stars: 10_500 },
+            ],
+        },
+        LanguageStarSample {
+            at: "2026-12-25T22:00:00Z",
+            core_stars: 9_917,
+            counts: [
+                LanguageStarCount { repo: "org/short", stars: 10_390 },
+            ],
+        },
+        LanguageStarSample {
+            at: "2026-12-26T00:00:00Z",
+            core_stars: 10_000,
+            counts: [
+                LanguageStarCount { repo: "org/fast", stars: 12_000 },
+                LanguageStarCount { repo: "org/slower", stars: 11_000 },
+                LanguageStarCount { repo: "org/tiny", stars: 10_500 },
+                LanguageStarCount { repo: "org/short", stars: 10_400 },
+                // org/skipped intentionally omitted (transient failure at 00:00Z); must keep its
+                // fresh 24h rate (300/d ending Dec 25 00:00Z) rather than fabricating a flat tail.
+            ],
+        },
+    ]
+    let empty_h = HistoryFile { schema_version: 1, points: [] }
+    let ld = compute_ladder(s, empty_h)
+    assert ld.has_rival_rates
+    // Blood: +1000/d.
+    for r in ld.rows {
+        if r.name == "Fast" {
+            // +800/d -> +1200/d (+400/d^2, +50%): accelerating, outpaces Blood (+1000/d).
+            assert r.rival_rate is .Some(rv) && approx(rv, 1_200.0, 0.01)
+            assert r.rival_trend == .Some(.Accelerating)
+            assert r.outpaced && r.eta_days is .None && r.eta_is_net
+            assert r.net_rate is .Some(nr) && approx(nr, -200.0, 0.01)
+        } else if r.name == "Slower" {
+            // +600/d -> +400/d (-200/d^2, -33%): decelerating, net +600/d, 1000/600 = 1.667d.
+            assert r.rival_rate is .Some(rv) && approx(rv, 400.0, 0.01)
+            assert r.rival_trend == .Some(.Decelerating)
+            assert !r.outpaced && r.eta_is_net
+            assert r.eta_days is .Some(ed) && approx(ed, 1_000.0 / 600.0, 0.01)
+        } else if r.name == "Tiny" {
+            // +1/d -> +2/d (+100% but < 10/d^2): stays Steady (no noise arrow).
+            assert r.rival_trend == .Some(.Steady)
+        } else if r.name == "Short" {
+            // Only 2h span (< 6h): ignored.
+            assert r.rival_rate is .None && !r.eta_is_net
+        } else if r.name == "Stale" {
+            // Last fresh sample is 36h before captured_at (> 24h): ignored.
+            assert r.rival_rate is .None && !r.eta_is_net
+        } else if r.name == "Skipped" {
+            assert r.rival_rate is .Some(rv) && approx(rv, 300.0, 0.01)
+        }
+    }
+
+    // Fallback to daily `history.json` when `language_star_history` is empty.
+    let s2 = make_snapshot(3)
+    s2.date = "2026-12-26"
+    s2.captured_at = "2026-12-26T00:00:00Z"
+    s2.core.stars = 10_000
+    s2.totals.core_stars = 10_000
+    s2.star_history = []
+    s2.language_stars = [mk_lang("Peer", "org/peer", 10_800)]
+    let h2 = make_history(s2, 2)
+    h2.points[0].captured_at = "2026-12-25T00:00:00Z"
+    h2.points[0].core_stars = 9_000
+    h2.points[0].language_stars = [LanguageStarCount { repo: "org/peer", stars: 10_600 }]
+    h2.points[1].captured_at = "2026-12-26T00:00:00Z"
+    h2.points[1].core_stars = 10_000
+    h2.points[1].language_stars = [LanguageStarCount { repo: "org/peer", stars: 10_800 }]
+    let ld2 = compute_ladder(s2, h2)
+    assert ld2.rows[0].eta_is_net
+    assert ld2.rows[0].eta_days is .Some(ed2) && approx(ed2, 1.0, 0.01)
+}
+
+test "render_index, render_docs, and App toggle handle star ladder cleanly" {
+    let site = parse_site_url("https://example.org/")?
+    let s = make_snapshot(4)
+    s.date = "2026-12-26"
+    s.captured_at = "2026-12-26T00:00:00Z"
+    s.core.stars = 11_648
+    s.totals.core_stars = 11_648
+    s.star_history = [
+        StarPoint { at: "2026-12-23T00:00:00Z", stars: 5_000 },
+        StarPoint { at: "2026-12-24T00:00:00Z", stars: 7_500 },
+        StarPoint { at: "2026-12-25T00:00:00Z", stars: 9_648 },
+        StarPoint { at: "2026-12-26T00:00:00Z", stars: 11_648 },
+    ]
+    let h1 = make_history(s, 1)
+    h1.points[0].captured_at = s.captured_at.clone()
+
+    // Empty language_stars omits section, methodology item, and llms-full section.
+    let html_empty = render_index(s, h1, site, "body{}", "/assets/boot.js", "/assets/app.wasm")
+    assert !html_empty.contains("id=\"leaderboard\"")
+    assert !html_empty.contains("Star ladder")
+    let docs_empty = render_docs(s, site)
+    assert !docs_empty.1.contains("## Star ladder")
+
+    // Small ladder (no hidden rows): no tablist, and every aria-labelledby still resolves.
+    s.language_stars = [
+        LanguageStar { name: "Go", repo: "golang/go", stars: 138_554, milestone: true },
+        LanguageStar { name: "Zig", repo: "ziglang/zig", stars: 43_376, note: .Some("moved to Codeberg"), milestone: true },
+        LanguageStar { name: "Rattle", repo: "anthropics/rattle", stars: 33_256, milestone: true },
+        LanguageStar { name: "X<script>", repo: "org/xss", stars: 10_000, note: .Some("<b>n</b>") },
+    ]
+    let html_small = render_index(s, h1, site, "body{}", "/assets/boot.js", "/assets/app.wasm")
+    assert html_small.contains("id=\"leaderboard\"")
+    assert !html_small.contains("id=\"ladder-nearby\"")
+    assert !html_small.contains("X<script>") && html_small.contains("X&lt;script&gt;")
+    assert !html_small.contains("<b>n</b>") && html_small.contains("&lt;b&gt;n&lt;/b&gt;")
+    assert std.text.count(html_small, "<tbody>") == 1
+    let small_ids: Set<str> = Set.new()
+    for id in extract_attr_values(html_small, " id=\"") { assert small_ids.insert(id.clone()) }
+    for target in extract_attr_values(html_small, " aria-labelledby=\"") { assert small_ids.contains(target) }
+
+    // Full ladder with hidden rows above and below: tablist, unique IDs, single tbody, docs.
+    for i in 1..10u64 {
+        s.language_stars.push(mk_lang("Above$i", "org/above$i", 12_000 + i * 500))
+        s.language_stars.push(mk_lang("Below$i", "org/below$i", 9_000 - i * 500))
+    }
+    let html = render_index(s, h1, site, "body{}", "/assets/boot.js", "/assets/app.wasm")
+    assert std.text.count(html, "<tbody>") == 1
+    assert std.text.count(html, "role=\"tablist\"") == 5
+    assert html.contains("moved to Codeberg")
+    assert html.contains("decelerating")
+    assert html.contains("ld-spark-line")
+    assert html.contains("id=\"ladder-expand-top\"")
+    assert html.contains("id=\"ladder-expand-bottom\"")
+    assert html.contains("id=\"ladder-collapse\"")
+    assert html.contains("Star ladder")
+    let seen: Set<str> = Set.new()
+    for id in extract_attr_values(html, " id=\"") { assert seen.insert(id.clone()) }
+    for target in extract_attr_values(html, " aria-controls=\"") { assert seen.contains(target) }
+    for target in extract_attr_values(html, " aria-labelledby=\"") { assert seen.contains(target) }
+    for target in extract_attr_values(html, " href=\"#") { assert seen.contains(target) }
+
+    let docs = render_docs(s, site)
+    assert docs.1.contains("## Star ladder")
+    assert docs.1.contains("anthropics/rattle")
+    assert docs.1.contains("moved to Codeberg")
+
+    // App toggle via tab click, inline buttons, and keyboard ArrowRight.
+    let d = client_data(s, h1)
+    let init = App.init(std.json.encode(d), "", "")?
+    let app = init.0
+    assert !app.ladder_all
+    let t1 = app.click(ClickEvent { id: "ladder-all", parent_id: "ladder", value: "all" })
+    assert app.ladder_all && decode_tape_ops(t1).contains(OP_TOGGLE_CLASS)
+    let t2 = app.click(ClickEvent { id: "ladder-collapse" })
+    assert !app.ladder_all && decode_tape_ops(t2).contains(OP_TOGGLE_CLASS)
+    let t3 = app.click(ClickEvent { id: "ladder-expand-top" })
+    assert app.ladder_all && decode_tape_ops(t3).contains(OP_FOCUS)
+    let t4 = app.keydown(KeyEvent {
+        key: "ArrowRight",
+        active_id: "ladder-all",
+        active_parent_id: "ladder",
+        active_value: "all",
+        in_choices: true,
+    })
+    assert !app.ladder_all && decode_tape_ops(t4).contains(OP_TOGGLE_CLASS)
+}

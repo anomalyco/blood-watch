@@ -1,0 +1,412 @@
+namespace cmd
+
+priv const LANG_HIST_KEEP_MS: i64 = 8 * 86_400_000
+priv const LANG_HIST_FINE_MS: i64 = 50 * 3_600_000
+priv const LANG_BUCKET_FINE_MS: i64 = 3_600_000
+priv const LANG_BUCKET_COARSE_MS: i64 = 6 * 3_600_000
+
+/// Curated public GitHub repository tracked on the programming-language star ladder.
+@derive(Eq, std.Show)
+pub struct LanguageSpec {
+    pub name: str
+    pub repo: str
+    pub note: Option<str> = .None
+    pub milestone: bool = false
+}
+
+/// Cached last-good language star counts and rolling fresh-sample history (`language_stars.json`).
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LanguageStarsCache {
+    @std.Json(omit_empty: true)
+    pub entries: Vec<core.LanguageStar> = []
+    @std.Json(omit_empty: true)
+    pub history: Vec<core.LanguageStarSample> = []
+}
+
+/// Outcome of parsing the single batched GraphQL query for curated language repositories.
+@derive(Eq)
+pub enum LanguageStarsOutcome {
+    /// Valid `data` object. `entries` includes cached fallbacks for per-repo transient failures;
+    /// `fresh_counts` contains only repositories freshly observed in this response.
+    Ok {
+        entries: Vec<core.LanguageStar>
+        fresh_counts: Vec<core.LanguageStarCount>
+        dropped: Vec<str>
+        transient: Vec<str>
+    }
+    /// Whole-batch transient failure (invalid JSON, timeout, rate limit, or missing `data`).
+    Transient { reason: str }
+}
+
+priv fn lang(name: str, repo: str) -> LanguageSpec {
+    LanguageSpec { name: name.clone(), repo: repo.clone() }
+}
+
+priv fn lang_note(name: str, repo: str, note: str) -> LanguageSpec {
+    LanguageSpec { name: name.clone(), repo: repo.clone(), note: .Some(note.clone()) }
+}
+
+priv fn lang_target(name: str, repo: str, note: Option<str>) -> LanguageSpec {
+    LanguageSpec { name: name.clone(), repo: repo.clone(), note: note.clone(), milestone: true }
+}
+
+/// Canonical public, non-fork programming-language and compiler repositories tracked alongside Blood.
+///
+/// `anomalyco/blood` is intentionally omitted here and always read directly from `Snapshot.core`.
+pub fn curated_languages() -> Vec<LanguageSpec> {
+    [
+        lang_target("Go", "golang/go", .None),
+        lang("Rust", "rust-lang/rust"),
+        lang("TypeScript", "microsoft/TypeScript"),
+        lang("Python", "python/cpython"),
+        lang("Swift", "swiftlang/swift"),
+        lang("Kotlin", "JetBrains/kotlin"),
+        lang("Julia", "JuliaLang/julia"),
+        lang_target("Zig", "ziglang/zig", .Some("moved to Codeberg")),
+        lang("PHP", "php/php-src"),
+        lang_note("LLVM", "llvm/llvm-project", "compiler"),
+        lang("V", "vlang/v"),
+        lang("Carbon", "carbon-language/carbon-lang"),
+        lang_target("Rattle", "anthropics/rattle", .None),
+        lang_note("Mojo", "modular/modular", "MAX & Mojo"),
+        lang("Elixir", "elixir-lang/elixir"),
+        lang("Bend", "bendlang/bend"),
+        lang("Solidity", "argotorg/solidity"),
+        lang("Ruby", "ruby/ruby"),
+        lang_note("Java", "openjdk/jdk", "OpenJDK"),
+        lang("Gleam", "gleam-lang/gleam"),
+        lang_note("C#", "dotnet/roslyn", "Roslyn"),
+        lang("Crystal", "crystal-lang/crystal"),
+        lang("Nim", "nim-lang/Nim"),
+        lang("AssemblyScript", "AssemblyScript/assemblyscript"),
+        lang("CoffeeScript", "jashkenas/coffeescript"),
+        lang_note("Scala", "scala/scala", "Scala 2"),
+        lang("Odin", "odin-lang/Odin"),
+        lang("Erlang", "erlang/otp"),
+        lang_note("GCC", "gcc-mirror/gcc", "C/C++"),
+        lang("Dart", "dart-lang/sdk"),
+        lang("Lean 4", "leanprover/lean4"),
+        lang("Clojure", "clojure/clojure"),
+        lang_note("Lua", "lua/lua", "mirror"),
+        lang("Reason", "reasonml/reason"),
+        lang("PureScript", "purescript/purescript"),
+        lang("Wren", "wren-lang/wren"),
+        lang("Elm", "elm/compiler"),
+        lang("ReScript", "rescript-lang/rescript"),
+        lang("Chez Scheme", "cisco/ChezScheme"),
+        lang("Haxe", "HaxeFoundation/haxe"),
+        lang("Unison", "unisonweb/unison"),
+        lang("OCaml", "ocaml/ocaml"),
+        lang("Roc", "roc-lang/roc"),
+        lang("Scala 3", "scala/scala3"),
+        lang("Luau", "luau-lang/luau"),
+        lang("Pony", "ponylang/ponyc"),
+        lang("C3", "c3lang/c3c"),
+        lang("Rocq", "rocq-prover/rocq"),
+        lang("Groovy", "apache/groovy"),
+        lang("Racket", "racket/racket"),
+        lang("Janet", "janet-lang/janet"),
+        lang("F#", "dotnet/fsharp"),
+        lang("Koka", "koka-lang/koka"),
+        lang("D", "dlang/dmd"),
+        lang_note("Haskell", "ghc/ghc", "GHC"),
+        lang("Idris 2", "idris-lang/Idris2"),
+        lang("Agda", "agda/agda"),
+        lang("Perl", "Perl/perl5"),
+        lang_note("R", "wch/r-source", "mirror"),
+    ]
+}
+
+/// Builds a single batched GitHub GraphQL query fetching `stargazerCount` and visibility flags
+/// for every valid `owner/repo` in `specs` (costs 1 GraphQL rate-limit point).
+pub fn build_language_stars_query(specs: [LanguageSpec]) -> str {
+    let out = std.text.with_capacity(specs.len() * 64 + 128)
+    out.push("fragment S on Repository { nameWithOwner stargazerCount isPrivate isFork isArchived isMirror } query {")
+    for j in 0..specs.len() {
+        let full = specs[j].repo
+        if !is_valid_repo(full) { continue }
+        let slash = full.find("/") ?? 0
+        let owner = full[0..slash]
+        let repo = full[(slash + 1)..full.len()]
+        out.push(" l$j: repository(owner:\"$owner\", name:\"$repo\") { ...S }")
+    }
+    out.push(" }")
+    out
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GqlLangStarRepo {
+    priv name_with_owner: Option<str>
+    priv stargazer_count: Option<u64>
+    priv is_private: Option<bool>
+    priv is_fork: Option<bool>
+    priv is_archived: Option<bool>
+    priv is_mirror: Option<bool>
+}
+
+@derive(std.Json)
+priv struct GqlLangStarResp {
+    priv data: Option<Map<str, Option<GqlLangStarRepo>>>
+    priv errors: Option<Vec<GqlError>>
+    priv message: Option<str>
+}
+
+priv fn find_cached_language(cached: [core.LanguageStar], spec: LanguageSpec) -> Option<core.LanguageStar> {
+    let want_repo = std.text.ascii_lower_str(spec.repo)
+    for c in cached {
+        if std.text.ascii_lower_str(c.repo) == want_repo {
+            return .Some(c.clone())
+        }
+    }
+    let want_name = std.text.ascii_lower_str(spec.name)
+    for c in cached {
+        if std.text.ascii_lower_str(c.name) == want_name {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+/// Parses the batched language-stars GraphQL response.
+///
+/// Private, forked, and `NOT_FOUND`/`FORBIDDEN` repositories are dropped immediately (never kept
+/// from `cached`). Per-alias transient nulls reuse the last-good cached entry for display while
+/// staying out of `fresh_counts` so stale counts never distort velocity.
+pub fn parse_language_stars_batch(
+    body: str,
+    specs: [LanguageSpec],
+    cached: [core.LanguageStar],
+) -> LanguageStarsOutcome {
+    let resp = std.json.decode<GqlLangStarResp>(body) catch {
+        e => return .Transient { reason: "invalid JSON: ${e.format()}" }
+    }
+    let .Some(data) = resp.data else {
+        let reason = match resp.message {
+            .Some(m) => if m.is_empty() { "missing data" } else { truncate_chars(m, 200) }
+            .None => "missing data"
+        }
+        return .Transient { reason }
+    }
+
+    let permanent_aliases: Set<str> = Set.new()
+    let transient_aliases: Set<str> = Set.new()
+    for err in resp.errors ?? [] {
+        if err.path is .Some(p) {
+            if p.root is .Some(alias) {
+                let kind = err.err_type ?? ""
+                if kind == "NOT_FOUND" || kind == "FORBIDDEN" {
+                    let _ = permanent_aliases.insert(alias.clone())
+                } else {
+                    let _ = transient_aliases.insert(alias.clone())
+                }
+            }
+        }
+    }
+
+    let core_low = std.text.ascii_lower_str(CORE_REPO)
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(core_low.clone())
+    let entries: Vec<core.LanguageStar> = Vec.with_capacity(specs.len())
+    let fresh_counts: Vec<core.LanguageStarCount> = Vec.with_capacity(specs.len())
+    let dropped: Vec<str> = []
+    let transient: Vec<str> = []
+
+    for j in 0..specs.len() {
+        let spec = specs[j]
+        let alias = "l$j"
+        let .Some(.Some(v)) = data.lookup(alias) else {
+            if permanent_aliases.contains(alias) && !transient_aliases.contains(alias) {
+                dropped.push(spec.repo.clone())
+            } else {
+                transient.push(spec.repo.clone())
+                if find_cached_language(cached, spec) is .Some(prev) {
+                    let low = std.text.ascii_lower_str(prev.repo)
+                    if is_valid_repo(prev.repo) && low != core_low && seen.insert(low) {
+                        entries.push(core.LanguageStar {
+                            name: spec.name.clone(),
+                            repo: prev.repo,
+                            stars: prev.stars,
+                            note: spec.note.clone(),
+                            archived: prev.archived,
+                            mirror: prev.mirror,
+                            milestone: spec.milestone,
+                        })
+                    }
+                }
+            }
+            continue
+        }
+        if v.is_private != .Some(false) || v.is_fork != .Some(false) {
+            dropped.push(spec.repo.clone())
+            continue
+        }
+        let .Some(stars) = v.stargazer_count else {
+            transient.push(spec.repo.clone())
+            continue
+        }
+        let canon = v.name_with_owner ?? ""
+        if !is_valid_repo(canon) {
+            dropped.push(spec.repo.clone())
+            continue
+        }
+        let low = std.text.ascii_lower_str(canon)
+        if low == core_low || !seen.insert(low) {
+            continue
+        }
+        entries.push(core.LanguageStar {
+            name: spec.name.clone(),
+            repo: canon.clone(),
+            stars,
+            note: spec.note.clone(),
+            archived: v.is_archived ?? false,
+            mirror: v.is_mirror ?? false,
+            milestone: spec.milestone,
+        })
+        fresh_counts.push(core.LanguageStarCount { repo: canon, stars })
+    }
+
+    if fresh_counts.is_empty() && !specs.is_empty() && dropped.is_empty() {
+        return .Transient { reason: "all ${specs.len()} language aliases returned null" }
+    }
+
+    entries.sort_by { a, b =>
+        let sc = Ord.cmp(b.stars, a.stars)
+        if !(sc is .Equal) { return sc }
+        let nc = std.text.cmp(std.text.ascii_lower_str(a.name), std.text.ascii_lower_str(b.name))
+        if !(nc is .Equal) { return nc }
+        std.text.cmp(std.text.ascii_lower_str(a.repo), std.text.ascii_lower_str(b.repo))
+    }
+    fresh_counts.sort_by { a, b =>
+        std.text.cmp(std.text.ascii_lower_str(a.repo), std.text.ascii_lower_str(b.repo))
+    }
+    .Ok { entries, fresh_counts, dropped, transient }
+}
+
+/// Converts `entries` into compact `{repo, stars}` records sorted by lowercase repository name.
+pub fn to_language_star_counts(entries: [core.LanguageStar]) -> Vec<core.LanguageStarCount> {
+    let out: Vec<core.LanguageStarCount> = Vec.with_capacity(entries.len())
+    for e in entries {
+        out.push(core.LanguageStarCount { repo: e.repo.clone(), stars: e.stars })
+    }
+    out.sort_by { a, b =>
+        std.text.cmp(std.text.ascii_lower_str(a.repo), std.text.ascii_lower_str(b.repo))
+    }
+    out
+}
+
+/// Appends `sample` to the rolling language-star history, retaining 1-hour UTC buckets for the
+/// last 50 hours and 6-hour UTC buckets back to 8 days (keeping the latest sample in each bucket).
+pub fn append_language_star_sample(
+    existing: [core.LanguageStarSample],
+    sample: core.LanguageStarSample,
+) -> Vec<core.LanguageStarSample> {
+    let all: Vec<(i64, core.LanguageStarSample)> = Vec.with_capacity(existing.len() + 1)
+    let now_ms: i64 = 0
+    for s in existing {
+        let ms = core.iso_to_epoch_ms(s.at)
+        if ms > 0 && !s.counts.is_empty() {
+            if ms > now_ms { now_ms = ms }
+            all.push((ms, s.clone()))
+        }
+    }
+    let sample_ms = core.iso_to_epoch_ms(sample.at)
+    if sample_ms > 0 && !sample.counts.is_empty() {
+        if sample_ms > now_ms { now_ms = sample_ms }
+        all.push((sample_ms, sample.clone()))
+    }
+    if all.is_empty() {
+        return []
+    }
+    all.sort_by { a, b => Ord.cmp(a.0, b.0) }
+
+    let cutoff = now_ms - LANG_HIST_KEEP_MS
+    let fine_start = now_ms - LANG_HIST_FINE_MS
+    let out: Vec<core.LanguageStarSample> = Vec.with_capacity(all.len())
+    let prev_key: (u8, i64) = (255, 0)
+    for item in all {
+        let ms = item.0
+        if ms < cutoff { continue }
+        let key: (u8, i64) = if ms >= fine_start {
+            (1, std.i64.div_floor(ms, LANG_BUCKET_FINE_MS))
+        } else {
+            (0, std.i64.div_floor(ms, LANG_BUCKET_COARSE_MS))
+        }
+        if !out.is_empty() && key == prev_key {
+            let last = out.len() - 1
+            out[last] = item.1.clone()
+        } else {
+            out.push(item.1.clone())
+            prev_key = key
+        }
+    }
+    out
+}
+
+/// Decodes `language_stars.json`.
+pub fn decode_language_stars_cache(bytes: [u8]) -> LanguageStarsCache fails { std.json.Bad } {
+    std.json.decode_bytes<LanguageStarsCache>(bytes)?
+}
+
+/// Encodes `language_stars.json` as compact JSON with a trailing newline.
+pub fn encode_language_stars_cache(cache: LanguageStarsCache) -> Vec<u8> {
+    encode_json_line(cache)
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PrevLangSnap {
+    @std.Json(omit_empty: true)
+    priv language_stars: Vec<core.LanguageStar> = []
+    @std.Json(omit_empty: true)
+    priv language_star_history: Vec<core.LanguageStarSample> = []
+}
+
+priv fn load_language_stars_cache(
+    cache_path: str,
+    latest_path: str,
+) -> LanguageStarsCache needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let exists = std.sys.Fs.exists(cache_path) catch { e => fail cli_io_err("stat", e) }
+    if exists {
+        let raw = std.sys.Fs.read(cache_path) catch { e => fail cli_io_err("read", e) }
+        match try decode_language_stars_cache(raw) {
+            .Ok(c) => return c
+            .Err(e) => log_msg("warn: ignoring invalid JSON in $cache_path: ${e.format()}")
+        }
+    }
+    // Seed from an existing `latest.json` if the cache directory was wiped.
+    let has_latest = std.sys.Fs.exists(latest_path) catch { e => fail cli_io_err("stat", e) }
+    if has_latest {
+        let raw = std.sys.Fs.read(latest_path) catch { e => fail cli_io_err("read", e) }
+        if (try std.json.decode_bytes<PrevLangSnap>(raw)) is .Ok(prev) {
+            return LanguageStarsCache {
+                entries: prev.language_stars,
+                history: prev.language_star_history,
+            }
+        }
+    }
+    LanguageStarsCache {}
+}
+
+priv fn eval_language_stars_output(
+    bo: std.sys.BytesOutput,
+    specs: [LanguageSpec],
+    cached: [core.LanguageStar],
+) -> LanguageStarsOutcome {
+    if bo.spawn is .Some(se) {
+        return .Transient { reason: se.kind.message() }
+    }
+    if bo.timed_out {
+        return .Transient { reason: "timeout" }
+    }
+    // `gh api graphql` exits non-zero when one repo in a batch is deleted/private while still
+    // emitting a valid `{"data": {...}, "errors": [...]}` payload on stdout.
+    let stdout = std.text.from_utf8_lossy(bo.stdout)
+    if stdout.trim().is_empty() {
+        let snippet = truncate_chars(std.text.from_utf8_lossy(bo.stderr).trim(), 200)
+        let reason = if snippet.is_empty() { "empty response (exit ${exit_code(bo.status)})" } else { snippet }
+        return .Transient { reason }
+    }
+    parse_language_stars_batch(stdout, specs, cached)
+}

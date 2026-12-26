@@ -39,6 +39,7 @@ pub struct App {
     pub limit: u64
     pub rendered: u64
     pub cursor_idx: u64
+    pub ladder_all: bool
     pub base: str
 }
 
@@ -210,6 +211,7 @@ priv fn tab_keys(app: App, id: str) -> Vec<str> {
     match id {
         "metric" => ["lines", "codeLines"]
         "mode" => ["owner", "kind"]
+        "ladder" => ["nearby", "all"]
         "group" => ["all", "community", "anomaly"]
         "charts" => {
             if initial_chart(app.data) == .Lines {
@@ -227,6 +229,7 @@ priv fn tab_panel(id: str) -> str {
         "metric" => "#headline"
         "mode" => "#composition"
         "charts" => "#graph"
+        "ladder" => "#ladder-panel"
         "group" => "#results"
         _ => ""
     }
@@ -374,6 +377,12 @@ priv fn choose_part(mut app: App, mut t: Tape, key: str) {
     op_scroll_if_offscreen(mut t, "#repositories", 260)
 }
 
+priv fn set_ladder(mut app: App, mut t: Tape, all: bool) {
+    app.ladder_all = all
+    activate(app, mut t, "ladder", if all { "all" } else { "nearby" })
+    op_toggle_class(mut t, "#ladder-panel", "is-all", all)
+}
+
 priv fn activate_tab_value(mut app: App, mut t: Tape, parent_id: str, value: str) -> bool {
     match parent_id {
         "metric" => {
@@ -393,6 +402,17 @@ priv fn activate_tab_value(mut app: App, mut t: Tape, parent_id: str, value: str
             app.chart = c
             refresh_chart(mut app, mut t)
             true
+        }
+        "ladder" => {
+            if value == "all" {
+                set_ladder(mut app, mut t, true)
+                true
+            } else if value == "nearby" {
+                set_ladder(mut app, mut t, false)
+                true
+            } else {
+                false
+            }
         }
         "group" => {
             let .Some(g) = parse_group(value) else { return false }
@@ -465,6 +485,7 @@ pub fn App.init(data_json: str, search: str, hash: str) -> (App, Tape) fails { s
         limit: INITIAL_LIMIT,
         rendered,
         cursor_idx,
+        ladder_all: false,
         base: "",
     }
     let t = Tape.new()
@@ -536,6 +557,22 @@ pub fn App.click(mut app: App, ev: ClickEvent) -> Tape {
         "more" => {
             app.limit = app.limit.saturating_add(PAGE_SIZE)
             refresh_rows(mut app, mut t, true)
+            return t
+        }
+        "ladder-expand-top" => {
+            set_ladder(mut app, mut t, true)
+            op_focus(mut t, "#ladder-all", FOCUS_PREVENT_SCROLL)
+            return t
+        }
+        "ladder-expand-bottom" => {
+            set_ladder(mut app, mut t, true)
+            op_focus(mut t, "#ladder-all", FOCUS_PREVENT_SCROLL)
+            return t
+        }
+        "ladder-collapse" => {
+            set_ladder(mut app, mut t, false)
+            op_focus(mut t, "#ladder-nearby", FOCUS_PREVENT_SCROLL)
+            op_scroll_if_offscreen(mut t, "#leaderboard", 120)
             return t
         }
         _ => { return t }

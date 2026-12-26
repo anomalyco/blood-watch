@@ -1,0 +1,1228 @@
+namespace core
+
+priv const SIX_HOURS_MS: i64 = 6 * 3_600_000
+priv const TWO_DAYS_MS: i64 = 2 * 86_400_000
+priv const THREE_DAYS_MS: i64 = 3 * 86_400_000
+priv const SEVEN_DAYS_MS: i64 = 7 * 86_400_000
+
+/// Number of rivals shown immediately above Blood in the compact `Nearby` view.
+pub const LADDER_NEAR_ABOVE: u64 = 6
+
+/// Number of recently passed rivals shown immediately below Blood in the compact `Nearby` view.
+pub const LADDER_NEAR_BELOW: u64 = 5
+
+priv const SPARK_BUCKETS: u64 = 28
+priv const ACCEL_DEADBAND_PCT: f64 = 3.0
+priv const RIVAL_ACCEL_MIN_ABS: f64 = 10.0
+priv const RIVAL_ACCEL_MIN_RATIO: f64 = 0.15
+priv const SAFE_F64_BOUND: f64 = 1_000_000_000_000_000.0
+
+/// Direction of star-velocity change comparing the latest 24h against the prior 24h.
+@derive(Copy, Eq, std.Show)
+pub enum Trend {
+    Accelerating
+    Steady
+    Decelerating
+}
+
+/// Rolling star velocity, day-over-day acceleration, and 6-hour sparkline buckets for Blood.
+pub struct StarPace {
+    pub rate_6h: Option<f64>
+    pub rate_24h: Option<f64>
+    pub rate_72h: Option<f64>
+    pub rate_7d: Option<f64>
+    pub prev_24h: Option<f64>
+    pub accel_day2: Option<f64>
+    pub accel_pct: Option<f64>
+    pub trend: Option<Trend>
+    pub vs_24h_pct: Option<f64>
+    pub spark_hr: Vec<f64>
+}
+
+/// One ranked row in the programming-language star leaderboard.
+pub struct LadderRow {
+    pub rank: u64
+    pub name: str
+    pub repo: str
+    pub stars: u64
+    pub note: str
+    pub is_self: bool
+    pub is_milestone: bool
+    pub is_nearby: bool
+    pub gap: i64
+    pub progress_pct: f64
+    pub rival_rate: Option<f64>
+    pub rival_accel: Option<f64>
+    pub rival_trend: Option<Trend>
+    pub net_rate: Option<f64>
+    pub eta_days: Option<f64>
+    pub eta_is_net: bool
+    pub outpaced: bool
+}
+
+/// Computed programming-language star leaderboard and Blood velocity summary.
+pub struct Ladder {
+    pub rows: Vec<LadderRow>
+    pub self_idx: u64
+    pub self_rank: u64
+    pub total: u64
+    pub hidden_above: u64
+    pub hidden_below: u64
+    pub has_rival_rates: bool
+    pub pace: StarPace
+    pub milestones: Vec<u64>
+}
+
+priv fn is_bounded_f64(x: f64) -> bool {
+    !std.f64.is_nan(x) && x > -SAFE_F64_BOUND && x < SAFE_F64_BOUND
+}
+
+priv fn round_to_i64(x: f64) -> i64 {
+    if !is_bounded_f64(x) { return 0 }
+    std.f64.round(x).to_i64()
+}
+
+priv fn round_to_u64(x: f64) -> u64 {
+    if !is_bounded_f64(x) || x <= 0.0 { return 0 }
+    std.f64.round(x).to_u64()
+}
+
+/// Combines an entry's curated note with dynamic `mirror` and `archived` flags without duplication.
+pub fn language_note(entry: LanguageStar) -> str {
+    let parts: Vec<str> = []
+    let base = match entry.note {
+        .Some(n) => n.trim().clone()
+        .None => ""
+    }
+    let base_low = std.text.ascii_lower_str(base)
+    if !base.is_empty() {
+        parts.push(base)
+    }
+    if entry.mirror && !base_low.contains("mirror") {
+        parts.push("mirror")
+    }
+    if entry.archived && !base_low.contains("archived") {
+        parts.push("archived")
+    }
+    std.text.join(parts, " · ")
+}
+
+/// Sorts `(epoch_ms, stars, priority)` samples ascending by time and keeps the highest-priority
+/// sample when timestamps collide, dropping non-positive or post-`end_ms` points.
+priv fn normalize_series(mut raw: Vec<(i64, u64, u8)>, end_ms: i64) -> Vec<(i64, u64)> {
+    raw.sort_by { a, b =>
+        let tc = Ord.cmp(a.0, b.0)
+        if tc is .Equal { Ord.cmp(a.2, b.2) } else { tc }
+    }
+    let out: Vec<(i64, u64)> = Vec.with_capacity(raw.len())
+    for p in raw {
+        if p.0 <= 0 || p.0 > end_ms { continue }
+        if !out.is_empty() && out[out.len() - 1].0 == p.0 {
+            let last = out.len() - 1
+            out[last] = (p.0, p.1)
+        } else {
+            out.push((p.0, p.1))
+        }
+    }
+    out
+}
+
+/// Linearly interpolates a cumulative star count at `target_ms` from a strictly ascending
+/// `(epoch_ms, stars)` series. Returns `.None` when `pts` is empty or `target_ms` precedes `pts[0]`.
+pub fn interp_stars(pts: [(i64, u64)], target_ms: i64) -> Option<f64> {
+    let n = pts.len()
+    if n == 0 || target_ms < pts[0].0 {
+        return .None
+    }
+    if target_ms >= pts[n - 1].0 {
+        return .Some(pts[n - 1].1.to_f64())
+    }
+    for i in 0..(n - 1) {
+        let t0 = pts[i].0
+        let t1 = pts[i + 1].0
+        if target_ms >= t0 && target_ms <= t1 && t1 > t0 {
+            let s0 = pts[i].1.to_f64()
+            let s1 = pts[i + 1].1.to_f64()
+            let frac = (target_ms - t0).to_f64() / (t1 - t0).to_f64()
+            return .Some(s0 + (s1 - s0) * frac)
+        }
+    }
+    .None
+}
+
+priv fn window_rate_per_day(pts: [(i64, u64)], from_ms: i64, to_ms: i64) -> Option<f64> {
+    if to_ms <= from_ms { return .None }
+    let .Some(s0) = interp_stars(pts, from_ms) else { return .None }
+    let .Some(s1) = interp_stars(pts, to_ms) else { return .None }
+    let rate = (s1 - s0) * ONE_DAY_MS.to_f64() / (to_ms - from_ms).to_f64()
+    if is_bounded_f64(rate) { .Some(rate) } else { .None }
+}
+
+/// Computes rolling star rates, day-over-day acceleration, and up to 28 6-hour velocity buckets
+/// (in stars/hour) from a strictly ascending `(epoch_ms, stars)` series ending at `end_ms`.
+pub fn compute_star_pace(pts: [(i64, u64)], end_ms: i64) -> StarPace {
+    let rate_6h = window_rate_per_day(pts, end_ms - SIX_HOURS_MS, end_ms)
+    let rate_24h = window_rate_per_day(pts, end_ms - ONE_DAY_MS, end_ms)
+    let rate_72h = window_rate_per_day(pts, end_ms - THREE_DAYS_MS, end_ms)
+    let rate_7d = window_rate_per_day(pts, end_ms - SEVEN_DAYS_MS, end_ms)
+    let prev_24h = window_rate_per_day(pts, end_ms - TWO_DAYS_MS, end_ms - ONE_DAY_MS)
+
+    let accel_day2: Option<f64> = .None
+    let accel_pct: Option<f64> = .None
+    let trend: Option<Trend> = .None
+    if rate_24h is .Some(cur) && prev_24h is .Some(prev) {
+        let delta = cur - prev
+        if is_bounded_f64(delta) {
+            accel_day2 = .Some(delta)
+            if prev > 0.0 {
+                let p = delta / prev * 100.0
+                if is_bounded_f64(p) {
+                    accel_pct = .Some(p)
+                    trend = if p >= ACCEL_DEADBAND_PCT {
+                        .Some(.Accelerating)
+                    } else if p <= -ACCEL_DEADBAND_PCT {
+                        .Some(.Decelerating)
+                    } else {
+                        .Some(.Steady)
+                    }
+                }
+            } else if delta > 0.0 {
+                trend = .Some(.Accelerating)
+            } else if delta < 0.0 {
+                trend = .Some(.Decelerating)
+            } else {
+                trend = .Some(.Steady)
+            }
+        }
+    }
+
+    let vs_24h_pct: Option<f64> = .None
+    if rate_6h is .Some(r6) && rate_24h is .Some(r24) && r24 > 0.0 {
+        let p = (r6 - r24) / r24 * 100.0
+        if is_bounded_f64(p) {
+            vs_24h_pct = .Some(p)
+        }
+    }
+
+    let spark_hr: Vec<f64> = Vec.with_capacity(SPARK_BUCKETS)
+    for step in 0..SPARK_BUCKETS {
+        let k = (SPARK_BUCKETS - step).to_i64()
+        let from_ms = end_ms - k * SIX_HOURS_MS
+        let to_ms = from_ms + SIX_HOURS_MS
+        if window_rate_per_day(pts, from_ms, to_ms) is .Some(r_day) {
+            spark_hr.push(r_day / 24.0)
+        }
+    }
+
+    StarPace {
+        rate_6h,
+        rate_24h,
+        rate_72h,
+        rate_7d,
+        prev_24h,
+        accel_day2,
+        accel_pct,
+        trend,
+        vs_24h_pct,
+        spark_hr,
+    }
+}
+
+priv fn build_core_series(s: Snapshot, hist: HistoryFile, end_ms: i64) -> Vec<(i64, u64)> {
+    let cap = s.star_history.len() + hist.points.len() + s.language_star_history.len() + 1
+    let raw: Vec<(i64, u64, u8)> = Vec.with_capacity(cap)
+    for p in s.star_history {
+        raw.push((iso_to_epoch_ms(p.at), p.stars, 0))
+    }
+    for hp in hist.points {
+        let ms = iso_to_epoch_ms(if hp.captured_at.is_empty() { hp.date } else { hp.captured_at })
+        raw.push((ms, hp.core_stars, 1))
+    }
+    for ls in s.language_star_history {
+        raw.push((iso_to_epoch_ms(ls.at), ls.core_stars, 2))
+    }
+    raw.push((end_ms, s.core.stars, 3))
+    normalize_series(mut raw, end_ms)
+}
+
+priv fn build_rival_series_map(s: Snapshot, hist: HistoryFile, end_ms: i64) -> Map<str, Vec<(i64, u64)>> {
+    let earliest_sample: i64 = std.i64.MAX
+    let has_samples = false
+    for ls in s.language_star_history {
+        let ms = iso_to_epoch_ms(ls.at)
+        if ms > 0 && ms <= end_ms {
+            has_samples = true
+            if ms < earliest_sample { earliest_sample = ms }
+        }
+    }
+
+    let buckets: Map<str, Vec<(i64, u64, u8)>> = Map.with_capacity(s.language_stars.len())
+    // Daily history points fill in dates before the rolling fresh-sample window (or act as the
+    // sole history source when a snapshot carries no `languageStarHistory`).
+    for hp in hist.points {
+        if hp.language_stars.is_empty() { continue }
+        let ms = iso_to_epoch_ms(if hp.captured_at.is_empty() { hp.date } else { hp.captured_at })
+        if ms <= 0 || ms > end_ms { continue }
+        if has_samples && ms >= earliest_sample { continue }
+        for c in hp.language_stars {
+            let key = std.text.ascii_lower_str(c.repo)
+            let list = buckets.lookup(key) ?? []
+            list.push((ms, c.stars, 0))
+            buckets.insert(key, list)
+        }
+    }
+    for ls in s.language_star_history {
+        let ms = iso_to_epoch_ms(ls.at)
+        if ms <= 0 || ms > end_ms { continue }
+        for c in ls.counts {
+            let key = std.text.ascii_lower_str(c.repo)
+            let list = buckets.lookup(key) ?? []
+            list.push((ms, c.stars, 1))
+            buckets.insert(key, list)
+        }
+    }
+    if !has_samples {
+        for entry in s.language_stars {
+            let key = std.text.ascii_lower_str(entry.repo)
+            if buckets.lookup(key) is .Some(list) {
+                list.push((end_ms, entry.stars, 2))
+                buckets.insert(key, list)
+            }
+        }
+    }
+
+    let out: Map<str, Vec<(i64, u64)>> = Map.with_capacity(buckets.len())
+    let ks = buckets.keys()
+    for k in ks {
+        if buckets.lookup(k) is .Some(raw) {
+            out.insert(k.clone(), normalize_series(mut raw, end_ms))
+        }
+    }
+    out
+}
+
+priv fn compute_rival_pace(pts: [(i64, u64)], end_ms: i64) -> (Option<f64>, Option<f64>, Option<Trend>) {
+    if pts.len() < 2 {
+        return (.None, .None, .None)
+    }
+    let r_start = pts[0].0
+    let r_end = pts[pts.len() - 1].0
+    // Ignore stale series whose newest fresh sample is more than 24h behind the snapshot.
+    if end_ms - r_end > ONE_DAY_MS {
+        return (.None, .None, .None)
+    }
+    let span = r_end - r_start
+    if span < SIX_HOURS_MS {
+        return (.None, .None, .None)
+    }
+    let rate = if span >= ONE_DAY_MS {
+        window_rate_per_day(pts, r_end - ONE_DAY_MS, r_end)
+    } else {
+        window_rate_per_day(pts, r_start, r_end)
+    }
+    let .Some(cur) = rate else { return (.None, .None, .None) }
+    if span < TWO_DAYS_MS {
+        return (.Some(cur), .None, .None)
+    }
+    let .Some(prev) = window_rate_per_day(pts, r_end - TWO_DAYS_MS, r_end - ONE_DAY_MS) else {
+        return (.Some(cur), .None, .None)
+    }
+    let delta = cur - prev
+    if !is_bounded_f64(delta) {
+        return (.Some(cur), .None, .None)
+    }
+    let abs_d = std.f64.abs(delta)
+    let meaningful = if abs_d < RIVAL_ACCEL_MIN_ABS {
+        false
+    } else if prev > 0.0 {
+        abs_d / prev >= RIVAL_ACCEL_MIN_RATIO
+    } else {
+        true
+    }
+    let trend: Trend = if !meaningful {
+        .Steady
+    } else if delta > 0.0 {
+        .Accelerating
+    } else {
+        .Decelerating
+    }
+    (.Some(cur), .Some(delta), .Some(trend))
+}
+
+priv struct RawLadderItem {
+    name: str
+    repo: str
+    stars: u64
+    note: str
+    is_self: bool
+    is_milestone: bool
+}
+
+/// Builds the ranked programming-language star leaderboard and velocity metrics for `s` and `hist`.
+///
+/// `s.core` is always injected as Blood (single source of truth for its star count); any duplicate
+/// of `s.core.name` inside `s.language_stars` is ignored.
+pub fn compute_ladder(s: Snapshot, hist: HistoryFile) -> Ladder {
+    let end_ms = iso_to_epoch_ms(s.captured_at)
+    let core_pts = if end_ms > 0 { build_core_series(s, hist, end_ms) } else { [] }
+    let pace = if end_ms > 0 {
+        compute_star_pace(core_pts.view_of(), end_ms)
+    } else {
+        StarPace {
+            rate_6h: .None,
+            rate_24h: .None,
+            rate_72h: .None,
+            rate_7d: .None,
+            prev_24h: .None,
+            accel_day2: .None,
+            accel_pct: .None,
+            trend: .None,
+            vs_24h_pct: .None,
+            spark_hr: [],
+        }
+    }
+    let rival_map = if end_ms > 0 { build_rival_series_map(s, hist, end_ms) } else { Map.new() }
+
+    let core_low = std.text.ascii_lower_str(s.core.name)
+    let blood_stars = s.core.stars
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(core_low.clone())
+
+    let items: Vec<RawLadderItem> = Vec.with_capacity(s.language_stars.len() + 1)
+    items.push(RawLadderItem {
+        name: "Blood",
+        repo: s.core.name.clone(),
+        stars: blood_stars,
+        note: "",
+        is_self: true,
+        is_milestone: false,
+    })
+    for entry in s.language_stars {
+        let low = std.text.ascii_lower_str(entry.repo)
+        if low == core_low || !seen.insert(low) { continue }
+        items.push(RawLadderItem {
+            name: entry.name.clone(),
+            repo: entry.repo.clone(),
+            stars: entry.stars,
+            note: language_note(entry),
+            is_self: false,
+            is_milestone: entry.milestone,
+        })
+    }
+
+    // Sort stars descending; on ties place rivals ahead of Blood until Blood strictly passes them.
+    items.sort_by { a, b =>
+        let sc = Ord.cmp(b.stars, a.stars)
+        if !(sc is .Equal) { return sc }
+        if a.is_self != b.is_self {
+            return if a.is_self { .Greater } else { .Less }
+        }
+        let nc = std.text.cmp(std.text.ascii_lower_str(a.name), std.text.ascii_lower_str(b.name))
+        if !(nc is .Equal) { return nc }
+        std.text.cmp(std.text.ascii_lower_str(a.repo), std.text.ascii_lower_str(b.repo))
+    }
+
+    let total = items.len()
+    let self_idx: u64 = 0
+    for i in 0..total {
+        if items[i].is_self {
+            self_idx = i
+            break
+        }
+    }
+    let win_start = self_idx.saturating_sub(LADDER_NEAR_ABOVE)
+    let win_end = std.num.min(total, self_idx + LADDER_NEAR_BELOW + 1)
+    let hidden_above = win_start
+    let hidden_below = total - win_end
+
+    let rows: Vec<LadderRow> = Vec.with_capacity(total)
+    let milestones: Vec<u64> = []
+    let has_rival_rates = false
+    let cur_rank: u64 = 1
+    for i in 0..total {
+        let it = items[i]
+        if i > 0 && it.stars < items[i - 1].stars {
+            cur_rank = i + 1
+        }
+        let gap = diff_i64(it.stars, blood_stars)
+        let raw_pct = if it.is_self {
+            100.0
+        } else if it.stars >= blood_stars {
+            if it.stars == 0 { 100.0 } else { 100.0 * blood_stars.to_f64() / it.stars.to_f64() }
+        } else if blood_stars == 0 {
+            0.0
+        } else {
+            100.0 * it.stars.to_f64() / blood_stars.to_f64()
+        }
+        let progress_pct = if raw_pct < 0.0 { 0.0 } else if raw_pct > 100.0 { 100.0 } else { raw_pct }
+
+        let (rival_rate, rival_accel, rival_trend): (Option<f64>, Option<f64>, Option<Trend>) = if it.is_self {
+            (.None, .None, .None)
+        } else if rival_map.lookup(std.text.ascii_lower_str(it.repo)) is .Some(rpts) {
+            compute_rival_pace(rpts.view_of(), end_ms)
+        } else {
+            (.None, .None, .None)
+        }
+        if rival_rate.is_some() {
+            has_rival_rates = true
+        }
+
+        let net_rate: Option<f64> = .None
+        let eta_days: Option<f64> = .None
+        let eta_is_net = false
+        let outpaced = false
+        if !it.is_self && gap > 0 && pace.rate_24h is .Some(b_rate) {
+            let need = gap.to_f64()
+            if rival_rate is .Some(rv) {
+                let net = b_rate - rv
+                if is_bounded_f64(net) {
+                    net_rate = .Some(net)
+                    eta_is_net = true
+                    if net > 0.0 {
+                        let d = need / net
+                        if is_bounded_f64(d) { eta_days = .Some(d) }
+                    } else {
+                        outpaced = true
+                    }
+                }
+            } else if b_rate > 0.0 {
+                let d = need / b_rate
+                if is_bounded_f64(d) { eta_days = .Some(d) }
+            }
+        }
+
+        if it.is_milestone && !it.is_self {
+            milestones.push(i)
+        }
+        rows.push(LadderRow {
+            rank: cur_rank,
+            name: it.name.clone(),
+            repo: it.repo.clone(),
+            stars: it.stars,
+            note: it.note.clone(),
+            is_self: it.is_self,
+            is_milestone: it.is_milestone,
+            is_nearby: i >= win_start && i < win_end,
+            gap,
+            progress_pct,
+            rival_rate,
+            rival_accel,
+            rival_trend,
+            net_rate,
+            eta_days,
+            eta_is_net,
+            outpaced,
+        })
+    }
+
+    // Order headline milestones nearest-first (ascending by stars, e.g. Rattle -> Zig -> Go).
+    milestones.sort_by { a, b =>
+        let sc = Ord.cmp(rows[a].stars, rows[b].stars)
+        if sc is .Equal { Ord.cmp(a, b) } else { sc }
+    }
+
+    let self_rank = rows[self_idx].rank
+    Ladder {
+        rows,
+        self_idx,
+        self_rank,
+        total,
+        hidden_above,
+        hidden_below,
+        has_rival_rates,
+        pace,
+        milestones,
+    }
+}
+
+/// Formats an estimated time-to-catch in days as a compact label (e.g. `"~8h"`, `"~1.5d"`, `"~16d"`, `"~2.1mo"`).
+pub fn fmt_eta(days: f64) -> str {
+    if !is_bounded_f64(days) || days <= 0.0 {
+        return "—"
+    }
+    let hours = days * 24.0
+    if hours < 1.0 {
+        return "<1h"
+    }
+    if hours < 23.5 {
+        return "~${round_to_u64(hours)}h"
+    }
+    if days < 9.95 {
+        return "~${fmt_fixed(days, 1)}d"
+    }
+    if days < 59.5 {
+        return "~${round_to_u64(days)}d"
+    }
+    let months = days / 30.4375
+    if months < 11.95 {
+        return "~${fmt_trimmed(months, 1)}mo"
+    }
+    let years = days / 365.25
+    if years < 9.95 {
+        return "~${fmt_trimmed(years, 1)}y"
+    }
+    ">10y"
+}
+
+priv fn fmt_rate_day(rate: f64) -> str {
+    let n = round_to_i64(rate)
+    if n < 0 { "−${fmt_u64(std.i64.unsigned_abs(n))}/d" } else { "${fmt_u64(n.to_u64())}/d" }
+}
+
+priv fn fmt_signed_rate_day(rate: f64) -> str {
+    "${delta_i64(round_to_i64(rate))}/d"
+}
+
+priv fn fmt_rate_hr(rate_per_day: f64) -> str {
+    if !is_bounded_f64(rate_per_day) { return "0/hr" }
+    let hr = rate_per_day / 24.0
+    let abs_hr = std.f64.abs(hr)
+    let sign = if hr < -0.05 { "−" } else { "" }
+    if abs_hr >= 1_000.0 {
+        "$sign${fmt_u64(round_to_u64(abs_hr))}/hr"
+    } else {
+        "$sign${fmt_fixed(abs_hr, 1)}/hr"
+    }
+}
+
+priv fn fmt_signed_pct(p: f64, digits: u64) -> str {
+    if !is_bounded_f64(p) { return "0%" }
+    let mag = fmt_fixed(std.f64.abs(p), digits)
+    let is_zero = for i in 0..mag.len() {
+        let b = mag.byte(i)
+        if b != '0' && b != '.' {
+            break false
+        }
+    } else {
+        true
+    }
+    if is_zero {
+        "$mag%"
+    } else if p < 0.0 {
+        "−$mag%"
+    } else {
+        "+$mag%"
+    }
+}
+
+priv fn trend_icon(tr: Trend) -> Node {
+    let (shaft, head) = match tr {
+        .Accelerating => ("M2 8 8 2", "M4 2H8V6")
+        .Steady => ("M1.5 5H8.5", "M6 2.5 8.5 5 6 7.5")
+        .Decelerating => ("M2 2 8 8", "M8 4V8H4")
+    }
+    h("svg", [
+        attr("class", "ld-trend-ico"),
+        attr("width", "10"),
+        attr("height", "10"),
+        attr("viewBox", "0 0 10 10"),
+        attr("fill", "none"),
+        attr("stroke", "currentColor"),
+        attr("stroke-width", "1.5"),
+        attr("stroke-linecap", "square"),
+        attr("stroke-linejoin", "miter"),
+        attr("aria-hidden", "true"),
+    ], [
+        el(h("path", [attr("d", shaft)], [])),
+        el(h("path", [attr("d", head)], [])),
+    ])
+}
+
+priv fn progress_bar(pct_val: f64, secondary: bool, tip: str) -> Node {
+    let cls = if secondary { "track ash" } else { "track" }
+    let children: Vec<Child> = if pct_val > 0.0 {
+        [el(h("span", [attr("class", "print"), attr("style", "width:${fmt_fixed(pct_val, 2)}%")], []))]
+    } else {
+        []
+    }
+    let attrs: Vec<Attr> = [attr("class", cls), attr("aria-hidden", "true")]
+    if !tip.is_empty() {
+        attrs.push(attr("title", tip))
+    }
+    h("span", move attrs, move children)
+}
+
+priv fn sparkline_node(pace: StarPace) -> Option<Node> {
+    let n = pace.spark_hr.len()
+    if n < 3 { return .None }
+    let w = 184.0
+    let h_px = 40.0
+    let pad_x = 3.0
+    let pad_top = 4.0
+    let pad_bot = 3.0
+    let inner_w = w - 2.0 * pad_x
+    let inner_h = h_px - pad_top - pad_bot
+
+    let peak = 0.0
+    let low = pace.spark_hr[0]
+    for v in pace.spark_hr {
+        let clamped = if v < 0.0 { 0.0 } else { v }
+        if clamped > peak { peak = clamped }
+        if v < low { low = v }
+    }
+    let ceil_v = if peak <= 0.0 { 1.0 } else { peak }
+
+    let line = std.text.with_capacity(n * 14)
+    let last_x = pad_x
+    let last_y = pad_top + inner_h
+    for i in 0..n {
+        let v = if pace.spark_hr[i] < 0.0 { 0.0 } else { pace.spark_hr[i] }
+        let x = pad_x + inner_w * i.to_f64() / (n - 1).to_f64()
+        let y = pad_top + inner_h * (1.0 - v / ceil_v)
+        line.push(if i == 0 { "M" } else { "L" })
+        line.push(fmt_fixed(x, 1))
+        std.text.push_byte(mut line, ' ')
+        line.push(fmt_fixed(y, 1))
+        last_x = x
+        last_y = y
+    }
+    let base_y = fmt_fixed(pad_top + inner_h, 1)
+    let first_x = fmt_fixed(pad_x, 1)
+    let end_x = fmt_fixed(last_x, 1)
+    let end_y = fmt_fixed(last_y, 1)
+    let area = "${line}L$end_x ${base_y}L$first_x ${base_y}Z"
+
+    let svg_children: Vec<Child> = [
+        el(h("line", [
+            attr("class", "ld-spark-base"),
+            attr("x1", first_x),
+            attr("y1", base_y),
+            attr("x2", end_x),
+            attr("y2", base_y),
+        ], [])),
+    ]
+    if pace.rate_24h is .Some(r24) && r24 > 0.0 {
+        let avg_hr = r24 / 24.0
+        if avg_hr <= ceil_v {
+            let ay = fmt_fixed(pad_top + inner_h * (1.0 - avg_hr / ceil_v), 1)
+            svg_children.push(el(h("line", [
+                attr("class", "ld-spark-avg"),
+                attr("x1", first_x),
+                attr("y1", ay),
+                attr("x2", end_x),
+                attr("y2", ay),
+            ], [])))
+        }
+    }
+    svg_children.push(el(h("path", [attr("class", "ld-spark-fill"), attr("d", area)], [])))
+    svg_children.push(el(h("path", [
+        attr("class", "ld-spark-line"),
+        attr("d", line),
+        attr("fill", "none"),
+        attr("stroke-linejoin", "round"),
+    ], [])))
+    svg_children.push(el(h("circle", [
+        attr("class", "ld-spark-dot"),
+        attr("cx", end_x),
+        attr("cy", end_y),
+        attr("r", "2.6"),
+    ], [])))
+
+    let span_h = n * 6
+    let span_label = if span_h >= 168 { "7d" } else if span_h % 24 == 0 { "${span_h / 24}d" } else { "${span_h}h" }
+    let latest_hr = pace.spark_hr[n - 1]
+    let peak_s = fmt_fixed(peak, 0)
+    let low_s = fmt_fixed(if low < 0.0 { 0.0 } else { low }, 0)
+    let cur_s = fmt_fixed(latest_hr, 1)
+    let desc = "Star velocity over the last $span_label in 6-hour buckets: $low_s to $peak_s stars/hr, latest $cur_s/hr."
+
+    .Some(h("div", [attr("class", "ld-spark"), attr("title", desc)], [
+        el(h("svg", [
+            attr("viewBox", "0 0 184 40"),
+            attr("width", "184"),
+            attr("height", "40"),
+            attr("role", "img"),
+            attr("aria-label", desc),
+        ], move svg_children)),
+        el_cls("div", "ld-spark-cap", [
+            el_plain("span", "$span_label · stars/hr"),
+            el_plain("span", "peak $peak_s/hr"),
+        ]),
+    ]))
+}
+
+priv fn pace_cell(label: str, rate_day: f64, badge: str, tip: str) -> Child {
+    let sub: Vec<Child> = [txt(fmt_rate_hr(rate_day))]
+    if !badge.is_empty() {
+        sub.push(txt(" "))
+        sub.push(el_txt("span", "ld-win-delta", badge))
+    }
+    let attrs: Vec<Attr> = [attr("class", "ld-win")]
+    if !tip.is_empty() {
+        attrs.push(attr("title", tip))
+    }
+    el(h("div", move attrs, [
+        el_txt("dt", "ld-win-k", label),
+        el_txt("dd", "ld-win-v", fmt_rate_day(rate_day)),
+        el_cls("dd", "ld-win-s", move sub),
+    ]))
+}
+
+priv fn pace_strip(pace: StarPace) -> Option<Node> {
+    if pace.rate_6h.is_none() && pace.rate_24h.is_none() {
+        return .None
+    }
+    let head: Vec<Child> = []
+    if pace.rate_24h is .Some(r24) {
+        let n24 = round_to_i64(r24)
+        let r_txt = if n24 < 0 {
+            "−${fmt_u64(std.i64.unsigned_abs(n24))} stars/day"
+        } else {
+            "${fmt_u64(n24.to_u64())} stars/day"
+        }
+        head.push(el_txt("span", "ld-pace-main", r_txt))
+        head.push(el_txt("span", "ld-pace-hr", fmt_rate_hr(r24)))
+    } else if pace.rate_6h is .Some(r6) {
+        head.push(el_txt("span", "ld-pace-main", "${fmt_rate_day(r6)} (6h pace)"))
+        head.push(el_txt("span", "ld-pace-hr", fmt_rate_hr(r6)))
+    }
+
+    if pace.trend is .Some(tr) && pace.accel_day2 is .Some(d2) {
+        let (word, cls) = match tr {
+            .Accelerating => ("accelerating", "ld-accel is-up")
+            .Steady => ("steady", "ld-accel is-flat")
+            .Decelerating => ("decelerating", "ld-accel is-down")
+        }
+        let d2_txt = "${delta_i64(round_to_i64(d2))}/day²"
+        let detail = match pace.accel_pct {
+            .Some(p) => "${fmt_signed_pct(p, 1)} ($d2_txt)"
+            .None => d2_txt
+        }
+        let tip = match (pace.rate_24h, pace.prev_24h) {
+            (.Some(cur), .Some(prev)) => "Last 24h (${fmt_rate_day(cur)}) vs prior 24h (${fmt_rate_day(prev)})"
+            _ => "Last 24h vs prior 24h"
+        }
+        head.push(el(h("span", [attr("class", cls), attr("title", tip)], [
+            el(trend_icon(tr)),
+            txt("$word $detail"),
+        ])))
+    }
+
+    let wins: Vec<Child> = []
+    if pace.rate_6h is .Some(r6) {
+        let badge = match pace.vs_24h_pct {
+            .Some(p) => fmt_signed_pct(p, 0)
+            .None => ""
+        }
+        let tip = if badge.is_empty() { "Rolling 6-hour pace" } else { "Rolling 6-hour pace ($badge vs 24h)" }
+        wins.push(pace_cell("6h", r6, badge, tip))
+    }
+    if pace.rate_24h is .Some(r24) {
+        wins.push(pace_cell("24h", r24, "", "Rolling 24-hour pace (used for ETAs)"))
+    }
+    if pace.rate_72h is .Some(r72) {
+        wins.push(pace_cell("72h", r72, "", "Rolling 72-hour pace"))
+    }
+    if pace.rate_7d is .Some(r7d) {
+        wins.push(pace_cell("7d", r7d, "", "Rolling 7-day pace"))
+    }
+
+    let left = h("div", [attr("class", "ld-pace-left")], [
+        el_cls("div", "ld-pace-head", move head),
+        el_cls("dl", "ld-wins", move wins),
+    ])
+    let children: Vec<Child> = [el(move left)]
+    if sparkline_node(pace) is .Some(sp) {
+        children.push(el(move sp))
+    }
+    .Some(h("div", [attr("class", "ld-pace")], move children))
+}
+
+priv fn eta_text(r: LadderRow) -> str {
+    if r.is_self { return "—" }
+    if r.gap < 0 { return "passed" }
+    if r.gap == 0 { return "tied" }
+    if r.outpaced { return "outpaced" }
+    match r.eta_days {
+        .Some(d) => fmt_eta(d)
+        .None => "—"
+    }
+}
+
+priv fn eta_tooltip(r: LadderRow, blood_rate: Option<f64>) -> str {
+    if r.is_self || r.gap <= 0 { return "" }
+    if r.outpaced {
+        if r.rival_rate is .Some(rv) && r.net_rate is .Some(net) {
+            return "${r.name} is growing faster (${fmt_signed_rate_day(rv)}, net ${fmt_signed_rate_day(net)})"
+        }
+        return "${r.name} is growing faster than Blood"
+    }
+    if r.eta_is_net {
+        if r.rival_rate is .Some(rv) && r.net_rate is .Some(net) {
+            return "At net ${fmt_signed_rate_day(net)} (Blood minus ${r.name}'s ${fmt_signed_rate_day(rv)})"
+        }
+    }
+    if blood_rate is .Some(b) && b > 0.0 {
+        return "At Blood's 24h pace (${fmt_rate_day(b)}); rival rate pending"
+    }
+    ""
+}
+
+priv fn rival_pace_tooltip(r: LadderRow) -> str {
+    let .Some(rv) = r.rival_rate else { return "Waiting for 6h of snapshots" }
+    let base = "${r.name}: ${fmt_signed_rate_day(rv)}"
+    if r.rival_accel is .Some(d2) {
+        let dir = match r.rival_trend {
+            .Some(.Accelerating) => "accelerating"
+            .Some(.Decelerating) => "decelerating"
+            _ => "steady"
+        }
+        "$base ($dir, ${delta_i64(round_to_i64(d2))}/day² vs prior 24h)"
+    } else {
+        base
+    }
+}
+
+priv fn milestone_card(r: LadderRow, blood_stars: u64, blood_rate: Option<f64>) -> Child {
+    let passed = r.gap < 0
+    let cls = if passed { "ld-ms is-passed" } else { "ld-ms" }
+    let link_attrs: Vec<Attr> = [attr("href", "https://github.com/${r.repo}"), attr("title", r.repo)]
+    push_external(mut link_attrs)
+
+    let gap_txt = if r.gap > 0 {
+        "+${fmt_u64(r.gap.to_u64())} to go"
+    } else if r.gap == 0 {
+        "tied"
+    } else {
+        "+${fmt_u64(std.i64.unsigned_abs(r.gap))} ahead"
+    }
+    let bar_pct = if passed { 100.0 } else { r.progress_pct }
+    let pct_txt = if passed { "100%" } else { "${fmt_fixed(r.progress_pct, 1)}%" }
+    let bar_tip = if passed {
+        "Passed ${r.name} (${fmt_u64(blood_stars)} vs ${fmt_u64(r.stars)})"
+    } else {
+        "Blood is $pct_txt of ${r.name} (${fmt_u64(blood_stars)} / ${fmt_u64(r.stars)})"
+    }
+
+    let eta_attrs: Vec<Attr> = [attr("class", if passed { "ld-ms-eta is-passed" } else if r.outpaced { "ld-ms-eta is-out" } else { "ld-ms-eta" })]
+    let etip = eta_tooltip(r, blood_rate)
+    if !etip.is_empty() {
+        eta_attrs.push(attr("title", etip))
+    }
+
+    let sub_parts: Vec<Child> = [txt("${fmt_u64(r.stars)} stars")]
+    if r.rival_rate is .Some(rv) {
+        sub_parts.push(txt(" · ${fmt_signed_rate_day(rv)}"))
+        if r.rival_trend is .Some(tr) && tr != .Steady {
+            sub_parts.push(txt(" "))
+            sub_parts.push(el(trend_icon(tr)))
+        }
+        if !r.note.is_empty() {
+            sub_parts.push(txt(" · ${r.note}"))
+        }
+    } else if !r.note.is_empty() {
+        sub_parts.push(txt(" · ${r.note}"))
+    } else {
+        sub_parts.push(txt(" · ${r.repo}"))
+    }
+
+    el(h("div", [attr("class", cls)], [
+        el_cls("div", "ld-ms-top", [
+            el_cls("span", "ld-ms-name", [
+                el_txt("span", "ld-ms-rank", "#${r.rank}"),
+                el(h("a", move link_attrs, [txt(r.name), txt(" "), el(arrow_icon())])),
+            ]),
+            el(h("span", move eta_attrs, [txt(eta_text(r))])),
+        ]),
+        el_cls("div", "ld-ms-mid", [
+            el_txt("span", "ld-ms-gap", gap_txt),
+            el_txt("span", "ld-ms-pct", pct_txt),
+        ]),
+        el(progress_bar(bar_pct, false, bar_tip)),
+        el(h("div", [attr("class", "ld-ms-sub"), attr("title", if r.rival_rate.is_some() { rival_pace_tooltip(r) } else if !r.note.is_empty() { "${r.repo} (${r.note})" } else { r.repo.clone() })], move sub_parts)),
+    ]))
+}
+
+priv fn ladder_row_node(r: LadderRow, blood_stars: u64, blood_rate: Option<f64>, show_pace: bool) -> Child {
+    let cls = "ld-row"
+    if r.is_self {
+        cls.push(" is-self")
+    } else if r.gap < 0 {
+        cls.push(" is-passed")
+    }
+    if r.is_milestone && !r.is_self {
+        cls.push(" is-milestone")
+    }
+    if !r.is_nearby {
+        cls.push(" is-far")
+    }
+
+    let link_attrs: Vec<Attr> = [attr("href", "https://github.com/${r.repo}"), attr("title", r.repo)]
+    push_external(mut link_attrs)
+    let lang_children: Vec<Child> = [
+        el(h("a", move link_attrs, [
+            el_txt("span", "ld-title", r.name),
+            el(arrow_icon()),
+        ])),
+    ]
+    if r.is_self {
+        lang_children.push(el_txt("span", "ld-tag is-self", r.repo))
+    } else {
+        if r.is_milestone {
+            lang_children.push(el_txt("span", "ld-tag is-target", "target"))
+        }
+        if !r.note.is_empty() {
+            lang_children.push(el_txt("span", "ld-tag", r.note))
+        }
+    }
+
+    let pct_s = "${fmt_fixed(r.progress_pct, 1)}%"
+    let bar_tip = if r.is_self {
+        "Blood: ${fmt_u64(blood_stars)} stars"
+    } else if r.gap >= 0 {
+        "Blood is $pct_s of ${r.name} (${fmt_u64(blood_stars)} / ${fmt_u64(r.stars)})"
+    } else {
+        "${r.name} is $pct_s of Blood (${fmt_u64(r.stars)} / ${fmt_u64(blood_stars)})"
+    }
+
+    let gap_children: Vec<Child> = if r.is_self {
+        [txt("—")]
+    } else if r.gap > 0 {
+        [txt("+${fmt_u64(r.gap.to_u64())}"), el_txt("span", "ld-togo", " to go")]
+    } else if r.gap == 0 {
+        [txt("tied")]
+    } else {
+        [txt("−${fmt_u64(std.i64.unsigned_abs(r.gap))}")]
+    }
+    let gap_attrs: Vec<Attr> = [attr("class", "ld-gap")]
+    if r.gap == 0 && !r.is_self {
+        gap_attrs.push(attr("title", "1 star to pass ${r.name}"))
+    } else if r.gap < 0 {
+        gap_attrs.push(attr("title", "Blood leads ${r.name} by ${quantity(std.i64.unsigned_abs(r.gap), "star")}"))
+    }
+
+    let eta_cls = if r.outpaced { "ld-eta is-out" } else { "ld-eta" }
+    let eta_attrs: Vec<Attr> = [attr("class", eta_cls)]
+    let etip = eta_tooltip(r, blood_rate)
+    if !etip.is_empty() {
+        eta_attrs.push(attr("title", etip))
+    }
+
+    let cells: Vec<Child> = [
+        el_txt("span", "ld-rank", "${r.rank}"),
+        el_cls("span", "ld-lang", move lang_children),
+        el_cls("span", "ld-bar", [el(progress_bar(r.progress_pct, !r.is_self && r.gap < 0, bar_tip))]),
+        el_txt("span", "ld-stars", fmt_u64(r.stars)),
+        el(h("span", move gap_attrs, move gap_children)),
+    ]
+    if show_pace {
+        if r.is_self {
+            let txt_s = match blood_rate {
+                .Some(b) => fmt_signed_rate_day(b)
+                .None => "—"
+            }
+            cells.push(el(h("span", [attr("class", "ld-rate"), attr("title", "Blood 24h pace")], [txt(txt_s)])))
+        } else if r.rival_rate is .Some(rv) {
+            let rate_cls = match r.rival_trend {
+                .Some(.Accelerating) => "ld-rate is-up"
+                .Some(.Decelerating) => "ld-rate is-down"
+                _ => "ld-rate"
+            }
+            let rc: Vec<Child> = [txt(fmt_signed_rate_day(rv))]
+            if r.rival_trend is .Some(tr) && tr != .Steady {
+                rc.push(el(trend_icon(tr)))
+            }
+            cells.push(el(h("span", [attr("class", rate_cls), attr("title", rival_pace_tooltip(r))], move rc)))
+        } else {
+            cells.push(el(h("span", [attr("class", "ld-rate"), attr("title", "Waiting for 6h of snapshots")], [txt("—")])))
+        }
+    }
+    cells.push(el(h("span", move eta_attrs, [txt(eta_text(r))])))
+
+    el(h("li", [attr("class", cls), attr("value", "${r.rank}")], move cells))
+}
+
+priv fn ladder_lead(ld: Ladder) -> Node {
+    let children: Vec<Child> = [
+        el(stamp("#${ld.self_rank} of ${ld.total}")),
+        txt(" tracked languages."),
+    ]
+    if ld.self_idx > 0 {
+        let next = ld.rows[ld.self_idx - 1]
+        let link_attrs: Vec<Attr> = [attr("href", "https://github.com/${next.repo}")]
+        push_external(mut link_attrs)
+        if next.gap == 0 {
+            children.push(txt(" Tied with "))
+            children.push(el(h("a", move link_attrs, [txt(next.name)])))
+            children.push(txt("."))
+        } else {
+            children.push(txt(" Next up is "))
+            children.push(el(h("a", move link_attrs, [txt(next.name)])))
+            let tail = match next.eta_days {
+                .Some(d) => ", ${fmt_u64(next.gap.to_u64())} to go (${fmt_eta(d)})."
+                .None => ", ${fmt_u64(next.gap.to_u64())} to go."
+            }
+            children.push(txt(tail))
+        }
+    } else if ld.total > 1 {
+        let runner = ld.rows[1]
+        let ahead = std.i64.unsigned_abs(runner.gap)
+        children.push(txt(" Ahead of ${runner.name} by ${quantity(ahead, "star")}."))
+    }
+    h("p", [attr("id", "leaderboard-lead")], move children)
+}
+
+/// Renders the `#leaderboard` programming-language star ladder section.
+///
+/// Uses an `<ol>` grid rather than `<table>`/`<tbody>` so `web/boot.js` row-focus queries
+/// continue targeting the repository directory table exclusively.
+pub fn leaderboard_section(s: Snapshot, hist: HistoryFile) -> Node {
+    let ld = compute_ladder(s, hist)
+    let blood_stars = s.core.stars
+    let blood_rate = ld.pace.rate_24h
+    let has_toggle = ld.hidden_above > 0 || ld.hidden_below > 0
+
+    let body: Vec<Child> = []
+    if pace_strip(ld.pace) is .Some(ps) {
+        body.push(el(move ps))
+    }
+
+    if !ld.milestones.is_empty() {
+        let cards: Vec<Child> = Vec.with_capacity(ld.milestones.len())
+        for idx in ld.milestones {
+            cards.push(milestone_card(ld.rows[idx], blood_stars, blood_rate))
+        }
+        body.push(el(h("div", [
+            attr("class", "ld-milestones"),
+            attr("aria-label", "Headline targets"),
+        ], move cards)))
+    }
+
+    if has_toggle {
+        let opts: Vec<(str, str)> = [("nearby", "Nearby"), ("all", "All ${ld.total}")]
+        body.push(el(choices("ladder", "Star ladder range", "nearby", opts.view_of(), "ladder-panel")))
+    }
+
+    let col_children: Vec<Child> = [
+        el_txt("span", "ld-rank", "#"),
+        el_txt("span", "ld-lang", "language"),
+        el_txt("span", "ld-bar", "progress"),
+        el_txt("span", "ld-stars", "stars"),
+        el_txt("span", "ld-gap", "gap"),
+    ]
+    if ld.has_rival_rates {
+        col_children.push(el_txt("span", "ld-rate", "24h"))
+    }
+    col_children.push(el_txt("span", "ld-eta", "eta"))
+
+    let panel_children: Vec<Child> = [
+        el(h("div", [attr("class", "ld-cols"), attr("aria-hidden", "true")], move col_children)),
+    ]
+
+    if ld.hidden_above > 0 {
+        let top = ld.rows[0]
+        panel_children.push(el(h("button", [
+            attr("type", "button"),
+            attr("id", "ladder-expand-top"),
+            attr("class", "ld-more ld-when-nearby"),
+        ], [
+            el_txt("span", "try-act", "${ld.hidden_above} more ahead, up to #${top.rank} ${top.name} (${fmt_u64(top.stars)})"),
+        ])))
+    }
+
+    let list_items: Vec<Child> = Vec.with_capacity(ld.rows.len())
+    for r in ld.rows {
+        list_items.push(ladder_row_node(r, blood_stars, blood_rate, ld.has_rival_rates))
+    }
+    panel_children.push(el(h("ol", [
+        attr("class", "ld-list"),
+        attr("aria-label", "Programming language GitHub star ladder"),
+    ], move list_items)))
+
+    if ld.hidden_below > 0 {
+        let bot = ld.rows[ld.rows.len() - 1]
+        panel_children.push(el(h("button", [
+            attr("type", "button"),
+            attr("id", "ladder-expand-bottom"),
+            attr("class", "ld-more ld-when-nearby"),
+        ], [
+            el_txt("span", "try-act", "${ld.hidden_below} more passed, down to #${bot.rank} ${bot.name} (${fmt_u64(bot.stars)})"),
+        ])))
+    }
+    if has_toggle {
+        panel_children.push(el(h("button", [
+            attr("type", "button"),
+            attr("id", "ladder-collapse"),
+            attr("class", "ld-more ld-when-all"),
+        ], [
+            el_txt("span", "try-act", "show nearby only"),
+        ])))
+    }
+
+    let panel_cls = if ld.has_rival_rates { "ld-panel has-rate" } else { "ld-panel" }
+    let panel_attrs: Vec<Attr> = [attr("id", "ladder-panel"), attr("class", panel_cls)]
+    if has_toggle {
+        panel_attrs.push(attr("role", "tabpanel"))
+        panel_attrs.push(attr("aria-labelledby", "ladder-nearby"))
+    }
+    body.push(el(h("div", move panel_attrs, move panel_children)))
+
+    let cap_text = if blood_rate.is_none() {
+        "GitHub stars on canonical public repos; mirrors and moved repos are noted. ETAs appear once 24h of star history is available."
+    } else if ld.has_rival_rates {
+        "GitHub stars on canonical public repos; mirrors and moved repos are noted. ETAs use net 24h catch-up pace (Blood minus rival). Arrows mark rivals shifting at least 15% and 10/day² vs their prior 24h."
+    } else {
+        "GitHub stars on canonical public repos; mirrors and moved repos are noted. ETAs use Blood's 24h pace; net catch-up rates start after 6h of rival snapshots."
+    }
+    body.push(el_txt("p", "caption ld-caption", cap_text))
+
+    let sg_attrs: Vec<Attr> = [attr("href", "https://github.com/${s.core.name}/stargazers")]
+    push_external(mut sg_attrs)
+    h("section", [
+        attr("class", "bs-band"),
+        attr("id", "leaderboard"),
+        attr("aria-labelledby", "leaderboard-title"),
+    ], [
+        el(h("div", [attr("class", "bs-rail")], [
+            el(h("h2", [attr("id", "leaderboard-title")], [txt("Star ladder")])),
+            el(ladder_lead(ld)),
+            el(h("a", move sg_attrs, [txt("stargazers "), el(arrow_icon())])),
+        ])),
+        el(h("div", [attr("class", "bs-body")], move body)),
+    ])
+}
+
+/// Renders a concise Markdown summary of the star ladder for `llms-full.txt`.
+pub fn render_ladder_doc(s: Snapshot) -> str {
+    if s.language_stars.is_empty() {
+        return ""
+    }
+    let empty_hist = HistoryFile { schema_version: s.schema_version, points: [] }
+    let ld = compute_ladder(s, empty_hist)
+    let out = "## Star ladder\n\n"
+    out.push("Blood ranks #${ld.self_rank} of ${ld.total} tracked public programming-language and compiler repositories on GitHub (${fmt_u64(s.core.stars)} stars).")
+    if ld.pace.rate_24h is .Some(r24) {
+        out.push(" Rolling 24h pace: ${fmt_rate_day(r24)} (${fmt_rate_hr(r24)}).")
+    }
+    if ld.pace.accel_day2 is .Some(d2) {
+        let pct_part = match ld.pace.accel_pct {
+            .Some(p) => "${fmt_signed_pct(p, 1)}, "
+            .None => ""
+        }
+        out.push(" Day-over-day change: $pct_part${delta_i64(round_to_i64(d2))}/day².")
+    }
+    out.push("\n\n")
+    for i in 0..ld.rows.len() {
+        let r = ld.rows[i]
+        if i > 0 { std.text.push_byte(mut out, '\n') }
+        let note_s = if r.note.is_empty() { "" } else { " (${r.note})" }
+        let gap_s = if r.is_self {
+            ""
+        } else if r.gap > 0 {
+            ", +${fmt_u64(r.gap.to_u64())} to go"
+        } else if r.gap == 0 {
+            ", tied"
+        } else {
+            ", passed by ${fmt_u64(std.i64.unsigned_abs(r.gap))}"
+        }
+        let eta_s = if r.gap > 0 && r.eta_days is .Some(d) {
+            " (${fmt_eta(d)})"
+        } else if r.outpaced {
+            " (outpaced)"
+        } else {
+            ""
+        }
+        out.push("- #${r.rank} ${r.name} ([${r.repo}](https://github.com/${r.repo}))$note_s: ${fmt_u64(r.stars)} stars$gap_s$eta_s.")
+    }
+    out
+}

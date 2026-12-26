@@ -220,7 +220,7 @@ priv fn method_items(s: Snapshot) -> Vec<(str, str)> {
         area_parts.push("${a.name}: ${fmt_u64(a.lines)}")
     }
     let areas_text = "${std.text.join(area_parts, " · ")} lines before deduplication."
-    [
+    let items: Vec<(str, str)> = [
         ("Discovery", "Each hour we recheck known repositories and search GitHub for new ones, with a full code search every four hours. We count only current default branches of public, non-fork repos. Deleted, private and forked repos drop out. GitHub limits search results, so this is a lower bound."),
         ("Files", "A repo needs a Blood manifest (package.blood or workspace.blood) or a namespace header with Blood syntax. We count regular .blood files up to $mib MiB. We skip symlinks, binary files and caches such as .blood/, node_modules/ and target/. This run skipped $skipped_text."),
         ("Identical files", "${fmt_u64(t.gross_lines)} lines minus ${fmt_u64(t.duplicate_lines)} duplicate lines leaves ${fmt_u64(t.lines)}. We count each Git blob SHA-1 once, crediting ${s.core.name} first, then other $org repos, then the community. Edited copies count separately. The table shows full repo counts before deduplication."),
@@ -228,6 +228,10 @@ priv fn method_items(s: Snapshot) -> Vec<(str, str)> {
         ("Mostly Blood", "At least half of the estimated source bytes are Blood. We divide Blood bytes by the sum of Blood bytes and the language bytes GitHub reports. Repo dates show creation or the latest push in UTC. A repo may have added Blood later."),
         ("Inside ${s.core.name}", areas_text),
     ]
+    if !s.language_stars.is_empty() {
+        items.push(("Star ladder", "Each collection fetches GitHub stargazer counts for a curated list of public, non-fork programming language and compiler repositories in one batched GraphQL query. Mirrors, archived repos and repos that moved hosts are labeled. Rolling velocity and day-over-day acceleration interpolate sampled star timestamps and recorded snapshots; ETAs use net 24-hour catch-up pace once at least 6 hours of rival snapshots exist, and Blood's 24-hour pace before then."))
+    }
+    items
 }
 
 priv fn footer(d: Data, site: SiteUrl) -> Node {
@@ -285,13 +289,17 @@ pub fn render_index(s: Snapshot, hist: HistoryFile, site: SiteUrl, css: str, boo
     ])
 
     let base = site.base
-    let main_node = h("main", [attr("class", "bs-wide-main")], [
+    let main_children: Vec<Child> = [
         el(hero(data, base)),
         el(breakdown(data, base)),
         el(growth_section(data, base)),
-        el(repos_section(data, base)),
-        el(move details),
-    ])
+    ]
+    if !s.language_stars.is_empty() {
+        main_children.push(el(leaderboard_section(s, hist)))
+    }
+    main_children.push(el(repos_section(data, base)))
+    main_children.push(el(move details))
+    let main_node = h("main", [attr("class", "bs-wide-main")], move main_children)
 
     let parts: Vec<Node> = sheet_ink()
     parts.push(corner(s))
@@ -366,9 +374,13 @@ pub fn render_docs(s: Snapshot, site: SiteUrl) -> (str, str) {
         if i > 0 { std.text.push_byte(mut full, '\n') }
         full.push("- [${r.name}](${repo_url(r.name, r.commit)}): ${quantity(r.lines, "line")}, ${quantity(r.code_lines, "code line")}, ${quantity(r.stars, "star")}.")
     }
+    if !s.language_stars.is_empty() {
+        full.push("\n\n")
+        full.push(render_ladder_doc(s))
+    }
     full.push("\n\n$data_sec\n\n## Schema ${s.schema_version}\n\n")
-    full.push("Snapshot: date and capturedAt are UTC. totals, groups and kinds report deduplicated lines, codeLines and files. core contains repository metadata, areas and releases. coverage records limits and exclusions. repoCreation counts current repositories by creation date. starHistory contains sampled GitHub timestamps and cumulative counts. repos contains one record per default branch at its recorded commit.\n\n")
-    full.push("History: points contains daily totals, owner groups, file kinds, coreStars and coreForks. A repeat collection replaces that UTC day's point.\n\n")
+    full.push("Snapshot: date and capturedAt are UTC. totals, groups and kinds report deduplicated lines, codeLines and files. core contains repository metadata, areas and releases. coverage records limits and exclusions. repoCreation counts current repositories by creation date. starHistory contains sampled GitHub timestamps and cumulative counts. Optional languageStars and languageStarHistory hold curated programming-language star counts and rolling 8-day observations. repos contains one record per default branch at its recorded commit.\n\n")
+    full.push("History: points contains daily totals, owner groups, file kinds, coreStars, coreForks and optional languageStars counts. A repeat collection replaces that UTC day's point.\n\n")
     full.push("CSV: one row per repository. Counts are before deduplication. blood_share is a fraction from 0 to 1. shared_lines counts lines in files also present in another repo. shared_with names a matching repo, prioritizing Anomaly for substantial matches.\n\n")
     full.push("## Methodology\n\n")
     let items = method_items(s)

@@ -125,6 +125,37 @@ pub struct StarPoint {
     pub stars: u64
 }
 
+/// One curated programming-language or compiler repository on the star leaderboard.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LanguageStar {
+    pub name: str
+    pub repo: str
+    pub stars: u64
+    @std.Json(omit_empty: true)
+    pub note: Option<str> = .None
+    pub archived: bool = false
+    pub mirror: bool = false
+    pub milestone: bool = false
+}
+
+/// Compact per-repository star count stored in snapshot and daily history entries.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LanguageStarCount {
+    pub repo: str
+    pub stars: u64
+}
+
+/// One timestamped observation of Blood and rival repository star counts.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LanguageStarSample {
+    pub at: str
+    pub core_stars: u64
+    pub counts: Vec<LanguageStarCount>
+}
+
 /// One published release of the core repository.
 @derive(Eq, std.Json)
 @std.Json(rename_all: "camelCase")
@@ -206,6 +237,10 @@ pub struct Snapshot {
     pub coverage: Coverage
     pub repo_creation: Vec<DailyRepoCreation>
     pub star_history: Vec<StarPoint>
+    @std.Json(omit_empty: true)
+    pub language_stars: Vec<LanguageStar> = []
+    @std.Json(omit_empty: true)
+    pub language_star_history: Vec<LanguageStarSample> = []
     pub repos: Vec<RepoEntry>
 }
 
@@ -234,6 +269,8 @@ pub struct HistoryPoint {
     pub vendor_lines: u64
     pub core_stars: u64
     pub core_forks: u64
+    @std.Json(omit_empty: true)
+    pub language_stars: Vec<LanguageStarCount> = []
 }
 
 /// Historical time series file (`data/history.json`).

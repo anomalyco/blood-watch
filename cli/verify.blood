@@ -436,6 +436,18 @@ pub fn check_js(pats: VerifyPatterns, js: str, rel: str) fails { CliError } {
     }
 }
 
+priv fn check_language_star_counts(counts: [core.LanguageStarCount], label: str) fails { CliError } {
+    let seen: Set<str> = Set.new()
+    for c in counts {
+        if !is_valid_repo(c.repo) {
+            fail .Fail { msg: "invalid $label repo name: ${c.repo}" }
+        }
+        if !seen.insert(std.text.ascii_lower_str(c.repo)) {
+            fail .Fail { msg: "duplicate $label repo: ${c.repo}" }
+        }
+    }
+}
+
 priv fn check_snapshot_invariants(snap: core.Snapshot, hist: core.HistoryFile) fails { CliError } {
     if snap.schema_version != SCHEMA_VERSION {
         fail .Fail { msg: "unexpected schemaVersion: ${snap.schema_version}" }
@@ -496,6 +508,35 @@ priv fn check_snapshot_invariants(snap: core.Snapshot, hist: core.HistoryFile) f
     }
     if gross_lines != snap.totals.gross_lines {
         fail .Fail { msg: "sum of repo lines ($gross_lines) != totals.grossLines (${snap.totals.gross_lines})" }
+    }
+    let core_low = std.text.ascii_lower_str(snap.core.name)
+    let seen_lang: Set<str> = Set.new()
+    for ls in snap.language_stars {
+        if !is_valid_repo(ls.repo) {
+            fail .Fail { msg: "invalid languageStars repo name: ${ls.repo}" }
+        }
+        if ls.name.trim().is_empty() {
+            fail .Fail { msg: "empty languageStars label for ${ls.repo}" }
+        }
+        let low = std.text.ascii_lower_str(ls.repo)
+        if low == core_low {
+            fail .Fail { msg: "languageStars must not duplicate core repo ${snap.core.name}" }
+        }
+        if !seen_lang.insert(low) {
+            fail .Fail { msg: "duplicate languageStars repo: ${ls.repo}" }
+        }
+    }
+    let prev_sample_ms: i64 = 0
+    for sample in snap.language_star_history {
+        let ms = core.iso_to_epoch_ms(sample.at)
+        if ms <= 0 || ms <= prev_sample_ms {
+            fail .Fail { msg: "languageStarHistory timestamps must be valid and strictly ascending: ${sample.at}" }
+        }
+        prev_sample_ms = ms
+        check_language_star_counts(sample.counts.view_of(), "languageStarHistory")?
+    }
+    for hp in hist.points {
+        check_language_star_counts(hp.language_stars.view_of(), "history.languageStars")?
     }
     if hist.points.is_empty() {
         fail .Fail { msg: "history must have at least 1 point" }

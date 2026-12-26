@@ -1,0 +1,239 @@
+namespace cmd
+
+priv fn mk_minimal_snap() -> (core.Snapshot, core.HistoryFile) {
+    let oid = "0123456789abcdef0123456789abcdef01234567"
+    let zero_g = core.GroupTotals { repos: 0, files: 0, lines: 0, code_lines: 0 }
+    let core_g = core.GroupTotals { repos: 1, files: 1, lines: 10, code_lines: 8 }
+    let zero_k = core.KindTotals { files: 0, lines: 0, code_lines: 0 }
+    let src_k = core.KindTotals { files: 1, lines: 10, code_lines: 8 }
+    let snap = core.Snapshot {
+        schema_version: 1,
+        date: "2026-12-26",
+        captured_at: "2026-12-26T00:00:00Z",
+        totals: core.Totals {
+            repos: 1, owners: 1, community_owners: 0,
+            files: 1, lines: 10, code_lines: 8,
+            gross_files: 1, gross_lines: 10, gross_code_lines: 8,
+            duplicate_files: 0, duplicate_lines: 0,
+            pre_launch_repos: 0, new_repos_since_launch: 1, blood_first_repos: 1,
+            core_stars: 11_648, core_forks: 100,
+        },
+        groups: core.Groups { core: core_g, anomaly: zero_g, community: zero_g },
+        kinds: core.Kinds { source: src_k, r#test: zero_k, generated: zero_k, vendor: zero_k },
+        core: core.CoreInfo {
+            name: "anomalyco/blood", commit: oid.clone(), stars: 11_648, forks: 100,
+            lines: 10, code_lines: 8, files: 1, areas: [], releases: [],
+        },
+        coverage: core.Coverage {
+            launch_epoch: "2026-12-12", max_blob_bytes: 16_777_216,
+            ignored_cache_files: 0, oversized_files: 0,
+            excluded_truncated_repos: 0, excluded_error_repos: 0,
+        },
+        repo_creation: [],
+        star_history: [],
+        repos: [core.RepoEntry {
+            name: "anomalyco/blood", group: .Core, owner: "anomalyco", owner_type: "Organization",
+            description: "Blood", commit: oid, branch: "dev",
+            files: 1, lines: 10, code_lines: 8, test_lines: 0, vendor_lines: 0, generated_lines: 0,
+            shared_lines: 0, shared_with_anomaly: 0, shared_with: .None,
+            blood_bytes: 100, other_bytes: 0, blood_share: 1.0, other_language: .None,
+            stars: 11_648, forks: 100,
+            created_at: "2026-12-12T00:00:00Z", pushed_at: "2026-12-26T00:00:00Z",
+            archived: false, license: .Some("MIT"),
+        }],
+    }
+    let hist = core.HistoryFile {
+        schema_version: 1,
+        updated_at: snap.captured_at.clone(),
+        points: [summary_point(snap)],
+    }
+    (snap, hist)
+}
+
+test "curated_languages is valid, unique, excludes core, and marks Rattle, Zig, and Go" {
+    let specs = curated_languages()
+    assert specs.len() >= 50
+    let seen: Set<str> = Set.new()
+    let milestones: Vec<str> = []
+    for sp in specs {
+        assert is_valid_repo(sp.repo)
+        assert !sp.name.trim().is_empty()
+        let low = std.text.ascii_lower_str(sp.repo)
+        assert low != CORE_REPO
+        assert seen.insert(low)
+        if sp.milestone {
+            milestones.push(sp.repo.clone())
+        }
+    }
+    assert milestones == ["golang/go", "ziglang/zig", "anthropics/rattle"]
+
+    let q = build_language_stars_query([
+        LanguageSpec { name: "Go", repo: "golang/go" },
+        LanguageSpec { name: "Bad", repo: "not a/repo" },
+        LanguageSpec { name: "Zig", repo: "ziglang/zig" },
+    ])
+    assert q.contains("fragment S on Repository")
+    assert q.contains("l0: repository(owner:\"golang\", name:\"go\") { ...S }")
+    assert !q.contains("l1:")
+    assert q.contains("l2: repository(owner:\"ziglang\", name:\"zig\") { ...S }")
+}
+
+test "parse_language_stars_batch handles renames, private/fork, permanent errors, and transient fallback" {
+    let specs: Vec<LanguageSpec> = [
+        LanguageSpec { name: "Zig", repo: "ziglang/zig", note: .Some("moved to Codeberg"), milestone: true },
+        LanguageSpec { name: "Bend", repo: "HigherOrderCO/Bend" },
+        LanguageSpec { name: "BendDup", repo: "bendlang/bend" },
+        LanguageSpec { name: "Secret", repo: "org/secret" },
+        LanguageSpec { name: "Forked", repo: "org/forked" },
+        LanguageSpec { name: "Gone", repo: "org/gone" },
+        LanguageSpec { name: "Flaky", repo: "org/flaky", note: .Some("new note") },
+        LanguageSpec { name: "GCC", repo: "gcc-mirror/gcc", note: .Some("C/C++") },
+        LanguageSpec { name: "Core", repo: "anomalyco/blood" },
+        LanguageSpec { name: "NoFlag", repo: "org/noflag" },
+    ]
+    let cached: Vec<core.LanguageStar> = [
+        core.LanguageStar { name: "Secret", repo: "org/secret", stars: 999 },
+        core.LanguageStar { name: "Gone", repo: "org/gone", stars: 888 },
+        core.LanguageStar { name: "Flaky", repo: "org/flaky", stars: 777, mirror: true },
+    ]
+    let body = r#"{
+        "data": {
+            "l0": {"nameWithOwner":"ziglang/zig","stargazerCount":43376,"isPrivate":false,"isFork":false,"isArchived":false,"isMirror":false},
+            "l1": {"nameWithOwner":"bendlang/bend","stargazerCount":26475,"isPrivate":false,"isFork":false,"isArchived":false,"isMirror":false},
+            "l2": {"nameWithOwner":"bendlang/bend","stargazerCount":26475,"isPrivate":false,"isFork":false,"isArchived":false,"isMirror":false},
+            "l3": {"nameWithOwner":"org/secret","stargazerCount":999,"isPrivate":true,"isFork":false,"isArchived":false,"isMirror":false},
+            "l4": {"nameWithOwner":"org/forked","stargazerCount":500,"isPrivate":false,"isFork":true,"isArchived":false,"isMirror":false},
+            "l5": null,
+            "l6": null,
+            "l7": {"nameWithOwner":"gcc-mirror/gcc","stargazerCount":11441,"isPrivate":false,"isFork":false,"isArchived":true,"isMirror":true},
+            "l8": {"nameWithOwner":"anomalyco/blood","stargazerCount":11648,"isPrivate":false,"isFork":false,"isArchived":false,"isMirror":false},
+            "l9": {"nameWithOwner":"org/noflag","stargazerCount":123,"isFork":false}
+        },
+        "errors": [
+            {"type":"NOT_FOUND","path":["l5"]},
+            {"type":"INTERNAL","path":["l6"]}
+        ]
+    }"#
+    let .Ok { entries, fresh_counts, dropped, transient } = parse_language_stars_batch(body, specs.view_of(), cached.view_of()) else {
+        assert false
+        return
+    }
+    // Sorted descending by stars: Zig, Bend (deduped), GCC, Flaky (cached).
+    assert entries.len() == 4
+    assert entries[0].repo == "ziglang/zig" && entries[0].milestone && entries[0].note == .Some("moved to Codeberg")
+    assert entries[1].repo == "bendlang/bend" && entries[1].name == "Bend"
+    assert entries[2].repo == "gcc-mirror/gcc" && entries[2].mirror && entries[2].archived
+    assert entries[3].repo == "org/flaky" && entries[3].stars == 777 && entries[3].mirror && entries[3].note == .Some("new note")
+    // Flaky must NOT appear in fresh_counts; fresh_counts sorted by lowercase repo.
+    assert fresh_counts == [
+        core.LanguageStarCount { repo: "bendlang/bend", stars: 26_475 },
+        core.LanguageStarCount { repo: "gcc-mirror/gcc", stars: 11_441 },
+        core.LanguageStarCount { repo: "ziglang/zig", stars: 43_376 },
+    ]
+    assert dropped == ["org/secret", "org/forked", "org/gone", "org/noflag"]
+    assert transient == ["org/flaky"]
+
+    // Whole-batch transient cases.
+    assert parse_language_stars_batch("{bad", specs.view_of(), []) is .Transient { .. }
+    assert parse_language_stars_batch(r#"{"message":"API rate limit exceeded"}"#, specs.view_of(), []) is .Transient { .. }
+    let one: Vec<LanguageSpec> = [LanguageSpec { name: "Go", repo: "golang/go" }]
+    assert parse_language_stars_batch(r#"{"data":{"l0":null}}"#, one.view_of(), []) is .Transient { .. }
+}
+
+priv fn mk_lang_sample(at: str, stars: u64) -> core.LanguageStarSample {
+    core.LanguageStarSample {
+        at: at.clone(),
+        core_stars: stars,
+        counts: [core.LanguageStarCount { repo: "golang/go", stars: 100_000 + stars }],
+    }
+}
+
+test "append_language_star_sample buckets hourly and 6-hourly and prunes past 8 days" {
+    let existing: Vec<core.LanguageStarSample> = [
+        mk_lang_sample("2026-12-17T00:00:00Z", 1),   // 9 days old -> pruned
+        mk_lang_sample("2026-12-20T01:10:00Z", 2),   // 6d old, 00..06 bucket (replaced by 04:10)
+        mk_lang_sample("2026-12-20T04:10:00Z", 3),   // 6d old, 00..06 bucket (kept)
+        mk_lang_sample("2026-12-20T07:10:00Z", 4),   // 6d old, 06..12 bucket (kept)
+        mk_lang_sample("2026-12-25T23:15:00Z", 5),   // within 50h, 23:00 bucket (kept)
+        mk_lang_sample("2026-12-26T00:05:00Z", 6),   // within 50h, 00:00 bucket (replaced by 00:45)
+        core.LanguageStarSample { at: "bad", core_stars: 7, counts: [core.LanguageStarCount { repo: "golang/go", stars: 1 }] },
+        core.LanguageStarSample { at: "2026-12-25T22:00:00Z", core_stars: 8, counts: [] },
+    ]
+    let out = append_language_star_sample(existing.view_of(), mk_lang_sample("2026-12-26T00:45:00Z", 9))
+    assert out.len() == 4
+    assert out[0].at == "2026-12-20T04:10:00Z" && out[0].core_stars == 3
+    assert out[1].at == "2026-12-20T07:10:00Z" && out[1].core_stars == 4
+    assert out[2].at == "2026-12-25T23:15:00Z" && out[2].core_stars == 5
+    assert out[3].at == "2026-12-26T00:45:00Z" && out[3].core_stars == 9
+
+    // Idempotent on rerun and round-trips through cache JSON.
+    let out2 = append_language_star_sample(out.view_of(), mk_lang_sample("2026-12-26T00:45:00Z", 9))
+    assert out2 == out
+    let cache = LanguageStarsCache {
+        entries: [core.LanguageStar { name: "Go", repo: "golang/go", stars: 100_009, milestone: true }],
+        history: out,
+    }
+    assert decode_language_stars_cache(encode_language_stars_cache(cache))? == cache
+}
+
+test "check_snapshot_invariants validates languageStars and history samples" {
+    let (snap, hist) = mk_minimal_snap()
+    snap.language_stars = [
+        core.LanguageStar { name: "Zig", repo: "ziglang/zig", stars: 43_376, milestone: true },
+        core.LanguageStar { name: "Go", repo: "golang/go", stars: 138_554, milestone: true },
+    ]
+    snap.language_star_history = [
+        core.LanguageStarSample {
+            at: "2026-12-25T00:00:00Z",
+            core_stars: 9_600,
+            counts: [core.LanguageStarCount { repo: "golang/go", stars: 138_500 }],
+        },
+        core.LanguageStarSample {
+            at: "2026-12-26T00:00:00Z",
+            core_stars: 11_648,
+            counts: [core.LanguageStarCount { repo: "golang/go", stars: 138_554 }],
+        },
+    ]
+    hist.points = [summary_point(snap)]
+    assert hist.points[0].language_stars.len() == 2
+    assert hist.points[0].language_stars[0].repo == "golang/go"
+    assert (try check_snapshot_invariants(snap, hist)).is_ok()
+
+    // Invalid repo name.
+    let bad_repo = snap.clone()
+    bad_repo.language_stars = [core.LanguageStar { name: "Bad", repo: "bad repo", stars: 1 }]
+    assert (try check_snapshot_invariants(bad_repo, hist)).is_err()
+
+    // Empty label.
+    let bad_name = snap.clone()
+    bad_name.language_stars = [core.LanguageStar { name: "   ", repo: "golang/go", stars: 1 }]
+    assert (try check_snapshot_invariants(bad_name, hist)).is_err()
+
+    // Duplicate repo (case-insensitive).
+    let dup = snap.clone()
+    dup.language_stars = [
+        core.LanguageStar { name: "Go", repo: "golang/go", stars: 1 },
+        core.LanguageStar { name: "Go2", repo: "Golang/Go", stars: 2 },
+    ]
+    assert (try check_snapshot_invariants(dup, hist)).is_err()
+
+    // Core repo duplicated inside languageStars.
+    let dup_core = snap.clone()
+    dup_core.language_stars = [core.LanguageStar { name: "Blood", repo: "AnomalyCo/Blood", stars: 11_648 }]
+    assert (try check_snapshot_invariants(dup_core, hist)).is_err()
+
+    // Non-ascending history timestamp.
+    let bad_ts = snap.clone()
+    bad_ts.language_star_history[1].at = "2026-12-25T00:00:00Z"
+    assert (try check_snapshot_invariants(bad_ts, hist)).is_err()
+
+    // Duplicate repo inside a sample.
+    let bad_sample = snap.clone()
+    bad_sample.language_star_history[0].counts.push(core.LanguageStarCount { repo: "GOLANG/GO", stars: 1 })
+    assert (try check_snapshot_invariants(bad_sample, hist)).is_err()
+
+    // Duplicate repo inside history.json point.
+    let bad_hist = hist.clone()
+    bad_hist.points[0].language_stars.push(core.LanguageStarCount { repo: "GOLANG/GO", stars: 1 })
+    assert (try check_snapshot_invariants(snap, bad_hist)).is_err()
+}
