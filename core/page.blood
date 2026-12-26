@@ -287,8 +287,8 @@ pub fn render_index(s: Snapshot, hist: HistoryFile, site: SiteUrl, css: str, boo
     let base = site.base
     let main_node = h("main", [attr("class", "bs-wide-main")], [
         el(hero(data, base)),
-        el(breakdown(data, base)),
         el(growth_section(data, base)),
+        el(breakdown(data, base)),
         el(repos_section(data, base)),
         el(move details),
     ])

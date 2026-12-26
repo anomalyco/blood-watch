@@ -51,9 +51,16 @@ pub fn chart_label(c: Chart) -> str {
     }
 }
 
-/// Default chart tab: lines once multiple daily snapshots exist, otherwise new repos.
+/// Minimum daily line snapshots before defaulting the growth chart to lines.
+pub const LINES_DEFAULT_MIN_DAYS: u64 = 7
+
+/// Default chart tab: new repos until a week of daily line snapshots exists.
 pub fn initial_chart(d: Data) -> Chart {
-    if d.points.len() > 1 { .Lines } else { .Repos }
+    if d.points.len() >= LINES_DEFAULT_MIN_DAYS || (d.repo_creation.is_empty() && d.points.len() > 1) {
+        .Lines
+    } else {
+        .Repos
+    }
 }
 
 /// Ordered `(key, label)` pairs for the growth chart tablist.
