@@ -61,7 +61,7 @@ pub fn VerifyPatterns.compile() -> VerifyPatterns fails { CliError } {
         ("local home path", r#"(?:^|[\s"'(:=,\[{>`])/(?:Users|home)/[A-Za-z0-9._-]"#),
         ("local/file url", r#"file:///|http://127\.0\.0\.1|http://localhost:[0-9]"#),
         ("tailnet host", r#"(?i)\.ts\.net\b"#),
-        ("credential marker", r#"ghp_[A-Za-z0-9]{20}|github_pat_[A-Za-z0-9_]{20}|CLOUDFLARE_API_TOKEN"#),
+        ("credential marker", r#"ghp_[A-Za-z0-9]{20}|github_pat_[A-Za-z0-9_]{20}|glpat-[A-Za-z0-9_-]{20}|CLOUDFLARE_API_TOKEN|GITLAB_TOKEN|CODEBERG_TOKEN"#),
         ("session id", r#"\bses_[A-Za-z0-9]{12,}\b"#),
         ("automation id", r#"\baut_[A-Za-z0-9]{12,}\b"#),
         ("local directory path", r#"\.local/"#),
@@ -474,7 +474,7 @@ priv fn check_snapshot_invariants(snap: core.Snapshot, hist: core.HistoryFile) f
     let seen: Set<str> = Set.new()
     let gross_lines: u64 = 0
     for r in snap.repos {
-        if !is_valid_repo(r.name) {
+        if !is_valid_tracked_repo(r.name) {
             fail .Fail { msg: "invalid repo name: ${r.name}" }
         }
         if !is_valid_oid(r.commit) {

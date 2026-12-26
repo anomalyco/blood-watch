@@ -1,0 +1,543 @@
+namespace cmd
+
+priv fn mk_forge_test_meta(name: str, oid: str, created: str) -> RepoMeta {
+    RepoMeta {
+        name: name.clone(),
+        owner: core.owner_of(name),
+        owner_type: "User",
+        description: .Some("sample"),
+        stars: 1,
+        forks: 0,
+        created_at: created.clone(),
+        pushed_at: "2026-12-24T01:00:00Z",
+        archived: false,
+        license: .Some("MIT"),
+        primary_language: .None,
+        other_bytes: 10,
+        branch: "main",
+        oid: oid.clone(),
+    }
+}
+
+priv fn expect_extra_some(line: str, want: str) {
+    match parse_extra_repo_line(line) {
+        .Ok(.Some(got)) => { assert got == want }
+        _ => { assert false }
+    }
+}
+
+priv fn expect_extra_none(line: str) {
+    match parse_extra_repo_line(line) {
+        .Ok(.None) => {}
+        _ => { assert false }
+    }
+}
+
+test "forge repo validation, clone URLs, and repo_group" {
+    // is_valid_repo remains strictly GitHub owner/repo.
+    assert is_valid_repo("alice/foo")
+    assert !is_valid_repo("gitlab.com/a/b")
+    assert !is_valid_repo("tangled.org/a.dev/b")
+    assert !is_valid_repo("codeberg.org/a/b")
+    assert !is_valid_repo("git.sr.ht/~a/b")
+
+    // is_valid_tracked_repo accepts all 5 forges.
+    assert is_valid_tracked_repo("alice/foo")
+    assert is_valid_tracked_repo("gitlab.com/a/b")
+    assert is_valid_tracked_repo("gitlab.com/a/b/c/d/e/f")
+    assert is_valid_tracked_repo("tangled.org/jfa.dev/jxl.blood")
+    assert is_valid_tracked_repo("codeberg.org/alice/foo")
+    assert is_valid_tracked_repo("git.sr.ht/~alice/foo")
+
+    // Rejects invalid names across forges.
+    assert !is_valid_tracked_repo("gitlab.com/onlyone")
+    assert !is_valid_tracked_repo("gitlab.com/a/b/c/d/e/f/g")
+    assert !is_valid_tracked_repo("gitlab.com/a//b")
+    assert !is_valid_tracked_repo("gitlab.com/a/b/")
+    assert !is_valid_tracked_repo("gitlab.com/a/../b")
+    assert !is_valid_tracked_repo("gitlab.com/./b")
+    assert !is_valid_tracked_repo("gitlab.com/a/b.git")
+    assert !is_valid_tracked_repo("tangled.org/nodot/repo")
+    assert !is_valid_tracked_repo("tangled.org/../repo")
+    assert !is_valid_tracked_repo("tangled.org/./repo")
+    assert !is_valid_tracked_repo("tangled.org/a.dev/repo.git")
+    assert !is_valid_tracked_repo("tangled.org/a.dev/b/c")
+    assert !is_valid_tracked_repo("codeberg.org/onlyone")
+    assert !is_valid_tracked_repo("codeberg.org/a/b/c")
+    assert !is_valid_tracked_repo("codeberg.org/a/b.git")
+    assert !is_valid_tracked_repo("codeberg.org/a/..")
+    assert !is_valid_tracked_repo("git.sr.ht/alice/foo")
+    assert !is_valid_tracked_repo("git.sr.ht/~/foo")
+    assert !is_valid_tracked_repo("git.sr.ht/~../foo")
+    assert !is_valid_tracked_repo("git.sr.ht/~alice/foo.git")
+    assert !is_valid_tracked_repo("example.com/a/b")
+    assert !is_valid_tracked_repo("alice/..")
+    assert !is_valid_tracked_repo("alice/foo.git")
+
+    // Clone URLs.
+    assert forge_clone_url("gitlab.com/a/b/c") == .Some("https://gitlab.com/a/b/c.git")
+    assert forge_clone_url("tangled.org/jfa.dev/jxl.blood") == .Some("https://tangled.org/jfa.dev/jxl.blood")
+    assert forge_clone_url("codeberg.org/alice/foo") == .Some("https://codeberg.org/alice/foo.git")
+    assert forge_clone_url("git.sr.ht/~alice/foo") == .Some("https://git.sr.ht/~alice/foo")
+    assert forge_clone_url("alice/foo").is_none()
+    assert forge_clone_url("example.com/a/b").is_none()
+
+    // Non-GitHub repos are always Community.
+    assert repo_group("anomalyco/blood") == .Core
+    assert repo_group("anomalyco/blood-watch") == .Anomaly
+    assert repo_group("gitlab.com/anomalyco/blood") == .Community
+    assert repo_group("codeberg.org/anomalyco/blood") == .Community
+    assert repo_group("tangled.org/anomalyco.dev/blood") == .Community
+    assert repo_group("git.sr.ht/~anomalyco/blood") == .Community
+}
+
+test "parse_extra_repo_line and CollectOpts forge flags" {
+    expect_extra_none("")
+    expect_extra_none("   \t  ")
+    expect_extra_none("# comment line")
+    expect_extra_none("   # indented comment")
+
+    expect_extra_some("https://github.com/alice/foo", "alice/foo")
+    expect_extra_some("  https://github.com/alice/foo/  ", "alice/foo")
+    expect_extra_some("https://github.com/alice/foo.git", "alice/foo")
+    expect_extra_some("https://gitlab.com/org/sub/repo.git/", "gitlab.com/org/sub/repo")
+    expect_extra_some("https://tangled.org/jfa.dev/jxl.blood/", "tangled.org/jfa.dev/jxl.blood")
+    expect_extra_some("https://codeberg.org/bob/tool.git", "codeberg.org/bob/tool")
+    expect_extra_some("https://git.sr.ht/~carol/lib", "git.sr.ht/~carol/lib")
+
+    assert parse_extra_repo_line("http://github.com/alice/foo").is_err()
+    assert parse_extra_repo_line("file:///etc/passwd").is_err()
+    assert parse_extra_repo_line("ssh://git@github.com/alice/foo").is_err()
+    assert parse_extra_repo_line("ext::sh -c id").is_err()
+    assert parse_extra_repo_line("https://user:pass@github.com/alice/foo").is_err()
+    assert parse_extra_repo_line("https://github.com/alice/foo?q=1").is_err()
+    assert parse_extra_repo_line("https://github.com/alice/foo#frag").is_err()
+    assert parse_extra_repo_line("https://gitlab.com/a/../b").is_err()
+    assert parse_extra_repo_line("https://github.com/alice/foo extra").is_err()
+    assert parse_extra_repo_line("https://example.com/alice/foo").is_err()
+    assert parse_extra_repo_line("https://gitlab.com/a/b.git.git").is_err()
+    assert parse_extra_repo_line("https://tangled.org/nodot/repo").is_err()
+    assert parse_extra_repo_line("https://git.sr.ht/carol/lib").is_err()
+
+    let defs = cli.parse<CollectOpts>([])?
+    assert !defs.skip_other_forges
+    assert defs.extra_repos.is_none()
+    let custom = cli.parse<CollectOpts>(["--skip-other-forges", "--extra-repos", "seeds.txt"])?
+    assert custom.skip_other_forges
+    assert custom.extra_repos == .Some("seeds.txt")
+    assert (try custom.validate()).is_ok()
+    let empty_extra = cli.parse<CollectOpts>(["--extra-repos", ""])?
+    assert (try empty_extra.validate()).is_err()
+}
+
+test "forge timestamp normalization, token validator, and curl helpers" {
+    assert format_utc_epoch(0) == "1970-01-01T00:00:00Z"
+    assert normalize_utc_timestamp("2026-12-15T10:20:30.123456Z") == .Some("2026-12-15T10:20:30Z")
+    assert normalize_utc_timestamp("2026-12-15T12:20:30.5+02:00") == .Some("2026-12-15T10:20:30Z")
+    assert normalize_utc_timestamp("2026-12-15T23:30:00-02:00") == .Some("2026-12-16T01:30:00Z")
+    assert normalize_utc_timestamp("2026-12-15T10:20:30") == .Some("2026-12-15T10:20:30Z")
+    assert normalize_utc_timestamp("not-a-timestamp").is_none()
+    assert normalize_utc_timestamp("2026-13-01T00:00:00Z").is_none()
+
+    assert is_valid_forge_token("abc_DEF-012.xyz")
+    assert is_valid_forge_token(repeat_char("a", 256))
+    assert !is_valid_forge_token("")
+    assert !is_valid_forge_token(repeat_char("a", 257))
+    assert !is_valid_forge_token("bad\ntoken")
+    assert !is_valid_forge_token("bad\"token")
+    assert !is_valid_forge_token("bad token")
+    assert !is_valid_forge_token("bad:token")
+
+    assert build_curl_auth_config(.GitLab, "https://gitlab.com/api/v4/projects", "tok_123") ==
+        .Some("header = \"PRIVATE-TOKEN: tok_123\"\n")
+    assert build_curl_auth_config(.Codeberg, "https://codeberg.org/api/v1/repos/search", "tok-456") ==
+        .Some("header = \"Authorization: token tok-456\"\n")
+    assert build_curl_auth_config(.GitLab, "https://codeberg.org/api/v1/repos", "tok_123").is_none()
+    assert build_curl_auth_config(.GitLab, "https://gitlab.com/alice/repo", "tok_123").is_none()
+    assert build_curl_auth_config(.Codeberg, "https://gitlab.com/api/v4/projects", "tok-456").is_none()
+    assert build_curl_auth_config(.GitLab, "https://gitlab.com/api/v4/projects", "bad\"tok").is_none()
+
+    let .Ok(cr) = parse_curl_output("{\"ok\":true}\n200") else {
+        assert false
+        return
+    }
+    assert cr.status == 200
+    assert cr.body == "{\"ok\":true}"
+    assert parse_curl_output("no-newline").is_err()
+    assert parse_curl_output("body\n20").is_err()
+}
+
+test "GitLab, Tangled, and Codeberg parsers" {
+    let gl_json = std.text.join([
+        r#"[{"path_with_namespace":"grp/sub/pkg","visibility":"public","empty_repo":false,"#,
+        r#""created_at":"2026-12-14T08:09:10.987Z","last_activity_at":"2026-12-20T12:00:00.000+02:00","#,
+        r#""default_branch":"trunk","star_count":7,"forks_count":2,"archived":false,"#,
+        r#""description":"  Fast   Blood\nlibrary ","license":{"key":"mit","name":"MIT License"},"#,
+        r#""namespace":{"kind":"group","full_path":"grp/sub"}},"#,
+        r#"{"path_with_namespace":"alice/fallback-lic","visibility":"public","empty_repo":false,"#,
+        r#""license":{"key":"","name":"Apache License 2.0"},"namespace":{"kind":"user","full_path":"alice"}},"#,
+        r#"{"path_with_namespace":"alice/forked","visibility":"public","forked_from_project":{"id":9}},"#,
+        r#"{"path_with_namespace":"alice/priv","visibility":"private"},"#,
+        r#"{"path_with_namespace":"alice/empty","visibility":"public","empty_repo":true}]"#,
+    ], "")
+    let .Ok(gl_res) = parse_gitlab_projects(gl_json) else {
+        assert false
+        return
+    }
+    assert gl_res.1 == 5
+    assert gl_res.0.len() == 2
+    let g0 = gl_res.0[0]
+    assert g0.name == "gitlab.com/grp/sub/pkg"
+    assert g0.owner_type == "Organization"
+    assert g0.ns_kind == "group"
+    assert g0.ns_path == "grp/sub"
+    assert g0.created_at == "2026-12-14T08:09:10Z"
+    assert g0.pushed_at == "2026-12-20T10:00:00Z"
+    assert g0.default_branch == "trunk"
+    assert g0.stars == 7
+    assert g0.forks == 2
+    assert g0.description == .Some("Fast Blood library")
+    assert g0.license == .Some("mit")
+    assert gl_res.0[1].owner_type == "User"
+    assert gl_res.0[1].license == .Some("Apache License 2.0")
+
+    let .Ok(blob_res) = parse_gitlab_blob_search(r#"[{"project_id": 42}, {"project_id": 99}, {}]"#) else {
+        assert false
+        return
+    }
+    assert blob_res.1 == 3
+    assert blob_res.0.len() == 2
+    assert blob_res.0[0] == 42
+    assert blob_res.0[1] == 99
+
+    // Tangled search & profile links.
+    let tg_html = std.text.join([
+        r#"<a href="/static/app.css">css</a>"#,
+        r#"<a href="/_internal.x/foo">internal</a>"#,
+        r#"<a href="/nodot/repo">nodot</a>"#,
+        r#"<a href="/jfa.dev/jxl.blood">one</a>"#,
+        r#"<a href="/jfa.dev/jxl.blood">dup</a>"#,
+        r#"<a href="/jfa.dev/jxl.blood/tree/main">deep</a>"#,
+        r#"<a href="/jfa.dev/other?tab=code">query</a>"#,
+        r#"<a href="/jfa.dev/second">two</a>"#,
+        r#"<a href='/alice.bsky.social/demo'>three</a>"#,
+    ], "\n")
+    let tg_links = parse_tangled_repo_links(tg_html, .None, 0)
+    assert tg_links.len() == 3
+    assert tg_links[0] == "tangled.org/jfa.dev/jxl.blood"
+    assert tg_links[1] == "tangled.org/jfa.dev/second"
+    assert tg_links[2] == "tangled.org/alice.bsky.social/demo"
+
+    let tg_prof = parse_tangled_repo_links(tg_html, .Some("jfa.dev"), 1)
+    assert tg_prof.len() == 1
+    assert tg_prof[0] == "tangled.org/jfa.dev/jxl.blood"
+
+    // Tangled repo metadata: entities, stars/forks, earliest datetime, boilerplate skip.
+    let tg_repo_html = std.text.join([
+        r#"<head><metadata name="description" content="ignore">"#,
+        r#"<meta name="description" content="A &amp; B &quot;fast&quot; &#39;x&#39; &#x27;y&#x27; &lt;ok&gt; &amp;quot;"></head>"#,
+        r#"<body><span>mystars:999 stars:14 forks:3</span>"#,
+        r#"<time datetime="2026-12-22T15:00:00Z"></time>"#,
+        r#"<time datetime="2026-12-16T04:05:06.789Z"></time></body>"#,
+    ], "\n")
+    let tm = parse_tangled_meta(tg_repo_html, "jfa.dev", "jxl.blood")
+    assert tm.description == .Some("A & B \"fast\" 'x' 'y' <ok> &quot;")
+    assert tm.stars == 14
+    assert tm.forks == 3
+    assert tm.earliest_at == "2026-12-16T04:05:06Z"
+
+    let tg_bp = parse_tangled_meta(
+        r#"<meta name="description" content="Repository jxl.blood by jfa.dev on Tangled.">"#,
+        "jfa.dev",
+        "jxl.blood",
+    )
+    assert tg_bp.description.is_none()
+    assert tg_bp.stars == 0
+    assert tg_bp.forks == 0
+
+    // Codeberg search JSON.
+    let cb_json = std.text.join([
+        r#"{"data":["#,
+        r#"{"full_name":"bob/ok","private":false,"fork":false,"empty":false,"stars_count":5,"forks_count":1,"default_branch":"main","created_at":"2026-12-13T00:00:00Z","updated_at":"2026-12-20T01:02:03Z","description":"Hi"},"#,
+        r#"{"full_name":"bob/old","private":false,"fork":false,"empty":false,"updated_at":"2026-11-30T23:59:59Z"},"#,
+        r#"{"full_name":"bob/fork","private":false,"fork":true,"empty":false,"updated_at":"2026-12-20T00:00:00Z"},"#,
+        r#"{"full_name":"bob/priv","private":true,"fork":false,"empty":false,"updated_at":"2026-12-20T00:00:00Z"},"#,
+        r#"{"full_name":"bob/empty","private":false,"fork":false,"empty":true,"updated_at":"2026-12-20T00:00:00Z"}"#,
+        r#"]}"#,
+    ], "")
+    let .Ok(cb_list) = parse_codeberg_search(cb_json, "2026-12-01") else {
+        assert false
+        return
+    }
+    assert cb_list.len() == 1
+    assert cb_list[0].name == "codeberg.org/bob/ok"
+    assert cb_list[0].stars == 5
+    assert cb_list[0].forks == 1
+    assert cb_list[0].description == .Some("Hi")
+    let .Ok(cb_newer) = parse_codeberg_search(cb_json, "2026-12-21") else {
+        assert false
+        return
+    }
+    assert cb_newer.is_empty()
+
+    // Rolling discovery cutoffs.
+    let floor = days_from_civil(2026, 12, 1)
+    let dec26 = days_from_civil(2026, 12, 26)
+    assert forge_since_ymd(dec26, floor, false, false) == "2026-12-01"
+    assert forge_since_ymd(dec26, floor, true, false) == "2026-12-12"
+    assert forge_since_ymd(dec26, floor, true, true) == "2026-12-23"
+    let jun01 = days_from_civil(2027, 6, 1)
+    assert forge_since_ymd(jun01, floor, false, false) == "2027-03-03"
+    assert forge_since_ymd(jun01, floor, true, false) == "2027-05-18"
+
+    let .Ok(cb_old) = parse_codeberg_repo(
+        r#"{"full_name": "bob/old", "private": false, "fork": false, "empty": false, "updated_at": "2026-11-30T23:59:59Z"}"#,
+    ) else {
+        assert false
+        return
+    }
+    assert cb_old.is_some()
+}
+
+test "git ls-remote and ls-tree -r -l -z parsers" {
+    let o1 = repeat_char("a", 40)
+    let o2 = repeat_char("b", 40)
+    let o3 = repeat_char("c", 40)
+
+    let .Some(lr1) = parse_ls_remote_head("ref: refs/heads/dev\tHEAD\r\n$o1\tHEAD\r\n") else {
+        assert false
+        return
+    }
+    assert lr1.0 == "dev"
+    assert lr1.1 == o1
+
+    let .Some(lr2) = parse_ls_remote_head("$o2\tHEAD\n") else {
+        assert false
+        return
+    }
+    assert lr2.0 == "main"
+    assert lr2.1 == o2
+    assert parse_ls_remote_head("not-an-oid\tHEAD\n").is_none()
+
+    // Blobless probe (`git ls-tree -r -z`, no `-l`).
+    let pbuf = std.bytes.Bytes.with_capacity(256)
+    let plines: Vec<str> = [
+        "100644 blob $o1\tREADME.md",
+        "120000 blob $o2\tsrc/link.blood",
+        "100644 blob $o3\ttarget/ignored.blood",
+    ]
+    for ln in plines {
+        pbuf.push_str(ln)
+        pbuf.push_byte(0)
+    }
+    let probe_empty = parse_ls_tree_probe_z(pbuf.view_of())
+    assert !probe_empty.has_blood
+    assert probe_empty.ignored == 1
+    pbuf.push_str("100644 blob $o1\tsrc/main.blood")
+    pbuf.push_byte(0)
+    let probe_hit = parse_ls_tree_probe_z(pbuf.view_of())
+    assert probe_hit.has_blood
+    assert probe_hit.ignored == 1
+
+    let over = MAX_BLOB_BYTES + 1
+    let buf = std.bytes.Bytes.with_capacity(1024)
+    let lines: Vec<str> = [
+        "100644 blob $o1     120\tsrc/my file.blood",
+        "100755 blob $o2 45\tbin/run.blood",
+        "120000 blob $o3 12\tsrc/link.blood",
+        "160000 commit $o3 -\tsub/mod",
+        "100644 blob $o3 99\ttarget/gen.blood",
+        "100644 blob $o3 $over\tsrc/huge.blood",
+        "100644 blob $o3     BAD\tsrc/omitted.blood",
+        "100644 blob $o3 200\tsrc/helper.rs",
+        "100644 blob $o3 50\tsrc/my util.c",
+        "100644 blob $o3 30\tMakefile",
+        "100644 blob $o3 900\tREADME.md",
+        "100644 blob $o3 800\tdocs/example.rs",
+        "100644 blob $o3 700\tvendor/dep.rs",
+        "100644 blob $o3 600\tgen/out.rs",
+        "100644 blob $o3 500\tpackage.json",
+        "100644 blob $o3 400\tCargo.lock",
+        "100644 blob $o3 300\tlogo.png",
+        "100644 blob $o3 250\tweb/app.min.js",
+        "100644 blob $o3     BAD\tsrc/giant.c",
+        "100644 blob $o3 9999\tnode_modules/pkg/index.js",
+        "120000 blob $o3 500\tsrc/link.rs",
+    ]
+    for ln in lines {
+        buf.push_str(ln)
+        buf.push_byte(0)
+    }
+    let parsed = parse_ls_tree_z(buf.view_of())
+    assert parsed.tree.status == "ok"
+    assert parsed.tree.files.len() == 2
+    assert parsed.tree.files[0].path == "src/my file.blood"
+    assert parsed.tree.files[0].size == 120
+    assert parsed.tree.files[1].path == "bin/run.blood"
+    assert parsed.tree.files[1].size == 45
+    assert parsed.tree.ignored == 1
+    assert parsed.tree.oversized == .Some(2)
+    assert parsed.other_bytes == 280
+}
+
+test "verify accepts all 5 forges, rejects forge tokens, and build_snapshot deduplicates cross-forge" {
+    let pats = VerifyPatterns.compile()?
+    assert pats.find_forbidden("glpat-0123456789abcdefghij").is_some()
+    assert pats.find_forbidden("glpat-short").is_none()
+    assert pats.find_forbidden("export GITLAB_TOKEN=x").is_some()
+    assert pats.find_forbidden("export CODEBERG_TOKEN=x").is_some()
+
+    let b_core = must_count("namespace corelib\npub fn init() {}\n")
+    let b_shared = must_count("namespace app\npub fn main() {}\npub fn run() {}\n")
+    let b_tg = must_count("namespace tg\npub fn a() {}\n")
+    let b_cb = must_count("namespace cb\npub fn b() {}\n")
+    let b_sh = must_count("namespace sh\npub fn c() {}\n")
+
+    let blobs: Map<str, Option<BlobEntry>> = Map.new()
+    blobs.insert(b_core.canon.clone(), .Some(b_core.clone()))
+    blobs.insert(b_shared.canon.clone(), .Some(b_shared.clone()))
+    blobs.insert(b_tg.canon.clone(), .Some(b_tg.clone()))
+    blobs.insert(b_cb.canon.clone(), .Some(b_cb.clone()))
+    blobs.insert(b_sh.canon.clone(), .Some(b_sh.clone()))
+
+    let o_core = repeat_char("1", 40)
+    let o_gh = repeat_char("2", 40)
+    let o_gl = repeat_char("3", 40)
+
+    // Cross-forge deduplication: alice/foo and gitlab.com/alice/foo share the exact same blob.
+    let meta: Map<str, RepoMeta> = Map.new()
+    meta.insert("anomalyco/blood", mk_forge_test_meta("anomalyco/blood", o_core, "2026-12-12T00:00:00Z"))
+    meta.insert("alice/foo", mk_forge_test_meta("alice/foo", o_gh, "2026-12-15T00:00:00Z"))
+    meta.insert("gitlab.com/alice/foo", mk_forge_test_meta("gitlab.com/alice/foo", o_gl, "2026-12-15T00:00:00Z"))
+
+    let trees: Map<str, TreeEntry> = Map.new()
+    trees.insert("anomalyco/blood@$o_core", TreeEntry {
+        status: "ok",
+        files: [TreeFile { path: "src/lib.blood", size: 35, oid: b_core.canon.clone() }],
+        ignored: 0,
+        oversized: .Some(0),
+        error: .None,
+    })
+    trees.insert("alice/foo@$o_gh", TreeEntry {
+        status: "ok",
+        files: [TreeFile { path: "src/main.blood", size: 46, oid: b_shared.canon.clone() }],
+        ignored: 0,
+        oversized: .Some(0),
+        error: .None,
+    })
+    trees.insert("gitlab.com/alice/foo@$o_gl", TreeEntry {
+        status: "ok",
+        files: [TreeFile { path: "src/main.blood", size: 46, oid: b_shared.canon.clone() }],
+        ignored: 0,
+        oversized: .Some(0),
+        error: .None,
+    })
+
+    let dedup_snap = build_snapshot("2026-12-24T04:00:00Z", meta, trees, blobs, [], [], 0, 0)?
+    assert dedup_snap.totals.repos == 3
+    assert dedup_snap.totals.lines == 5
+    assert dedup_snap.totals.gross_lines == 8
+    assert dedup_snap.totals.duplicate_lines == 3
+    assert dedup_snap.totals.owners == 3
+    assert dedup_snap.totals.community_owners == 2
+    let rebuilt = meta_from_snapshot(dedup_snap)
+    let .Some(gl_m) = rebuilt.lookup("gitlab.com/alice/foo") else {
+        assert false
+        return
+    }
+    assert gl_m.owner == "gitlab.com/alice"
+
+    // Snapshot with all 5 forges passes check_snapshot_invariants.
+    let o_tg = repeat_char("4", 40)
+    let o_cb = repeat_char("5", 40)
+    let o_sh = repeat_char("6", 40)
+    meta.insert("tangled.org/jfa.dev/jxl.blood", mk_forge_test_meta("tangled.org/jfa.dev/jxl.blood", o_tg, "2026-12-16T00:00:00Z"))
+    meta.insert("codeberg.org/bob/tool", mk_forge_test_meta("codeberg.org/bob/tool", o_cb, "2026-12-17T00:00:00Z"))
+    meta.insert("git.sr.ht/~carol/lib", mk_forge_test_meta("git.sr.ht/~carol/lib", o_sh, "2026-12-18T00:00:00Z"))
+    trees.insert("tangled.org/jfa.dev/jxl.blood@$o_tg", TreeEntry {
+        status: "ok",
+        files: [TreeFile { path: "src/a.blood", size: 28, oid: b_tg.canon.clone() }],
+        ignored: 0,
+        oversized: .Some(0),
+        error: .None,
+    })
+    trees.insert("codeberg.org/bob/tool@$o_cb", TreeEntry {
+        status: "ok",
+        files: [TreeFile { path: "src/b.blood", size: 28, oid: b_cb.canon.clone() }],
+        ignored: 0,
+        oversized: .Some(0),
+        error: .None,
+    })
+    trees.insert("git.sr.ht/~carol/lib@$o_sh", TreeEntry {
+        status: "ok",
+        files: [TreeFile { path: "src/c.blood", size: 28, oid: b_sh.canon.clone() }],
+        ignored: 0,
+        oversized: .Some(0),
+        error: .None,
+    })
+
+    let all_snap = build_snapshot("2026-12-24T04:00:00Z", meta, trees, blobs, [], [], 0, 0)?
+    let hist = core.HistoryFile {
+        schema_version: SCHEMA_VERSION,
+        updated_at: "2026-12-24T04:00:00Z",
+        points: [summary_point(all_snap)],
+    }
+    assert (try check_snapshot_invariants(all_snap, hist)).is_ok()
+
+    // Cached earlier created_at wins over later HTML fallback.
+    let info = default_forge_info("tangled.org/jfa.dev/jxl.blood")
+    info.created_at = "2026-12-20T00:00:00Z"
+    let cached = CachedForgeMeta {
+        oid: o_tg.clone(),
+        other_bytes: 50,
+        created_at: "2026-12-14T00:00:00Z",
+        pushed_at: "2026-12-19T00:00:00Z",
+    }
+    let ts = resolve_forge_timestamps(info, .Some(cached.clone()), "2026-12-21T00:00:00Z")
+    assert ts.0 == "2026-12-14T00:00:00Z"
+    assert ts.1 == "2026-12-21T00:00:00Z"
+
+    // Verified cached tree requires matching forge_meta OID (prevents stale/zero other_bytes).
+    let ver_tree = TreeEntry {
+        status: "ok",
+        files: [TreeFile { path: "src/a.blood", size: 28, oid: b_tg.canon.clone() }],
+        ignored: 0,
+        oversized: .Some(0),
+        error: .None,
+    }
+    let h_none = is_forge_tree_cache_hit(ver_tree, blobs, .None, o_tg)
+    assert !h_none.0 && !h_none.1
+    let h_stale = is_forge_tree_cache_hit(ver_tree, blobs, .Some(cached.clone()), o_cb)
+    assert !h_stale.0 && !h_stale.1
+    let h_ok = is_forge_tree_cache_hit(ver_tree, blobs, .Some(cached), o_tg)
+    assert h_ok.0 && h_ok.1
+
+    let b_plain = must_count("just plain notes\n")
+    blobs.insert(b_plain.canon.clone(), .Some(b_plain.clone()))
+    let unver_tree = TreeEntry {
+        status: "ok",
+        files: [TreeFile { path: "notes.blood", size: 17, oid: b_plain.canon.clone() }],
+        ignored: 0,
+        oversized: .Some(0),
+        error: .None,
+    }
+    let h_unver = is_forge_tree_cache_hit(unver_tree, blobs, .None, o_tg)
+    assert h_unver.0 && !h_unver.1
+
+    // enqueue_forge_info enforces max_queue for new entries while still updating existing ones.
+    let q_infos: Map<str, ForgeRepoInfo> = Map.new()
+    let q_list: Vec<(str, bool)> = []
+    enqueue_forge_info(mut q_infos, mut q_list, default_forge_info("gitlab.com/a/one"), true, 1)
+    enqueue_forge_info(mut q_infos, mut q_list, default_forge_info("gitlab.com/a/two"), true, 1)
+    assert q_list.len() == 1
+    let detail_one = default_forge_info("gitlab.com/a/one")
+    detail_one.stars = 42
+    detail_one.has_detail = true
+    enqueue_forge_info(mut q_infos, mut q_list, detail_one, true, 1)
+    assert q_list.len() == 1
+    let .Some(got_one) = q_infos.lookup("gitlab.com/a/one") else {
+        assert false
+        return
+    }
+    assert got_one.stars == 42
+}
