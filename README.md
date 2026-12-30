@@ -16,7 +16,7 @@ The entire collector, static site generator, Open Graph PNG/TrueType renderer, v
 
 ## Build and run
 
-Requires `blood` `0.0.22` (plus Clang with `wasm32` target support and `wasm-ld` to build the browser module).
+Requires `blood` `0.0.28` (plus Clang with `wasm32` target support and `wasm-ld` to build the browser module).
 
 ```sh
 # Check, lint, and test the workspace
