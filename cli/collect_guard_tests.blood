@@ -1,0 +1,197 @@
+namespace cmd
+
+test "is_padded_blob and count_blob reject blank and repetitive padding while keeping real code" {
+    // 1,200 lines of repeated `hmm` inside a function (4 distinct lines).
+    let rep = std.bytes.Bytes.with_capacity(8192)
+    rep.push_str("namespace demo.n0001\n\npub fn think(x: ()) {\n")
+    for _ in 0..1200u64 {
+        rep.push_str("hmm\n")
+    }
+    rep.push_str("}\n")
+    assert count_blob(rep.view_of()).is_none()
+
+    // Short 4-line repeating cycle with CRLF and varying indentation.
+    let cyc = std.bytes.Bytes.with_capacity(16_384)
+    cyc.push_str("namespace demo.cyc\r\n")
+    for i in 0..1200u64 {
+        let m = i % 4
+        if m == 0 { cyc.push_str("  let a = 1  \r\n") }
+        else if m == 1 { cyc.push_str("    let b = 2\r\n") }
+        else if m == 2 { cyc.push_str("let c = 3\r\n") }
+        else { cyc.push_str("\tlet d = 4\r\n") }
+    }
+    assert count_blob(cyc.view_of()).is_none()
+
+    // Blank-line bomb (>95% empty lines).
+    let blank = std.bytes.Bytes.with_capacity(2048)
+    blank.push_str("namespace demo.blank\n")
+    for _ in 0..1200u64 {
+        blank.push_byte('\n')
+    }
+    assert count_blob(blank.view_of()).is_none()
+
+    // Repeated comment bomb.
+    let cmt = std.bytes.Bytes.with_capacity(16_384)
+    cmt.push_str("namespace demo.cmt\n")
+    for _ in 0..1200u64 {
+        cmt.push_str("// filler\n")
+    }
+    assert count_blob(cmt.view_of()).is_none()
+
+    // Unique comments masking 1,050 identical code lines.
+    let masked = std.bytes.Bytes.with_capacity(32_768)
+    masked.push_str("namespace demo.masked\n")
+    for i in 0..1050u64 {
+        masked.push_str("// note $i\n")
+        masked.push_str("noop()\n")
+    }
+    assert count_blob(masked.view_of()).is_none()
+
+    // Below PADDING_MIN_LINES stays counted.
+    let small = std.bytes.Bytes.with_capacity(4096)
+    small.push_str("namespace demo.small\n")
+    for _ in 0..500u64 {
+        small.push_str("hmm\n")
+    }
+    let .Some(sb) = count_blob(small.view_of()) else { assert false; return }
+    assert sb.lines == 501 && sb.code_lines == 501
+
+    // Genuine 1,200-line file with varied code stays counted.
+    let real = std.bytes.Bytes.with_capacity(32_768)
+    real.push_str("namespace demo.real\n")
+    for i in 0..1200u64 {
+        real.push_str("pub const V$i: u64 = $i\n")
+    }
+    let .Some(rb) = count_blob(real.view_of()) else { assert false; return }
+    assert rb.lines == 1201 && rb.code_lines == 1201
+
+    // Genuine 1,100-line doc-comment file with distinct comments stays counted.
+    let docs = std.bytes.Bytes.with_capacity(32_768)
+    docs.push_str("namespace demo.docs\n")
+    for i in 0..1100u64 {
+        docs.push_str("/// Section $i describes a distinct invariant.\n")
+    }
+    let .Some(db) = count_blob(docs.view_of()) else { assert false; return }
+    assert db.lines == 1101 && db.code_lines == 1
+}
+
+test "parse_exclude_repos, filtering, and CollectOpts guard flags" {
+    let ex = parse_exclude_repos("# header\n\n  Acme/Padded  # inline note\nfoo/bar\n")?
+    assert ex.len() == 2
+    assert is_excluded_repo("acme/padded", ex)
+    assert is_excluded_repo("ACME/PADDED", ex)
+    assert is_excluded_repo("foo/bar", ex)
+    assert !is_excluded_repo("acme/real", ex)
+    assert !is_excluded_repo("anomalyco/blood", ex)
+
+    assert (try parse_exclude_repos("not-a-repo\n")).is_err()
+    assert (try parse_exclude_repos("anomalyco/blood\n")).is_err()
+    assert (try parse_exclude_repos("AnomalyCo/Blood\n")).is_err()
+
+    let (kept, removed) = filter_excluded_names(["anomalyco/blood", "Acme/Padded", "acme/real"], ex)
+    assert kept == ["anomalyco/blood", "acme/real"]
+    assert removed == 1
+
+    let defs = cli.parse<CollectOpts>([])?
+    defs.validate()?
+    assert defs.exclude_repos_path is .None
+    assert defs.max_repo_mib == DEFAULT_MAX_REPO_MIB
+    assert max_repo_mib_to_bytes(DEFAULT_MAX_REPO_MIB) == 2560 * 1024 * 1024
+
+    let custom = cli.parse<CollectOpts>(["--exclude-repos", "list.txt", "--max-repo-mib", "512"])?
+    custom.validate()?
+    assert custom.exclude_repos_path == .Some("list.txt")
+    assert custom.max_repo_mib == 512
+
+    let empty_ex = cli.parse<CollectOpts>(["--exclude-repos", ""])?
+    assert (try empty_ex.validate()).is_err()
+    let zero_mib = cli.parse<CollectOpts>(["--max-repo-mib", "0"])?
+    assert (try zero_mib.validate()).is_err()
+    let huge_mib = cli.parse<CollectOpts>(["--max-repo-mib", "18446744073709551615"])?
+    assert (try huge_mib.validate()).is_err()
+
+    let oid = "0123456789abcdef0123456789abcdef01234567"
+    let big: Vec<TreeFile> = [
+        TreeFile { path: "a.blood", size: std.u64.MAX - 5, oid: oid.clone() },
+        TreeFile { path: "b.blood", size: 100, oid: oid.clone() },
+    ]
+    assert repo_total_bytes(big.view_of()) == std.u64.MAX
+}
+
+test "parse_manifest_unloaded and scoped path filtering" {
+    let raw = r#"// unloaded: ["ignored_comment"]
+Package {
+    name: "demo",
+    note: "unloaded: [\"ignored_string\"]",
+    nested: Inner { unloaded: ["ignored_nested"] },
+    unloaded: [
+        "./thoughts/",
+        "../escape",
+        "a/../b",
+        "",
+        "fixtures/*.blood", // trailing comment
+        "deep/**",
+        "thoughts",
+    ],
+}
+"#
+    let pats = parse_manifest_unloaded(std.bytes.of_str(raw))
+    assert pats == ["thoughts", "fixtures/*.blood", "deep/**"]
+
+    // Binary manifest returns empty.
+    let bin = std.bytes.Bytes.with_capacity(32)
+    bin.push_str("Package { unloaded: [\"x\"] }")
+    bin.push_byte(0)
+    assert parse_manifest_unloaded(bin.view_of()).is_empty()
+
+    let oid_root = "1111111111111111111111111111111111111111"
+    let oid_sub = "2222222222222222222222222222222222222222"
+    let oid_f = "3333333333333333333333333333333333333333"
+    let files: Vec<TreeFile> = [
+        TreeFile { path: "package.blood", size: 100, oid: oid_root.clone() },
+        TreeFile { path: "src/main.blood", size: 200, oid: oid_f.clone() },
+        TreeFile { path: "thoughts/0001.blood", size: 4_000_000, oid: oid_f.clone() },
+        TreeFile { path: "thoughts/sub/0002.blood", size: 4_000_000, oid: oid_f.clone() },
+        TreeFile { path: "thoughts_extra/keep.blood", size: 50, oid: oid_f.clone() },
+        TreeFile { path: "fixtures/bad.blood", size: 50, oid: oid_f.clone() },
+        TreeFile { path: "fixtures/nested/keep.blood", size: 50, oid: oid_f.clone() },
+        TreeFile { path: "deep/a/b/c.blood", size: 50, oid: oid_f.clone() },
+        TreeFile { path: "pkg/http/package.blood", size: 80, oid: oid_sub.clone() },
+        TreeFile { path: "pkg/http/refusals/r1.blood", size: 50, oid: oid_f.clone() },
+        TreeFile { path: "pkg/http/local_skip/x.blood", size: 50, oid: oid_f.clone() },
+        TreeFile { path: "pkg/http/client.blood", size: 50, oid: oid_f.clone() },
+        TreeFile { path: "local_skip/outside.blood", size: 50, oid: oid_f.clone() },
+    ]
+    let cache: Map<str, Vec<str>> = Map.new()
+    cache.insert(oid_root, pats)
+    cache.insert(oid_sub, ["pkg/http/refusals/*.blood", "local_skip"])
+
+    let scopes = collect_unloaded_scopes(files.view_of(), cache)
+    let .Some((kept, dropped)) = filter_unloaded_files(files.view_of(), scopes.view_of()) else {
+        assert false
+        return
+    }
+    assert dropped == 6
+    let kept_paths: Vec<str> = []
+    for f in kept { kept_paths.push(f.path.clone()) }
+    assert kept_paths == [
+        "package.blood",
+        "src/main.blood",
+        "thoughts_extra/keep.blood",
+        "fixtures/nested/keep.blood",
+        "pkg/http/package.blood",
+        "pkg/http/client.blood",
+        "local_skip/outside.blood",
+    ]
+
+    // JSON round-trip and in-memory tree pruning.
+    let enc = encode_unloaded_json(cache)
+    let dec = decode_unloaded_json(enc)?
+    assert dec.len() == 2
+    let trees: Map<str, TreeEntry> = Map.new()
+    trees.insert("acme/demo@deadbeef", TreeEntry { status: "ok", files, ignored: 0, oversized: .Some(0), error: .None })
+    let (df, dr) = apply_unloaded_trees(mut trees, dec)
+    assert df == 6 && dr == 1
+    let .Some(te) = trees.get_view("acme/demo@deadbeef") else { assert false; return }
+    assert te.files.len() == 7 && te.ignored == 0
+}

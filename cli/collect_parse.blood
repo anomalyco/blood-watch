@@ -57,6 +57,12 @@ pub struct CollectOpts {
     /// Rebuild snapshot from cached trees/blobs and a latest.json
     @cli.Command(value_name: "FILE")
     pub offline_from: Option<str>
+    /// Optional owner/repo exclusion list (auto-loads .local/exclude-repos.txt when present)
+    @cli.Command(long: "exclude-repos", env: "BLOOD_WATCH_EXCLUDE_REPOS", value_name: "PATH")
+    pub exclude_repos_path: Option<str>
+    /// Skip non-core repos whose loaded .blood files exceed this uncompressed size in MiB
+    @cli.Command(long: "max-repo-mib", env: "BLOOD_WATCH_MAX_REPO_MIB", default: "2560", value_name: "MIB")
+    pub max_repo_mib: u64
 }
 
 /// Validates domain bounds on parsed `CollectOpts`.
@@ -68,6 +74,15 @@ pub fn CollectOpts.validate(opts: CollectOpts) fails { CliError } {
     if opts.cache_dir.is_empty() { fail .Usage { msg: "--cache-dir must not be empty" } }
     if opts.offline_from is .Some(p) && p.is_empty() {
         fail .Usage { msg: "--offline-from must not be empty" }
+    }
+    if opts.exclude_repos_path is .Some(p) && p.is_empty() {
+        fail .Usage { msg: "--exclude-repos must not be empty" }
+    }
+    if opts.max_repo_mib == 0 {
+        fail .Usage { msg: "--max-repo-mib must be at least 1" }
+    }
+    if opts.max_repo_mib > std.u64.MAX / (1024 * 1024) {
+        fail .Usage { msg: "--max-repo-mib is too large" }
     }
 }
 
@@ -483,7 +498,7 @@ priv fn has_inline_syntax(data: [u8]) -> bool {
 }
 
 /// Computes `(canon_sha1, physical_lines, code_lines, sig_flag)` for a raw blob,
-/// returning `.None` if the blob contains a NUL byte (binary).
+/// returning `.None` if the blob is binary (contains a NUL byte) or padded (`is_padded_blob`).
 pub fn count_blob(data: [u8]) -> Option<BlobEntry> {
     let n = data.len()
     for i in 0..n {
@@ -503,6 +518,7 @@ pub fn count_blob(data: [u8]) -> Option<BlobEntry> {
     let canon = std.enc.hex_str(digest)
 
     let newlines: u64 = 0
+    let non_empty: u64 = 0
     let code: u64 = 0
     let has_manifest = false
     let has_header = false
@@ -520,6 +536,7 @@ pub fn count_blob(data: [u8]) -> Option<BlobEntry> {
                 s += 1
             }
             if s < i {
+                non_empty += 1
                 let is_comment = s + 1 < i && data[s] == '/' && data[s + 1] == '/'
                 if !is_comment {
                     code += 1
@@ -546,6 +563,9 @@ pub fn count_blob(data: [u8]) -> Option<BlobEntry> {
     }
 
     let lines = newlines + (if n > 0 && data[n - 1] != '\n' { 1 } else { 0 })
+    if is_padded_blob(data, lines, non_empty, code) {
+        return .None
+    }
     let sig: i64 = if has_manifest {
         2
     } else if has_header {

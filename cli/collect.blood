@@ -122,6 +122,35 @@ priv fn load_blobs_cache(path: str) -> Map<str, Option<BlobEntry>> needs { std.s
     }
 }
 
+priv fn load_unloaded_cache(path: str) -> Map<str, Vec<str>> needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let exists = std.sys.Fs.exists(path) catch { e => fail cli_io_err("stat", e) }
+    if !exists {
+        return Map.new()
+    }
+    let raw = std.sys.Fs.read(path) catch { e => fail cli_io_err("read", e) }
+    decode_unloaded_json(raw) catch {
+        e => {
+            log_msg("warn: ignoring invalid JSON in $path: ${e.format()}")
+            Map.new()
+        }
+    }
+}
+
+priv fn load_exclude_repos(path_opt: Option<str>) -> Set<str> needs { std.sys.Fs } fails { CliError } {
+    let path = match path_opt {
+        .Some(p) => p
+        .None => {
+            let has_default = std.sys.Fs.exists(DEFAULT_EXCLUDE_REPOS_PATH) catch { e => fail cli_io_err("stat", e) }
+            if !has_default {
+                return Set.new()
+            }
+            DEFAULT_EXCLUDE_REPOS_PATH.clone()
+        }
+    }
+    let text = read_text(path)?
+    parse_exclude_repos(text)?
+}
+
 priv fn load_stars_cache(path: str) -> Map<str, CachedStarPage> needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
     let exists = std.sys.Fs.exists(path) catch { e => fail cli_io_err("stat", e) }
     if !exists {
@@ -642,11 +671,17 @@ priv fn make_blob_job(repo: str, wanted: [(str, u64)]) -> Option<BlobJob> {
     .Some(BlobJob { repo: repo.clone(), oids, sizes, is_sha256 })
 }
 
+priv struct CatFileOut {
+    pub blobs: Vec<(str, Option<BlobEntry>)>
+    pub unloaded: Vec<(str, Vec<str>)>
+}
+
 priv fn read_cat_file_blobs(
     tmp_dir: str,
     git_env: Vec<str>,
     job: BlobJob,
-) -> Vec<(str, Option<BlobEntry>)> needs { std.sys.Process } fails { CliError } {
+    parse_manifests: bool,
+) -> CatFileOut needs { std.sys.Process } fails { CliError } {
     let cmd = std.sys.command("git")
     std.sys.arg(mut cmd, "cat-file")
     std.sys.arg(mut cmd, "--batch")
@@ -662,7 +697,7 @@ priv fn read_cat_file_blobs(
     let child = std.sys.spawn_io(cmd, opts) catch {
         e => fail cli_io_err("git cat-file spawn", e)
     }
-    let res = try read_cat_file_loop(mut child, job)
+    let res = try read_cat_file_loop(mut child, job, parse_manifests)
     match res {
         .Err(e) => {
             child.abort()
@@ -684,8 +719,10 @@ priv fn read_cat_file_blobs(
 priv fn read_cat_file_loop(
     mut child: std.sys.IoChild,
     job: BlobJob,
-) -> Vec<(str, Option<BlobEntry>)> fails { CliError } {
+    parse_manifests: bool,
+) -> CatFileOut fails { CliError } {
     let results: Vec<(str, Option<BlobEntry>)> = Vec.with_capacity(job.oids.len())
+    let unloaded: Vec<(str, Vec<str>)> = []
     let buf = std.bytes.Bytes.with_capacity(65_536)
     let req = std.bytes.Bytes.with_capacity(80)
     for i in 0..job.oids.len() {
@@ -706,8 +743,15 @@ priv fn read_cat_file_loop(
                         if !job.is_sha256 && entry.canon != oid {
                             fail .Fail { msg: "sha1 mismatch for $oid" }
                         }
+                        if parse_manifests {
+                            let pats = parse_manifest_unloaded(buf.view_of()[data_start..data_end])
+                            unloaded.push((oid.clone(), pats))
+                        }
                         results.push((oid.clone(), .Some(entry)))
                     } else {
+                        if parse_manifests {
+                            unloaded.push((oid.clone(), []))
+                        }
                         results.push((oid.clone(), .None))
                     }
                     buf.consume(consumed)
@@ -724,7 +768,7 @@ priv fn read_cat_file_loop(
             }
         }
     }
-    results
+    CatFileOut { blobs: results, unloaded }
 }
 
 priv fn make_git_fetch_cmd(tmp_dir: str, git_env: Vec<str>, repo: str, oids: [str], from: u64, to: u64) -> std.sys.Command {
@@ -755,12 +799,15 @@ priv fn fetch_blobs_parallel(
     need_blobs: [(str, Vec<(str, u64)>)],
     workers: u64,
     mut blobs: Map<str, Option<BlobEntry>>,
-) -> (Set<str>, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    parse_manifests: bool,
+    mut unloaded_cache: Map<str, Vec<str>>,
+) -> (Set<str>, u64, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let failed: Set<str> = Set.new()
     let updated_blobs: u64 = 0
+    let updated_unloaded: u64 = 0
     let total = need_blobs.len()
     if total == 0 {
-        return (failed, 0)
+        return (failed, 0, 0)
     }
     let counts: Vec<(str, u64)> = Vec.with_capacity(total)
     for item in need_blobs {
@@ -890,15 +937,21 @@ priv fn fetch_blobs_parallel(
         // 3. Stream blobs out via `git cat-file --batch`, count/verify, and remove temp dirs.
         for j in 0..jobs.len() {
             if ok_flags[j] {
-                match try read_cat_file_blobs(dirs[j], git_env, jobs[j]) {
+                match try read_cat_file_blobs(dirs[j], git_env, jobs[j], parse_manifests) {
                     .Err(e) => {
                         log_msg("  blob fetch failed for ${jobs[j].repo}: ${e.message()}")
                         let _ = failed.insert(jobs[j].repo.clone())
                     }
                     .Ok(got) => {
-                        updated_blobs += got.len()
-                        for pair in got {
+                        updated_blobs += got.blobs.len()
+                        for pair in got.blobs {
                             blobs.insert(pair.0.clone(), pair.1.clone())
+                        }
+                        if parse_manifests {
+                            updated_unloaded += got.unloaded.len()
+                            for up in got.unloaded {
+                                unloaded_cache.insert(up.0.clone(), up.1.clone())
+                            }
                         }
                     }
                 }
@@ -912,7 +965,7 @@ priv fn fetch_blobs_parallel(
         log_msg("  blobs $done/$total repos")
         start = end
     }
-    (failed, updated_blobs)
+    (failed, updated_blobs, updated_unloaded)
 }
 
 priv fn fetch_stars_and_releases(
@@ -1119,13 +1172,43 @@ priv fn run_offline(opts: CollectOpts, src_path: str) needs { std.sys.Fs, std.sy
     let src = std.json.decode_bytes<core.Snapshot>(src_raw) catch {
         e => fail .Fail { msg: "invalid snapshot JSON in $src_path: ${e.format()}" }
     }
+    let excluded = load_exclude_repos(opts.exclude_repos_path)?
+    let max_repo_bytes = max_repo_mib_to_bytes(opts.max_repo_mib)
     let trees_path = host_join(opts.cache_dir, "trees.json.gz")
     let blobs_path = host_join(opts.cache_dir, "blobs.json.gz")
+    let unloaded_path = host_join(opts.cache_dir, "unloaded.json")
     let trees = load_trees_cache(trees_path)?
     let blobs = load_blobs_cache(blobs_path)?
+    let unloaded_cache = load_unloaded_cache(unloaded_path)?
     log_msg("offline cache loaded: ${trees.len()} trees, ${blobs.len()} blobs")
 
-    let meta = meta_from_snapshot(src)
+    let (meta_ex, ex_n) = filter_excluded_meta(meta_from_snapshot(src), excluded)
+    if ex_n > 0 {
+        log_msg("excluded: $ex_n repo(s) skipped via exclude list")
+    }
+    let (ul_files, ul_repos) = apply_unloaded_trees(mut trees, unloaded_cache)
+    if ul_files > 0 {
+        log_msg("unloaded: skipped $ul_files file(s) across $ul_repos repo(s)")
+    }
+    let meta: Map<str, RepoMeta> = Map.with_capacity(meta_ex.len())
+    let omk = meta_ex.keys_view()
+    let omv = meta_ex.values_view()
+    for i in 0..omk.len() {
+        let name = omk[i]
+        let key = "$name@${omv[i].oid}"
+        if std.text.ascii_lower_str(name) != CORE_REPO {
+            if trees.get_view(key) is .Some(t) {
+                if t.status == "ok" {
+                    let rb = repo_total_bytes(t.files.view_of())
+                    if rb > max_repo_bytes {
+                        log_msg("warn: skipping $name: ${rb / (1024 * 1024)} MiB exceeds --max-repo-mib ${opts.max_repo_mib}")
+                        continue
+                    }
+                }
+            }
+        }
+        meta.insert(name.clone(), omv[i].clone())
+    }
     let truncated = src.coverage.excluded_truncated_repos
     let errors = src.coverage.excluded_error_repos
     let snap = build_snapshot(
@@ -1144,28 +1227,73 @@ priv fn run_offline(opts: CollectOpts, src_path: str) needs { std.sys.Fs, std.sy
     }
 }
 
+priv fn collect_missing_blobs(files: [TreeFile], blobs: Map<str, Option<BlobEntry>>) -> Vec<(str, u64)> {
+    let missing: Vec<(str, u64)> = []
+    for tf in files {
+        if !blobs.contains(tf.oid) {
+            missing.push((tf.oid.clone(), tf.size))
+        }
+    }
+    if missing.is_empty() && !files.is_empty() && !is_verified_blood_repo(files, blobs) {
+        let seeded: Vec<(u64, str)> = []
+        for tf in files {
+            if blobs.get_view(tf.oid) is .Some(slot) {
+                if slot is .Some(b) {
+                    if b.sig == -1 {
+                        seeded.push((tf.size, tf.oid.clone()))
+                    }
+                }
+            }
+        }
+        seeded.sort_by { a, b =>
+            if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { std.text.cmp(a.1, b.1) }
+        }
+        let take_n: u64 = if seeded.len() < 3 { seeded.len() } else { 3 }
+        for si in 0..take_n {
+            missing.push((seeded[si].1.clone(), seeded[si].0))
+        }
+    }
+    missing
+}
+
 priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { CliError } {
     let t_total = std.sys.Clock.now()
+    let excluded = load_exclude_repos(opts.exclude_repos_path)?
+    let max_repo_bytes = max_repo_mib_to_bytes(opts.max_repo_mib)
     let known_path = host_join(opts.cache_dir, "known_repos.json")
     let trees_path = host_join(opts.cache_dir, "trees.json.gz")
     let blobs_path = host_join(opts.cache_dir, "blobs.json.gz")
+    let unloaded_path = host_join(opts.cache_dir, "unloaded.json")
     let stars_path = host_join(opts.cache_dir, "stars.json")
     let releases_path = host_join(opts.cache_dir, "releases.json")
 
     let t_load = std.sys.Clock.now()
-    let known = load_known_repos(known_path)?
+    let raw_known = load_known_repos(known_path)?
+    let known: Set<str> = Set.new()
+    let ex_known: u64 = 0
+    for r in raw_known.items_view() {
+        if is_excluded_repo(r, excluded) {
+            ex_known += 1
+        } else {
+            let _ = known.insert(r.clone())
+        }
+    }
     let trees = load_trees_cache(trees_path)?
     let blobs = load_blobs_cache(blobs_path)?
+    let unloaded_cache = load_unloaded_cache(unloaded_path)?
     log_msg("cache load: ${known.len()} known repos, ${trees.len()} trees, ${blobs.len()} blobs (${elapsed_since(t_load)})")
 
     let t_disc = std.sys.Clock.now()
     let disc = discover_repos(known, opts.skip_discovery, opts.skip_code_search, opts.max_code_pages)
-    let candidates = disc.0
+    let (candidates, ex_cand) = filter_excluded_names(disc.0.view_of(), excluded)
     log_msg("discovery: ${candidates.len()} candidates (+${disc.1} new) (${elapsed_since(t_disc)})")
 
     let t_meta = std.sys.Clock.now()
     let meta_res = fetch_repo_metadata(candidates.view_of(), opts.gql_workers)
-    let meta = meta_res.0
+    let (meta, ex_meta) = filter_excluded_meta(meta_res.0, excluded)
+    if ex_known + ex_cand + ex_meta > 0 {
+        log_msg("excluded: skipped via exclude list (known=$ex_known, candidates=$ex_cand, renamed=$ex_meta)")
+    }
     let unavailable = meta_res.1
     let transient_failed = meta_res.2
     let meta_note = if transient_failed.is_empty() {
@@ -1228,13 +1356,55 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
     }
     log_msg("trees: ${need_tree.len()} requested, $stored_trees stored (${elapsed_since(t_trees)})")
 
-    // Find missing blobs per repo (and re-check up to 3 smallest seeded blobs when unverified).
+    // Prefetch `package.blood` manifests for repos with uncached blobs (or exceeding the repo byte
+    // cap) so `unloaded` paths are skipped before downloading their remaining blobs.
+    let need_manifests: Vec<(str, Vec<(str, u64)>)> = []
+    let total_manifests: u64 = 0
+    for i in 0..mk.len() {
+        let name = mk[i]
+        let key = "$name@${mv[i].oid}"
+        let .Some(t) = trees.get_view(key) else { continue }
+        if t.status != "ok" || t.files.is_empty() { continue }
+        let has_missing = false
+        let pkgs: Vec<(str, u64)> = []
+        for tf in t.files {
+            if !has_missing && !blobs.contains(tf.oid) {
+                has_missing = true
+            }
+            if is_package_manifest(tf.path) && tf.size <= MAX_MANIFEST_BYTES && !unloaded_cache.contains(tf.oid) {
+                pkgs.push((tf.oid.clone(), tf.size))
+            }
+        }
+        if !pkgs.is_empty() && (has_missing || repo_total_bytes(t.files.view_of()) > max_repo_bytes) {
+            total_manifests += pkgs.len()
+            need_manifests.push((name.clone(), pkgs))
+        }
+    }
+    let manifest_failed: Set<str> = Set.new()
+    let updated_blobs: u64 = 0
+    let updated_unloaded: u64 = 0
+    if !need_manifests.is_empty() {
+        let t_mf = std.sys.Clock.now()
+        log_msg("fetching $total_manifests package.blood manifest(s) across ${need_manifests.len()} repos...")
+        let mf_res = fetch_blobs_parallel(need_manifests.view_of(), opts.blob_workers, mut blobs, true, mut unloaded_cache)
+        manifest_failed = mf_res.0
+        updated_blobs += mf_res.1
+        updated_unloaded += mf_res.2
+        log_msg("manifests: ${mf_res.2} inspected, ${manifest_failed.len()} failed repos (${elapsed_since(t_mf)})")
+    }
+
+    // Find missing blobs per repo (excluding `unloaded` paths and oversized repos),
+    // and re-check up to 3 smallest seeded blobs when unverified.
     let need_blobs: Vec<(str, Vec<(str, u64)>)> = []
+    let oversized_repos: Set<str> = Set.new()
     let truncated: u64 = 0
     let errors: u64 = 0
     let total_missing: u64 = 0
     for i in 0..mk.len() {
         let name = mk[i]
+        if manifest_failed.contains(name) {
+            continue
+        }
         let oid = mv[i].oid
         let key = "$name@$oid"
         let .Some(t) = trees.get_view(key) else {
@@ -1249,30 +1419,21 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
             errors += 1
             continue
         }
-        let missing: Vec<(str, u64)> = []
-        for tf in t.files {
-            if !blobs.contains(tf.oid) {
-                missing.push((tf.oid.clone(), tf.size))
-            }
+        let scopes = collect_unloaded_scopes(t.files.view_of(), unloaded_cache)
+        let filtered_opt = filter_unloaded_files(t.files.view_of(), scopes.view_of())
+        let is_core = std.text.ascii_lower_str(name) == CORE_REPO
+        let rb = match filtered_opt {
+            .Some((kept, _)) => repo_total_bytes(kept.view_of())
+            .None => repo_total_bytes(t.files.view_of())
         }
-        if missing.is_empty() && !t.files.is_empty() && !is_verified_blood_repo(t.files.view_of(), blobs) {
-            let seeded: Vec<(u64, str)> = []
-            for tf in t.files {
-                if blobs.get_view(tf.oid) is .Some(slot) {
-                    if slot is .Some(b) {
-                        if b.sig == -1 {
-                            seeded.push((tf.size, tf.oid.clone()))
-                        }
-                    }
-                }
-            }
-            seeded.sort_by { a, b =>
-                if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { std.text.cmp(a.1, b.1) }
-            }
-            let take_n: u64 = if seeded.len() < 3 { seeded.len() } else { 3 }
-            for si in 0..take_n {
-                missing.push((seeded[si].1.clone(), seeded[si].0))
-            }
+        if !is_core && rb > max_repo_bytes {
+            log_msg("warn: skipping $name: ${rb / (1024 * 1024)} MiB of .blood files exceeds --max-repo-mib ${opts.max_repo_mib}")
+            let _ = oversized_repos.insert(name.clone())
+            continue
+        }
+        let missing = match filtered_opt {
+            .Some((kept, _)) => collect_missing_blobs(kept.view_of(), blobs)
+            .None => collect_missing_blobs(t.files.view_of(), blobs)
         }
         if !missing.is_empty() {
             total_missing += missing.len()
@@ -1284,15 +1445,18 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
     if !need_blobs.is_empty() {
         log_msg("fetching $total_missing uncached .blood blobs across ${need_blobs.len()} repos...")
     }
-    let blob_res = fetch_blobs_parallel(need_blobs.view_of(), opts.blob_workers, mut blobs)
+    let blob_res = fetch_blobs_parallel(need_blobs.view_of(), opts.blob_workers, mut blobs, false, mut unloaded_cache)
     let failed_repos = blob_res.0
-    let updated_blobs = blob_res.1
-    log_msg("blobs: $updated_blobs stored, ${failed_repos.len()} failed repos (${elapsed_since(t_blobs)})")
+    for r in manifest_failed.items_view() {
+        let _ = failed_repos.insert(r.clone())
+    }
+    updated_blobs += blob_res.1
+    log_msg("blobs: ${blob_res.1} stored, ${failed_repos.len()} failed repos (${elapsed_since(t_blobs)})")
 
-    // Keep only repos whose blobs are completely fetched.
+    // Keep only repos whose blobs are completely fetched and within `--max-repo-mib`.
     let active_meta: Map<str, RepoMeta> = Map.with_capacity(meta.len())
     for i in 0..mk.len() {
-        if !failed_repos.contains(mk[i]) {
+        if !failed_repos.contains(mk[i]) && !oversized_repos.contains(mk[i]) {
             active_meta.insert(mk[i].clone(), mv[i].clone())
         }
     }
@@ -1314,15 +1478,20 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
     }
     let trees_dirty = stored_trees > 0 || trees.len() != trees_before
     let blobs_dirty = updated_blobs > 0
+    let unloaded_dirty = updated_unloaded > 0
     if trees_dirty {
         write_gzip_atomic(trees_path, encode_trees_json(trees))?
     }
     if blobs_dirty {
         write_gzip_atomic(blobs_path, encode_blobs_json(blobs))?
     }
+    if unloaded_dirty {
+        atomic_write(unloaded_path, encode_unloaded_json(unloaded_cache))?
+    }
     let trees_state = if trees_dirty { "written" } else { "unchanged" }
     let blobs_state = if blobs_dirty { "written" } else { "unchanged" }
-    log_msg("cache save: trees=$trees_state, blobs=$blobs_state (${elapsed_since(t_save)})")
+    let unloaded_state = if unloaded_dirty { "written" } else { "unchanged" }
+    log_msg("cache save: trees=$trees_state, blobs=$blobs_state, unloaded=$unloaded_state (${elapsed_since(t_save)})")
 
     let t_tail = std.sys.Clock.now()
     let tail_res = fetch_stars_and_releases(core_m.stars, stars_path, releases_path)?
@@ -1331,6 +1500,13 @@ priv fn run_online_locked(opts: CollectOpts) needs { std.sys.Fs, std.sys.Env, st
     log_msg("stars+releases: ${star_curve.len()} points (${tail_res.2} cached, ${tail_res.3} fetched), ${releases.len()} releases (${elapsed_since(t_tail)})")
 
     let t_snap = std.sys.Clock.now()
+    let (ul_files, ul_repos) = apply_unloaded_trees(mut trees, unloaded_cache)
+    if ul_files > 0 {
+        log_msg("unloaded: skipped $ul_files file(s) across $ul_repos repo(s)")
+    }
+    if !oversized_repos.is_empty() {
+        log_msg("oversized: skipped ${oversized_repos.len()} repo(s) above ${opts.max_repo_mib} MiB")
+    }
     let captured_at = core.epoch_secs_to_iso(now_epoch_secs())
     let snap = build_snapshot(
         captured_at,

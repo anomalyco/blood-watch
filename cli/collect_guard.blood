@@ -1,0 +1,591 @@
+namespace cmd
+
+/// Default local repository exclusion file, auto-loaded by `collect` when present.
+pub const DEFAULT_EXCLUDE_REPOS_PATH: str = ".local/exclude-repos.txt"
+
+/// Default maximum total uncompressed `.blood` bytes counted per non-core repo (2.5 GiB).
+pub const DEFAULT_MAX_REPO_MIB: u64 = 2560
+
+/// Maximum `package.blood` size inspected for `unloaded` patterns (256 KiB).
+pub const MAX_MANIFEST_BYTES: u64 = 256 * 1024
+
+/// Maximum `unloaded` patterns retained from a single `package.blood`.
+priv const MAX_UNLOADED_PATTERNS: u64 = 256
+
+/// Minimum physical line count before a blob is checked for blank or repetitive padding.
+pub const PADDING_MIN_LINES: u64 = 1_000
+
+/// Blobs at or above `PADDING_MIN_LINES` must be at least 1/20 (5%) non-empty lines.
+pub const PADDING_MIN_NON_EMPTY_DENOM: u64 = 20
+
+/// Blobs at or above `PADDING_MIN_LINES` must have at least 1/50 (2%) distinct trimmed lines.
+pub const PADDING_MIN_UNIQUE_DENOM: u64 = 50
+
+/// Upper bound on distinct line hashes tracked in `is_padded_blob` (covers up to 10M lines).
+priv const PADDING_MAX_UNIQUE_TRACK: u64 = 200_000
+
+priv const FNV_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325
+priv const FNV_PRIME: u64 = 0x0000_0100_0000_01B3
+priv const MIB_BYTES: u64 = 1024 * 1024
+
+/// Converts a validated `--max-repo-mib` value into bytes.
+pub fn max_repo_mib_to_bytes(mib: u64) -> u64 {
+    mib * MIB_BYTES
+}
+
+/// Sums `size` across `files`, saturating at `std.u64.MAX`.
+pub fn repo_total_bytes(files: [TreeFile]) -> u64 {
+    let total: u64 = 0
+    for f in files {
+        if std.u64.MAX - total < f.size {
+            return std.u64.MAX
+        }
+        total += f.size
+    }
+    total
+}
+
+priv fn fnv1a_range(data: [u8], from: u64, to: u64) -> u64 {
+    let h: u64 = FNV_OFFSET_BASIS
+    let i = from
+    while i < to {
+        h = (h ^ data[i].to_u64()).wrapping_mul(FNV_PRIME)
+        i += 1
+    }
+    h
+}
+
+priv fn ceil_div(num: u64, denom: u64) -> u64 {
+    if num == 0 { 0 } else { (num - 1) / denom + 1 }
+}
+
+/// Returns true when a blob with `lines >= PADDING_MIN_LINES` is overwhelmingly blank
+/// (`< 5%` non-empty) or repetitive (`< 2%` distinct trimmed non-empty lines, or `< 2%`
+/// distinct trimmed code lines when `code >= PADDING_MIN_LINES`).
+pub fn is_padded_blob(data: [u8], lines: u64, non_empty: u64, code: u64) -> bool {
+    if lines < PADDING_MIN_LINES {
+        return false
+    }
+    if non_empty < ceil_div(lines, PADDING_MIN_NON_EMPTY_DENOM) {
+        return true
+    }
+    let need_ne = std.num.min(ceil_div(non_empty, PADDING_MIN_UNIQUE_DENOM), PADDING_MAX_UNIQUE_TRACK)
+    let check_code = code >= PADDING_MIN_LINES
+    let need_code: u64 = if check_code {
+        std.num.min(ceil_div(code, PADDING_MIN_UNIQUE_DENOM), PADDING_MAX_UNIQUE_TRACK)
+    } else {
+        0
+    }
+
+    let seen_ne: Set<u64> = Set.new()
+    let seen_code: Set<u64> = Set.new()
+    let has_prev = false
+    let prev_h: u64 = 0
+    let prev_comment = false
+
+    let n = data.len()
+    let line_start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || data[i] == '\n' {
+            let s = line_start
+            while s < i && is_ascii_ws(data[s]) {
+                s += 1
+            }
+            let e = i
+            while e > s && is_ascii_ws(data[e - 1]) {
+                e -= 1
+            }
+            if s < e {
+                let is_comment = s + 1 < e && data[s] == '/' && data[s + 1] == '/'
+                let h = fnv1a_range(data, s, e)
+                if !has_prev || h != prev_h || is_comment != prev_comment {
+                    has_prev = true
+                    prev_h = h
+                    prev_comment = is_comment
+                    if seen_ne.len() < need_ne {
+                        let _ = seen_ne.insert(h)
+                    }
+                    if check_code && !is_comment && seen_code.len() < need_code {
+                        let _ = seen_code.insert(h)
+                    }
+                    if seen_ne.len() >= need_ne && (!check_code || seen_code.len() >= need_code) {
+                        return false
+                    }
+                }
+            }
+            line_start = i + 1
+        }
+        i += 1
+    }
+    true
+}
+
+/// Parses a newline-delimited `owner/repo` exclusion file (supporting `#` comments and blank
+/// lines) into a lowercased set. Rejects malformed entries and `CORE_REPO`.
+pub fn parse_exclude_repos(text: str) -> Set<str> fails { CliError } {
+    let out: Set<str> = Set.new()
+    let line_no: u64 = 0
+    for raw in text.lines() {
+        line_no += 1
+        let hash_pos = raw.find("#") ?? raw.len()
+        let body = raw[0..hash_pos].trim()
+        if body.is_empty() {
+            continue
+        }
+        if !is_valid_repo(body) {
+            fail .Fail { msg: "invalid repo in exclude list (line $line_no): $body" }
+        }
+        let low = std.text.ascii_lower_str(body)
+        if low == CORE_REPO {
+            fail .Fail { msg: "cannot exclude core repo $CORE_REPO (line $line_no)" }
+        }
+        let _ = out.insert(low)
+    }
+    out
+}
+
+/// Returns true when `name` matches an entry in the lowercased `excluded` set (never `CORE_REPO`).
+pub fn is_excluded_repo(name: str, excluded: Set<str>) -> bool {
+    if excluded.is_empty() {
+        return false
+    }
+    let low = std.text.ascii_lower_str(name)
+    low != CORE_REPO && excluded.contains(low)
+}
+
+/// Returns `(kept, removed_count)` after dropping excluded `owner/repo` names.
+pub fn filter_excluded_names(names: [str], excluded: Set<str>) -> (Vec<str>, u64) {
+    let kept: Vec<str> = Vec.with_capacity(names.len())
+    let removed: u64 = 0
+    for n in names {
+        if is_excluded_repo(n, excluded) {
+            removed += 1
+        } else {
+            kept.push(n.clone())
+        }
+    }
+    (kept, removed)
+}
+
+/// Returns `(kept, removed_count)` after dropping excluded repositories from `meta`.
+pub fn filter_excluded_meta(meta: Map<str, RepoMeta>, excluded: Set<str>) -> (Map<str, RepoMeta>, u64) {
+    if excluded.is_empty() {
+        return (meta.clone(), 0)
+    }
+    let kept: Map<str, RepoMeta> = Map.with_capacity(meta.len())
+    let removed: u64 = 0
+    let ks = meta.keys_view()
+    let vs = meta.values_view()
+    for i in 0..ks.len() {
+        if is_excluded_repo(ks[i], excluded) {
+            removed += 1
+        } else {
+            kept.insert(ks[i].clone(), vs[i].clone())
+        }
+    }
+    (kept, removed)
+}
+
+/// Returns true when a `/`-separated git tree path names a `package.blood` manifest.
+pub fn is_package_manifest(path: str) -> bool {
+    path == "package.blood" || path.ends_with("/package.blood")
+}
+
+priv fn manifest_dir(path: str) -> str {
+    let n = path.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            return path[0..i].clone()
+        }
+    }
+    ""
+}
+
+priv fn skip_ws_and_comments(data: [u8], from: u64) -> u64 {
+    let n = data.len()
+    let i = from
+    while i < n {
+        if is_ascii_ws(data[i]) {
+            i += 1
+        } else if i + 1 < n && data[i] == '/' && data[i + 1] == '/' {
+            i += 2
+            while i < n && data[i] != '\n' {
+                i += 1
+            }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn read_quoted_string(data: [u8], from: u64) -> Option<(str, u64)> {
+    let n = data.len()
+    if from >= n || data[from] != '"' {
+        return .None
+    }
+    let buf = std.bytes.Bytes.with_capacity(32)
+    let i = from + 1
+    while i < n {
+        let b = data[i]
+        if b == '"' {
+            return .Some((std.text.from_utf8_lossy(buf.view_of()), i + 1))
+        }
+        if b == '\\' {
+            if i + 1 >= n {
+                return .None
+            }
+            let esc = data[i + 1]
+            if esc == '"' || esc == '\\' {
+                buf.push_byte(esc)
+            } else {
+                buf.push_byte(b)
+                buf.push_byte(esc)
+            }
+            i += 2
+        } else if b == '\n' {
+            return .None
+        } else {
+            buf.push_byte(b)
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn skip_quoted_string(data: [u8], from: u64) -> u64 {
+    let n = data.len()
+    let i = from + 1
+    while i < n {
+        let b = data[i]
+        if b == '\\' {
+            i += 2
+        } else if b == '"' {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    n
+}
+
+priv fn split_slash(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || s.byte(i) == '/' {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Normalizes one `unloaded` pattern into a clean relative `/`-separated path or glob,
+/// rejecting empty entries and any `..` traversal segment.
+pub fn normalize_unloaded_pattern(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let parts = split_slash(t)
+    let kept: Vec<str> = []
+    for seg in parts {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            return .None
+        }
+        kept.push(seg.clone())
+    }
+    if kept.is_empty() {
+        return .None
+    }
+    .Some(std.text.join(kept, "/"))
+}
+
+/// Extracts normalized `unloaded: ["..."]` entries from a top-level `Package { ... }` block
+/// in a `package.blood` blob. Returns `[]` for binary, oversized, or malformed manifests.
+pub fn parse_manifest_unloaded(data: [u8]) -> Vec<str> {
+    let n = data.len()
+    if n == 0 || n > MAX_MANIFEST_BYTES {
+        return []
+    }
+    for i in 0..n {
+        if data[i] == 0 {
+            return []
+        }
+    }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = data[i]
+        if i + 1 < n && b == '/' && data[i + 1] == '/' {
+            i += 2
+            while i < n && data[i] != '\n' {
+                i += 1
+            }
+            continue
+        }
+        if b == '"' {
+            i = skip_quoted_string(data, i)
+            continue
+        }
+        if b == '{' {
+            depth += 1
+            i += 1
+            continue
+        }
+        if b == '}' {
+            if depth > 0 { depth -= 1 }
+            i += 1
+            continue
+        }
+        if depth == 1 && b == 'u' && (i == 0 || !is_word_byte(data[i - 1])) && match_lit(data, i, "unloaded") {
+            let after = i + 8
+            if after < n && !is_word_byte(data[after]) {
+                let p = skip_ws_and_comments(data, after)
+                if p < n && data[p] == ':' {
+                    let q = skip_ws_and_comments(data, p + 1)
+                    if q < n && data[q] == '[' {
+                        let cur = q + 1
+                        while cur < n {
+                            cur = skip_ws_and_comments(data, cur)
+                            if cur >= n || data[cur] == ']' {
+                                cur += 1
+                                break
+                            }
+                            if data[cur] == ',' {
+                                cur += 1
+                                continue
+                            }
+                            if read_quoted_string(data, cur) is .Some((val, next_i)) {
+                                if out.len() < MAX_UNLOADED_PATTERNS {
+                                    if normalize_unloaded_pattern(val) is .Some(norm) {
+                                        if !seen.contains(norm) {
+                                            let _ = seen.insert(norm.clone())
+                                            out.push(norm)
+                                        }
+                                    }
+                                }
+                                cur = next_i
+                            } else {
+                                break
+                            }
+                        }
+                        i = cur
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn has_glob_meta(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '*' || b == '?' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn glob_match_segment(pat: str, text: str) -> bool {
+    let pn = pat.len()
+    let tn = text.len()
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let has_star = false
+    let star_p: u64 = 0
+    let star_t: u64 = 0
+    while ti < tn {
+        if pi < pn && (pat.byte(pi) == '?' || pat.byte(pi) == text.byte(ti)) {
+            pi += 1
+            ti += 1
+        } else if pi < pn && pat.byte(pi) == '*' {
+            has_star = true
+            star_p = pi
+            star_t = ti
+            pi += 1
+        } else if has_star {
+            pi = star_p + 1
+            star_t += 1
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pat.byte(pi) == '*' {
+        pi += 1
+    }
+    pi == pn
+}
+
+priv fn glob_match_rel(pat: str, rel: str) -> bool {
+    if !has_glob_meta(pat) {
+        return rel == pat || (rel.len() > pat.len() && rel.starts_with(pat) && rel.byte(pat.len()) == '/')
+    }
+    let ps = split_slash(pat)
+    let rs = split_slash(rel)
+    let pn = ps.len()
+    let rn = rs.len()
+    let pi: u64 = 0
+    let ri: u64 = 0
+    let has_star = false
+    let star_p: u64 = 0
+    let star_r: u64 = 0
+    while ri < rn {
+        if pi < pn && ps[pi] == "**" {
+            has_star = true
+            star_p = pi
+            star_r = ri
+            pi += 1
+        } else if pi < pn && glob_match_segment(ps[pi], rs[ri]) {
+            pi += 1
+            ri += 1
+        } else if has_star {
+            pi = star_p + 1
+            star_r += 1
+            ri = star_r
+        } else {
+            return false
+        }
+    }
+    while pi < pn && ps[pi] == "**" {
+        pi += 1
+    }
+    pi == pn
+}
+
+/// One scoped `unloaded` rule list originating from `<dir>/package.blood` (`""` for repo root).
+@derive(Eq, std.Show)
+pub struct UnloadedScope {
+    pub dir: str
+    pub patterns: Vec<str>
+}
+
+/// Collects non-empty `unloaded` scopes for a repo's `package.blood` files from `unloaded_cache`.
+pub fn collect_unloaded_scopes(files: [TreeFile], unloaded_cache: Map<str, Vec<str>>) -> Vec<UnloadedScope> {
+    if unloaded_cache.is_empty() {
+        return []
+    }
+    let scopes: Vec<UnloadedScope> = []
+    for f in files {
+        if is_package_manifest(f.path) {
+            if unloaded_cache.lookup(f.oid) is .Some(pats) {
+                if !pats.is_empty() {
+                    scopes.push(UnloadedScope { dir: manifest_dir(f.path), patterns: pats })
+                }
+            }
+        }
+    }
+    scopes
+}
+
+/// Returns true when repo-relative `path` is excluded by any `UnloadedScope`.
+/// A manifest never excludes itself, and a nested manifest only applies inside its own directory
+/// (accepting both package-relative and repo-relative `dir/...` patterns).
+pub fn is_unloaded_path(path: str, scopes: [UnloadedScope]) -> bool {
+    for sc in scopes {
+        if sc.dir.is_empty() {
+            if path == "package.blood" { continue }
+            for pat in sc.patterns {
+                if glob_match_rel(pat, path) {
+                    return true
+                }
+            }
+            continue
+        }
+        let dlen = sc.dir.len()
+        if path.len() <= dlen + 1 || !path.starts_with(sc.dir) || path.byte(dlen) != '/' {
+            continue
+        }
+        let rel = path[(dlen + 1)..path.len()].clone()
+        if rel == "package.blood" { continue }
+        for pat in sc.patterns {
+            if glob_match_rel(pat, rel) {
+                return true
+            }
+            if pat.len() > dlen + 1 && pat.starts_with(sc.dir) && pat.byte(dlen) == '/' {
+                let stripped = pat[(dlen + 1)..pat.len()].clone()
+                if glob_match_rel(stripped, rel) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `.Some((kept, dropped))` when `scopes` removes at least one file, else `.None`.
+pub fn filter_unloaded_files(files: [TreeFile], scopes: [UnloadedScope]) -> Option<(Vec<TreeFile>, u64)> {
+    if scopes.is_empty() {
+        return .None
+    }
+    let kept: Vec<TreeFile> = Vec.with_capacity(files.len())
+    let dropped: u64 = 0
+    for f in files {
+        if is_unloaded_path(f.path, scopes) {
+            dropped += 1
+        } else {
+            kept.push(TreeFile { path: f.path.clone(), size: f.size, oid: f.oid.clone() })
+        }
+    }
+    if dropped == 0 {
+        .None
+    } else {
+        .Some((kept, dropped))
+    }
+}
+
+/// Strips `unloaded` files from `trees` in memory (call after saving `trees.json.gz` so the
+/// persisted tree cache remains lossless). Returns `(dropped_files, affected_repos)`.
+pub fn apply_unloaded_trees(mut trees: Map<str, TreeEntry>, unloaded_cache: Map<str, Vec<str>>) -> (u64, u64) {
+    if unloaded_cache.is_empty() {
+        return (0, 0)
+    }
+    let updates: Vec<(u64, Vec<TreeFile>)> = []
+    let dropped_files: u64 = 0
+    let vals = trees.values_view()
+    for i in 0..vals.len() {
+        let t = vals[i]
+        if t.status != "ok" || t.files.is_empty() {
+            continue
+        }
+        let scopes = collect_unloaded_scopes(t.files.view_of(), unloaded_cache)
+        if filter_unloaded_files(t.files.view_of(), scopes.view_of()) is .Some((kept, dropped)) {
+            dropped_files += dropped
+            updates.push((i, kept))
+        }
+    }
+    let affected = updates.len()
+    for upd in updates {
+        let idx = upd.0
+        let kept = upd.1
+        trees.with_value_mut(idx) { mut v => v.files = kept.clone() }
+    }
+    (dropped_files, affected)
+}
+
+/// Decodes `unloaded.json` (`manifest_oid -> [pattern, ...]`).
+pub fn decode_unloaded_json(bytes: [u8]) -> Map<str, Vec<str>> fails { std.json.Bad } {
+    std.json.decode_bytes<Map<str, Vec<str>>>(bytes)?
+}
+
+/// Encodes `unloaded.json` as compact JSON with a trailing newline.
+pub fn encode_unloaded_json(cache: Map<str, Vec<str>>) -> Vec<u8> {
+    encode_json_line(cache)
+}
