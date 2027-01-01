@@ -2,7 +2,7 @@
 
 Blood Watch tracks public [Blood](https://blood-lang.org/) repositories on GitHub, deduplicating identical `.blood` files across repos and publishing hourly-refreshed counts, daily history snapshots, charts, CSV/JSON downloads, and an Open Graph card.
 
-The entire collector, static site generator, Open Graph PNG/TrueType renderer, verifier, local HTTP server, and interactive client are written in Blood (`0.0.22`) using only Blood's standard library and first-party `source: .Blood` packages (`image`, `csv`, `regex`, and `http`, pinned in `package.lock`)—no npm, Python, TypeScript, or Worker JavaScript. The `core/` and `web/` packages stay dependency-free for the browser module. The only non-Blood source files are `web/boot.js` (the minimal zero-logic DOM/SVG bridge browsers require to instantiate and drive a zero-import WebAssembly module) and `assets/styles.css` (CSS).
+The entire collector, static site generator, Open Graph PNG/TrueType renderer, verifier, local HTTP server, and interactive client are written in Blood (`0.0.30`) using only Blood's standard library and first-party `source: .Blood` packages (`image`, `csv`, `regex`, and `http`, pinned in `package.lock`)—no npm, Python, TypeScript, or Worker JavaScript. The `core/` and `web/` packages stay dependency-free for the browser module. The only non-Blood source files are `web/boot.js` (the minimal zero-logic DOM/SVG bridge browsers require to instantiate and drive a zero-import WebAssembly module) and `assets/styles.css` (CSS).
 
 ## Workspace layout
 
